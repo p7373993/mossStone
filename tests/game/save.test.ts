@@ -79,6 +79,26 @@ test("rejects fractional coordinates and unknown block IDs", () => {
   assert.throws(() => parseGameSave({ ...base, edits: [{ x: 1, y: 2, z: 3, block: 99 }] }));
 });
 
+test("accepts edit coordinates only inside the fixed world bounds", () => {
+  const base = validSave();
+  assert.deepEqual(
+    parseGameSave({ ...base, edits: [{ x: 0, y: 0, z: 0, block: BLOCK.AIR }] }).edits,
+    [{ x: 0, y: 0, z: 0, block: BLOCK.AIR }],
+  );
+  assert.deepEqual(
+    parseGameSave({ ...base, edits: [{ x: 95, y: 47, z: 95, block: BLOCK.STONE }] }).edits,
+    [{ x: 95, y: 47, z: 95, block: BLOCK.STONE }],
+  );
+
+  const invalidEdits = [
+    { x: -1, y: 0, z: 0, block: BLOCK.STONE },
+    { x: 96, y: 0, z: 0, block: BLOCK.STONE },
+    { x: 0, y: 0, z: 96, block: BLOCK.STONE },
+    { x: 0, y: 48, z: 0, block: BLOCK.STONE },
+  ];
+  for (const edit of invalidEdits) assert.throws(() => parseGameSave({ ...base, edits: [edit] }));
+});
+
 test("requires exactly 24 valid inventory slots", () => {
   const base = validSave();
   const inventory = base.player.inventory;
@@ -98,14 +118,28 @@ test("requires exactly 24 valid inventory slots", () => {
   }
 });
 
+test("rejects sparse edit and inventory arrays", () => {
+  const base = validSave();
+  const sparseEdits: unknown[] = [];
+  sparseEdits.length = 1;
+  const sparseInventory: unknown[] = [];
+  sparseInventory.length = 24;
+  sparseInventory[0] = { item: "stone", count: 1 };
+
+  assert.throws(() => parseGameSave({ ...base, edits: sparseEdits }));
+  assert.throws(() => parseGameSave({ ...base, player: { ...base.player, inventory: sparseInventory } }));
+});
+
 class MemorySaveDriver implements SaveDriver {
   readonly values = new Map<string, unknown>();
   readonly writes: string[] = [];
   readonly quarantines: Array<{ activeKey: string; corruptKey: string; raw: unknown }> = [];
   writeError: unknown;
 
-  async read(key: string): Promise<unknown | undefined> {
-    return this.values.get(key);
+  async read(key: string): Promise<{ found: false } | { found: true; value: unknown }> {
+    return this.values.has(key)
+      ? { found: true, value: this.values.get(key) }
+      : { found: false };
   }
 
   async write(key: string, value: unknown): Promise<void> {
@@ -149,6 +183,17 @@ test("quarantines a corrupt active save under a timestamped key", async () => {
     corruptKey: "corrupt-1700000000123",
     raw,
   }]);
+});
+
+test("quarantines a present active key whose value is undefined", async () => {
+  const driver = new MemorySaveDriver();
+  driver.values.set("active", undefined);
+  const store = new SaveStore(driver, () => 1_700_000_000_456);
+
+  assert.deepEqual(await store.load(), { save: null, recoveredFromCorruption: true });
+  assert.equal(driver.values.has("active"), false);
+  assert.equal(driver.values.has("corrupt-1700000000456"), true);
+  assert.equal(driver.values.get("corrupt-1700000000456"), undefined);
 });
 
 test("maps quota failures to the storage-full save error", async () => {

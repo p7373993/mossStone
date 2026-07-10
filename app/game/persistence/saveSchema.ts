@@ -1,4 +1,4 @@
-import { SURVIVAL } from "../config";
+import { SURVIVAL, WORLD } from "../config";
 import { BLOCK, type BlockId, type InventorySlot, type ItemId, type PlayerState, type Vec3 } from "../types";
 import type { WorldEdit } from "../world/World";
 
@@ -92,9 +92,9 @@ function parseWorldEdit(value: unknown, index: number): WorldEdit {
   const path = `save.edits[${index}]`;
   const candidate = record(value, path, ["x", "y", "z", "block"]);
   return {
-    x: safeInteger(candidate.x, `${path}.x`),
-    y: safeInteger(candidate.y, `${path}.y`),
-    z: safeInteger(candidate.z, `${path}.z`),
+    x: safeInteger(candidate.x, `${path}.x`, 0, WORLD.size - 1),
+    y: safeInteger(candidate.y, `${path}.y`, 0, WORLD.height - 1),
+    z: safeInteger(candidate.z, `${path}.z`, 0, WORLD.size - 1),
     block: parseBlockId(candidate.block, `${path}.block`),
   };
 }
@@ -133,6 +133,11 @@ function parsePlayer(value: unknown): PlayerState {
   if (!Array.isArray(candidate.inventory) || candidate.inventory.length !== INVENTORY_SIZE) {
     invalid(`${path}.inventory`, `an array of exactly ${INVENTORY_SIZE} slots`);
   }
+  const inventory: InventorySlot[] = [];
+  for (let index = 0; index < INVENTORY_SIZE; index += 1) {
+    if (!Object.hasOwn(candidate.inventory, index)) invalid(`${path}.inventory[${index}]`, "a defined slot");
+    inventory.push(parseInventorySlot(candidate.inventory[index], index));
+  }
 
   return {
     position: parseVec3(candidate.position, `${path}.position`),
@@ -140,7 +145,7 @@ function parsePlayer(value: unknown): PlayerState {
     health: finiteNumber(candidate.health, `${path}.health`, 0, SURVIVAL.maxHealth),
     hunger: finiteNumber(candidate.hunger, `${path}.hunger`, 0, SURVIVAL.maxHunger),
     selectedSlot: safeInteger(candidate.selectedSlot, `${path}.selectedSlot`, 0, HOTBAR_SIZE - 1),
-    inventory: candidate.inventory.map(parseInventorySlot),
+    inventory,
   };
 }
 
@@ -155,11 +160,16 @@ export function parseGameSave(input: unknown): GameSaveV1 {
   ]);
   if (candidate.schemaVersion !== 1) invalid("save.schemaVersion", "1");
   if (!Array.isArray(candidate.edits)) invalid("save.edits", "an array");
+  const edits: WorldEdit[] = [];
+  for (let index = 0; index < candidate.edits.length; index += 1) {
+    if (!Object.hasOwn(candidate.edits, index)) invalid(`save.edits[${index}]`, "a defined edit");
+    edits.push(parseWorldEdit(candidate.edits[index], index));
+  }
 
   return {
     schemaVersion: 1,
     seed: safeInteger(candidate.seed, "save.seed"),
-    edits: candidate.edits.map(parseWorldEdit),
+    edits,
     player: parsePlayer(candidate.player),
     timeOfDay: finiteNumber(candidate.timeOfDay, "save.timeOfDay", 0, 1),
     savedAt: safeInteger(candidate.savedAt, "save.savedAt", 0),

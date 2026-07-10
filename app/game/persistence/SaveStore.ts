@@ -12,8 +12,12 @@ export type SaveLoadResult = {
   recoveredFromCorruption: boolean;
 };
 
+export type SaveReadResult =
+  | { found: false }
+  | { found: true; value: unknown };
+
 export interface SaveDriver {
-  read(key: string): Promise<unknown | undefined>;
+  read(key: string): Promise<SaveReadResult>;
   write(key: string, value: unknown): Promise<void>;
   quarantine(activeKey: string, corruptKey: string, raw: unknown): Promise<void>;
 }
@@ -63,13 +67,19 @@ function openDatabase(): Promise<IDBDatabase> {
 }
 
 class IndexedDbSaveDriver implements SaveDriver {
-  async read(key: string): Promise<unknown | undefined> {
+  async read(key: string): Promise<SaveReadResult> {
     const database = await openDatabase();
     try {
       const transaction = database.transaction(STORE_NAME, "readonly");
-      const request = transaction.objectStore(STORE_NAME).get(key);
-      const [result] = await Promise.all([requestResult(request), transactionComplete(transaction)]);
-      return result;
+      const store = transaction.objectStore(STORE_NAME);
+      const valueRequest = store.get(key);
+      const keyRequest = store.getKey(key);
+      const [value, storedKey] = await Promise.all([
+        requestResult(valueRequest),
+        requestResult(keyRequest),
+        transactionComplete(transaction),
+      ]);
+      return storedKey === undefined ? { found: false } : { found: true, value };
     } finally {
       database.close();
     }
@@ -115,13 +125,13 @@ export class SaveStore {
   ) {}
 
   async load(): Promise<SaveLoadResult> {
-    const raw = await this.driver.read(ACTIVE_KEY);
-    if (raw === undefined) return { save: null, recoveredFromCorruption: false };
+    const active = await this.driver.read(ACTIVE_KEY);
+    if (!active.found) return { save: null, recoveredFromCorruption: false };
 
     try {
-      return { save: parseGameSave(raw), recoveredFromCorruption: false };
+      return { save: parseGameSave(active.value), recoveredFromCorruption: false };
     } catch {
-      await this.quarantine(raw);
+      await this.quarantine(active.value);
       return { save: null, recoveredFromCorruption: true };
     }
   }
