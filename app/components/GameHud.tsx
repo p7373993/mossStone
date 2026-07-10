@@ -1,26 +1,12 @@
 "use client";
 
-import type { InventorySlot, ItemId, RuntimeSnapshot } from "../game/types";
-
-const ITEM_LABELS: Record<ItemId, string> = {
-  grass: "이끼 잔디",
-  dirt: "흙",
-  stone: "돌",
-  log: "통나무",
-  leaves: "잎",
-  amber: "호박석",
-  sand: "모래",
-  workbench: "작업대",
-  wood_pick: "나무 곡괭이",
-  stone_pick: "돌 곡괭이",
-  stone_axe: "돌 도끼",
-  amber_lamp: "호박빛 등불",
-  redberry: "붉은 열매",
-};
+import { itemLabel } from "../game/itemLabels";
+import type { InventorySlot, RuntimeSnapshot } from "../game/types";
 
 type GameHudProps = {
   inactive: boolean;
   snapshot: RuntimeSnapshot;
+  warning: string | null;
   onOpenInventory: () => void;
   onPause: () => void;
   onSelectSlot: (index: number) => void;
@@ -35,7 +21,7 @@ function formatTime(timeOfDay: number): string {
 
 function slotLabel(slot: InventorySlot, index: number): string {
   if (!slot) return `${index + 1}번 슬롯, 비어 있음`;
-  return `${index + 1}번 슬롯, ${ITEM_LABELS[slot.item]} ${slot.count}개`;
+  return `${index + 1}번 슬롯, ${itemLabel(slot.item)} ${slot.count}개`;
 }
 
 function Meter({
@@ -72,7 +58,7 @@ function Meter({
   );
 }
 
-export function GameHud({ inactive, snapshot, onOpenInventory, onPause, onSelectSlot }: GameHudProps) {
+export function GameHud({ inactive, snapshot, warning, onOpenInventory, onPause, onSelectSlot }: GameHudProps) {
   const time = formatTime(snapshot.timeOfDay);
   const isNight = snapshot.timeOfDay >= 0.72 || snapshot.timeOfDay < 0.08;
 
@@ -92,16 +78,42 @@ export function GameHud({ inactive, snapshot, onOpenInventory, onPause, onSelect
         <Meter label="HUNGER" value={snapshot.hunger} tone="hunger" />
       </div>
 
-      <div className="crosshair" aria-hidden="true">
-        <span />
-        <span />
-        <span />
-        <span />
+      <div className="crosshair-feedback">
+        <div className="crosshair" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+          <span />
+        </div>
+        <div
+          className="break-progress"
+          data-active={snapshot.breakProgress > 0}
+          role="progressbar"
+          aria-label="채굴 진행도"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(snapshot.breakProgress * 100)}
+        >
+          <span style={{ width: `${snapshot.breakProgress * 100}%` }} />
+        </div>
+        {snapshot.breakPulse > 0 ? (
+          <span key={snapshot.breakPulse} className="break-debris" aria-hidden="true">
+            {Array.from({ length: 6 }, (_, index) => (
+              <span key={index} className="break-debris__piece" />
+            ))}
+          </span>
+        ) : null}
       </div>
 
       <div className="hud-message" role="status" aria-live="polite">
         {snapshot.message}
       </div>
+
+      {warning ? (
+        <div className="hud-save-warning" role="status" aria-live="polite">
+          {warning}
+        </div>
+      ) : null}
 
       <div className="hotbar-rail">
         <ol className="hotbar" aria-label="단축 슬롯">

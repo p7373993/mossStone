@@ -1,4 +1,5 @@
-import { SURVIVAL, WORLD } from "../config";
+import { PHYSICS, PLAYER_SAFETY, SURVIVAL, WORLD } from "../config";
+import { PLAYER_WIDTH } from "../math/collision";
 import { BLOCK, type BlockId, type InventorySlot, type ItemId, type PlayerState, type Vec3 } from "../types";
 import type { WorldEdit } from "../world/World";
 
@@ -72,12 +73,27 @@ function safeInteger(value: unknown, path: string, minimum = Number.MIN_SAFE_INT
   return value;
 }
 
-function parseVec3(value: unknown, path: string): Vec3 {
+function parsePosition(value: unknown, path: string): Vec3 {
+  const candidate = record(value, path, ["x", "y", "z"]);
+  const halfWidth = PLAYER_WIDTH / 2;
+  return {
+    x: finiteNumber(candidate.x, `${path}.x`, halfWidth, WORLD.size - halfWidth),
+    y: finiteNumber(candidate.y, `${path}.y`, PLAYER_SAFETY.voidY, PLAYER_SAFETY.maximumSavedY),
+    z: finiteNumber(candidate.z, `${path}.z`, halfWidth, WORLD.size - halfWidth),
+  };
+}
+
+function parseVelocity(value: unknown, path: string): Vec3 {
   const candidate = record(value, path, ["x", "y", "z"]);
   return {
-    x: finiteNumber(candidate.x, `${path}.x`),
-    y: finiteNumber(candidate.y, `${path}.y`),
-    z: finiteNumber(candidate.z, `${path}.z`),
+    x: finiteNumber(candidate.x, `${path}.x`, -PHYSICS.sprintSpeed, PHYSICS.sprintSpeed),
+    y: finiteNumber(
+      candidate.y,
+      `${path}.y`,
+      -PLAYER_SAFETY.maximumSavedVerticalSpeed,
+      PLAYER_SAFETY.maximumSavedVerticalSpeed,
+    ),
+    z: finiteNumber(candidate.z, `${path}.z`, -PHYSICS.sprintSpeed, PHYSICS.sprintSpeed),
   };
 }
 
@@ -140,8 +156,8 @@ function parsePlayer(value: unknown): PlayerState {
   }
 
   return {
-    position: parseVec3(candidate.position, `${path}.position`),
-    velocity: parseVec3(candidate.velocity, `${path}.velocity`),
+    position: parsePosition(candidate.position, `${path}.position`),
+    velocity: parseVelocity(candidate.velocity, `${path}.velocity`),
     health: finiteNumber(candidate.health, `${path}.health`, 0, SURVIVAL.maxHealth),
     hunger: finiteNumber(candidate.hunger, `${path}.hunger`, 0, SURVIVAL.maxHunger),
     selectedSlot: safeInteger(candidate.selectedSlot, `${path}.selectedSlot`, 0, HOTBAR_SIZE - 1),

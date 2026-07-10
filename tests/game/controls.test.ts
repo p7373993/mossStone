@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveGameShellHotkey } from "../../app/components/GameShell";
+import {
+  chooseRuntimeRetryLaunch,
+  presentSaveWarning,
+  resolveGameShellHotkey,
+} from "../../app/components/GameShell";
+import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { isInteractiveKeyboardTarget } from "../../app/game/GameRuntime";
 
 test("Ready and modal views block global E and Escape game hotkeys", () => {
@@ -58,4 +63,39 @@ test("runtime gameplay keys still accept non-interactive world targets", () => {
     getAttribute: () => null,
     closest: () => null,
   }), false);
+});
+
+test("autosave failures deduplicate into a non-modal Korean warning", () => {
+  const first = presentSaveWarning(null, "storage-full");
+  const duplicate = presentSaveWarning(first.message, "save-failed");
+
+  assert.deepEqual(first, {
+    message: "로컬 저장 공간이 부족합니다. 공간을 확보한 뒤 계속해 주세요.",
+    modal: false,
+  });
+  assert.deepEqual(duplicate, { message: first.message, modal: false });
+  assert.doesNotMatch(first.message, /QuotaExceededError|IndexedDB|database/i);
+});
+
+test("runtime retry prefers the newest active save and only falls back when none exists", () => {
+  const pending = { seed: 3, save: null };
+  const newest = {
+    schemaVersion: 1,
+    seed: 7,
+    edits: [],
+    player: {
+      position: { x: 1, y: 1, z: 1 },
+      velocity: { x: 0, y: 0, z: 0 },
+      health: 10,
+      hunger: 10,
+      selectedSlot: 0,
+      inventory: Array.from({ length: 24 }, () => null),
+    },
+    timeOfDay: 0.25,
+    savedAt: 10,
+  } satisfies GameSaveV1;
+
+  assert.deepEqual(chooseRuntimeRetryLaunch(newest, pending), { seed: 7, save: newest });
+  assert.equal(chooseRuntimeRetryLaunch(null, pending), pending);
+  assert.equal(chooseRuntimeRetryLaunch(null, null), null);
 });

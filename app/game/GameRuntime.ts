@@ -13,13 +13,20 @@ import {
 } from "three";
 import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
 import { AudioSystem } from "./AudioSystem";
-import { WORLD } from "./config";
+import { PLAYER_SAFETY, WORLD } from "./config";
+import { itemLabel } from "./itemLabels";
 import { SaveStore, SaveStoreError } from "./persistence/SaveStore";
-import type { GameSaveV1 } from "./persistence/saveSchema";
+import { parseGameSave, type GameSaveV1 } from "./persistence/saveSchema";
 import { ChunkRenderer } from "./rendering/ChunkRenderer";
 import { WorldEnvironment } from "./rendering/WorldEnvironment";
 import { CreatureSystem, type CreatureSnapshot } from "./systems/CreatureSystem";
-import { InteractionSystem, raycastVoxel } from "./systems/InteractionSystem";
+import {
+  findCreatureRayCandidate,
+  InteractionSystem,
+  raycastVoxel,
+  resolveNearestPrimaryTarget,
+  type BlockPrimaryCandidate,
+} from "./systems/InteractionSystem";
 import { InventorySystem } from "./systems/InventorySystem";
 import { PlayerController } from "./systems/PlayerController";
 import { SurvivalSystem } from "./systems/SurvivalSystem";
@@ -166,6 +173,87 @@ export function applyRuntimeControlError(
   }
 }
 
+type RuntimePauseActions = {
+  clearInput: () => void;
+  pause: () => boolean;
+  unlockPointer?: () => void;
+  queueSave: () => void;
+};
+
+export function applyRuntimePauseTransition(actions: RuntimePauseActions): boolean {
+  actions.clearInput();
+  if (!actions.pause()) return false;
+  try {
+    actions.unlockPointer?.();
+  } finally {
+    actions.queueSave();
+  }
+  return true;
+}
+
+type GuardedRuntimeFrameActions = {
+  advance: () => void;
+  schedule: () => void;
+  fail: () => boolean;
+  stop: () => void;
+  clearInput: () => void;
+  beginTeardown: () => void;
+  notify?: () => void;
+};
+
+function safely(action: (() => void) | undefined): void {
+  try {
+    action?.();
+  } catch {
+    // Runtime recovery and teardown are best effort by design.
+  }
+}
+
+export function runGuardedRuntimeFrame(actions: GuardedRuntimeFrameActions): boolean {
+  try {
+    actions.advance();
+    actions.schedule();
+    return true;
+  } catch {
+    let firstFailure = false;
+    try {
+      firstFailure = actions.fail();
+    } catch {
+      // Continue stopping the loop even if phase publication itself fails.
+    }
+    safely(actions.stop);
+    safely(actions.clearInput);
+    if (firstFailure) {
+      safely(actions.beginTeardown);
+      safely(actions.notify);
+    }
+    return false;
+  }
+}
+
+type RuntimeTeardownActions = {
+  startSave: () => Promise<unknown>;
+  startAudioClose: () => Promise<unknown>;
+  releases: ReadonlyArray<() => void>;
+};
+
+function startBestEffort(operation: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return Promise.resolve(operation());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function beginRuntimeTeardown(actions: RuntimeTeardownActions): Promise<void> {
+  const save = startBestEffort(actions.startSave);
+  const audio = startBestEffort(actions.startAudioClose);
+  for (const release of actions.releases) safely(release);
+  return Promise.allSettled([save, audio]).then(() => undefined);
+}
+
+export const RUNTIME_ERROR_MESSAGE = "게임 실행 중 문제가 발생했습니다. 저장된 월드에서 다시 시작해 주세요.";
+
 export class RuntimeCleanupStack {
   private readonly cleanups: Array<() => void> = [];
 
@@ -232,6 +320,21 @@ function normalizedSeed(seed: number): number {
   return Number.isSafeInteger(seed) ? seed : 0;
 }
 
+function validatedSave(save: GameSaveV1 | null | undefined): GameSaveV1 | null {
+  if (!save) return null;
+  try {
+    return parseGameSave(save);
+  } catch {
+    return null;
+  }
+}
+
+export function fallDamageForDistance(distance: number): number {
+  if (!Number.isFinite(distance)) return 0;
+  return Math.floor(Math.max(0, distance - PLAYER_SAFETY.safeFallDistance))
+    * PLAYER_SAFETY.fallDamagePerBlock;
+}
+
 function startPosition(world: World): Vec3 {
   const x = Math.floor(world.width / 2);
   const z = Math.floor(world.depth / 2);
@@ -268,9 +371,10 @@ export class RuntimeCore {
   private hudElapsed = 0;
   private secondaryWasDown = false;
   private primaryWasDown = false;
+  private breakPulse = 0;
 
   constructor(options: RuntimeCoreOptions) {
-    const saved = options.save ?? null;
+    const saved = validatedSave(options.save);
     this.seed = normalizedSeed(saved?.seed ?? options.seed);
     this.world = new World(this.seed, saved?.edits ?? []);
     this.respawnPosition = startPosition(this.world);
@@ -305,11 +409,12 @@ export class RuntimeCore {
     }
   }
 
-  pause(): void {
-    if (this.phase !== "playing") return;
+  pause(): boolean {
+    if (this.phase !== "playing") return false;
     this.phase = "paused";
     this.accumulator = 0;
     this.publish();
+    return true;
   }
 
   resume(): void {
@@ -319,6 +424,14 @@ export class RuntimeCore {
     this.message = null;
     this.messageSeconds = 0;
     this.publish();
+  }
+
+  fail(): boolean {
+    if (this.phase === "error") return false;
+    this.phase = "error";
+    this.accumulator = 0;
+    this.publish();
+    return true;
   }
 
   subscribe(listener: RuntimeListener): () => void {
@@ -337,6 +450,8 @@ export class RuntimeCore {
       inventory,
       timeOfDay: this.timeOfDay,
       message: this.message,
+      breakProgress: this.interaction.breakProgress,
+      breakPulse: this.breakPulse,
     });
   }
 
@@ -362,7 +477,7 @@ export class RuntimeCore {
   craft(item: ItemId): boolean {
     if ((this.phase !== "playing" && this.phase !== "paused") || !this.inventory.craft(item)) return false;
     this.effects.push("craft");
-    this.setMessage(`Crafted ${item.replaceAll("_", " ")}.`);
+    this.setMessage(`${itemLabel(item)} 제작 완료`);
     this.publish();
     return true;
   }
@@ -406,7 +521,12 @@ export class RuntimeCore {
   private tick(dt: number): void {
     this.timeOfDay = (this.timeOfDay + dt / WORLD.daySeconds) % 1;
 
-    this.player.step(dt, this.world, {
+    if (this.player.position.y < PLAYER_SAFETY.voidY) {
+      this.handleDeath("void");
+      return;
+    }
+
+    const playerStep = this.player.step(dt, this.world, {
       forward: this.input.forward,
       right: this.input.right,
       jump: this.input.jump,
@@ -414,7 +534,14 @@ export class RuntimeCore {
       yaw: this.input.yaw,
     });
 
+    if (this.player.position.y < PLAYER_SAFETY.voidY) {
+      this.handleDeath("void");
+      return;
+    }
+
     let survivalEvent = this.survival.tick(dt, { sprinting: this.input.sprint });
+    const fallDamage = fallDamageForDistance(playerStep.landedDistance);
+    if (fallDamage > 0) survivalEvent = this.survival.damage(fallDamage) ?? survivalEvent;
     const creatureResult = this.creatures.tick(dt, {
       timeOfDay: this.timeOfDay,
       player: this.player.position,
@@ -429,7 +556,7 @@ export class RuntimeCore {
 
     this.handleInteraction(dt);
     if (survivalEvent === "died" || this.survival.health <= 0) {
-      this.handleDeath();
+      this.handleDeath(fallDamage > 0 ? "fall" : survivalEvent === "died" ? "exhaustion" : "danger");
       return;
     }
     if (survivalEvent === "hurt" || survivalEvent === "starving") this.effects.push("hurt");
@@ -455,16 +582,26 @@ export class RuntimeCore {
     const origin = this.player.eyePosition;
     const direction = this.input.lookDirection;
     const hit = raycastVoxel(this.world, origin, direction);
+    const block: BlockPrimaryCandidate | null = hit
+      ? { kind: "block", distance: hit.distance, hit }
+      : null;
+    const creature = findCreatureRayCandidate(this.creatures.snapshot(), origin, direction);
+    const decoration = this.interaction.decorationCandidate(origin, direction);
+    const nearest = resolveNearestPrimaryTarget(block, creature, decoration);
 
-    if (this.input.primary && hit) {
-      if (this.interaction.breakBlock(hit, dt, this.selectedSlot)) this.effects.push("break");
-    } else if (!this.input.primary) {
+    if (this.input.primary && nearest?.kind === "block") {
+      if (this.interaction.breakBlock(nearest.hit, dt, this.selectedSlot)) {
+        this.breakPulse += 1;
+        this.effects.push("break");
+      }
+    } else {
       this.interaction.cancelBreak();
     }
 
-    if (primaryPressed && !hit) {
-      if (this.attackCreature(origin, direction)) this.effects.push("attack");
-      else if (this.interaction.harvestDecoration(origin, direction)) this.effects.push("pickup");
+    if (primaryPressed && nearest?.kind === "creature") {
+      if (this.creatures.attack(nearest.id, 1)) this.effects.push("attack");
+    } else if (primaryPressed && nearest?.kind === "decoration") {
+      if (this.interaction.harvestDecoration(nearest)) this.effects.push("pickup");
     }
 
     if (!secondaryPressed) return;
@@ -482,30 +619,7 @@ export class RuntimeCore {
     }
   }
 
-  private attackCreature(origin: Vec3, direction: Vec3): boolean {
-    const length = Math.hypot(direction.x, direction.y, direction.z);
-    if (length <= ACCUMULATOR_EPSILON) return false;
-    const ray = { x: direction.x / length, y: direction.y / length, z: direction.z / length };
-    let target: { id: number; distance: number } | null = null;
-    for (const creature of this.creatures.snapshot()) {
-      const offset = {
-        x: creature.position.x - origin.x,
-        y: creature.position.y + 0.5 - origin.y,
-        z: creature.position.z - origin.z,
-      };
-      const distance = offset.x * ray.x + offset.y * ray.y + offset.z * ray.z;
-      if (distance < 0 || distance > 6) continue;
-      const miss = Math.hypot(
-        offset.x - ray.x * distance,
-        offset.y - ray.y * distance,
-        offset.z - ray.z * distance,
-      );
-      if (miss <= 0.75 && (!target || distance < target.distance)) target = { id: creature.id, distance };
-    }
-    return target ? this.creatures.attack(target.id, 1) : false;
-  }
-
-  private handleDeath(): void {
+  private handleDeath(cause: "fall" | "void" | "exhaustion" | "danger" = "danger"): void {
     this.inventory.dropOnDeath();
     this.survival.reset();
     this.player.position = cloneVector(this.respawnPosition);
@@ -516,7 +630,14 @@ export class RuntimeCore {
     this.phase = "dead";
     this.accumulator = 0;
     this.effects.push("death");
-    this.setMessage("You fell. Half your supplies were lost.", Number.POSITIVE_INFINITY);
+    const message = cause === "void"
+      ? "공허 아래로 떨어졌습니다. 물자의 절반을 잃었습니다."
+      : cause === "fall"
+        ? "너무 높은 곳에서 떨어졌습니다. 물자의 절반을 잃었습니다."
+        : cause === "exhaustion"
+          ? "기력이 다했습니다. 물자의 절반을 잃었습니다."
+          : "글룸에게 쓰러졌습니다. 물자의 절반을 잃었습니다.";
+    this.setMessage(message, Number.POSITIVE_INFINITY);
     this.publish();
   }
 
@@ -537,10 +658,13 @@ export function createRuntimeCore(options: RuntimeCoreOptions): RuntimeCore {
 export type GameRuntimeOptions = {
   seed: number;
   save: GameSaveV1 | null;
-  onSaveError: (message: string) => void;
+  onSaveError: (warning: RuntimeSaveWarning) => void;
   inputMode?: RuntimeInputMode;
   onControlError?: (message: string) => void;
+  onRuntimeError?: (message: string) => void;
 };
+
+export type RuntimeSaveWarning = "storage-full" | "save-failed";
 
 type CreatureVisual = {
   group: Group;
@@ -672,11 +796,9 @@ export class GameRuntime {
     this.lockPointer();
   }
 
-  pause(): void {
-    if (this.disposed) return;
-    this.clearInput();
-    this.core.pause();
-    if (this.controls?.isLocked) this.controls.unlock();
+  pause(): boolean {
+    if (this.disposed) return false;
+    return this.pauseForMenu(true);
   }
 
   resume(): void {
@@ -728,41 +850,53 @@ export class GameRuntime {
 
   private readonly onAnimationFrame = (now: number): void => {
     if (this.disposed) return;
-    const elapsed = Math.max(0, Math.min(MAX_FRAME_SECONDS, (now - this.lastFrameAt) / 1_000));
-    this.lastFrameAt = now;
+    this.animationFrame = null;
+    runGuardedRuntimeFrame({
+      advance: () => {
+        const elapsed = Math.max(0, Math.min(MAX_FRAME_SECONDS, (now - this.lastFrameAt) / 1_000));
+        this.lastFrameAt = now;
 
-    if (this.controls) this.controls.getDirection(this.lookDirection);
-    const frameLook = selectRuntimeLookSource(
-      this.inputMode,
-      this.touchLook,
-      {
-        yaw: this.camera.rotation.y,
-        lookDirection: {
-          x: this.lookDirection.x,
-          y: this.lookDirection.y,
-          z: this.lookDirection.z,
-        },
+        if (this.controls) this.controls.getDirection(this.lookDirection);
+        const frameLook = selectRuntimeLookSource(
+          this.inputMode,
+          this.touchLook,
+          {
+            yaw: this.camera.rotation.y,
+            lookDirection: {
+              x: this.lookDirection.x,
+              y: this.lookDirection.y,
+              z: this.lookDirection.z,
+            },
+          },
+        );
+        this.core.setInput(frameLook);
+        if (this.inputMode === "touch") {
+          const pitch = Math.asin(Math.max(-1, Math.min(1, frameLook.lookDirection.y)));
+          this.camera.rotation.set(pitch, frameLook.yaw, 0, "YXZ");
+        }
+        this.core.step(elapsed);
+        this.positionCamera();
+
+        const current = this.core.getSnapshot();
+        this.environment.update(current.timeOfDay, this.camera.position);
+        this.chunks.queueDirty(this.core.consumeDirtyChunks());
+        this.chunks.rebuildNext();
+        this.chunks.syncDecorations((key) => this.core.isDecorationHarvested(key));
+        this.syncCreatures();
+        for (const effect of this.core.consumeEffects()) this.audio.play(effect);
+
+        if (current.phase === "dead" && this.controls?.isLocked) this.controls.unlock();
+        this.renderer.render(this.scene, this.camera);
       },
-    );
-    this.core.setInput(frameLook);
-    if (this.inputMode === "touch") {
-      const pitch = Math.asin(Math.max(-1, Math.min(1, frameLook.lookDirection.y)));
-      this.camera.rotation.set(pitch, frameLook.yaw, 0, "YXZ");
-    }
-    this.core.step(elapsed);
-    this.positionCamera();
-
-    const current = this.core.getSnapshot();
-    this.environment.update(current.timeOfDay, this.camera.position);
-    this.chunks.queueDirty(this.core.consumeDirtyChunks());
-    this.chunks.rebuildNext();
-    this.chunks.syncDecorations((key) => this.core.isDecorationHarvested(key));
-    this.syncCreatures();
-    for (const effect of this.core.consumeEffects()) this.audio.play(effect);
-
-    if (current.phase === "dead" && this.controls?.isLocked) this.controls.unlock();
-    this.renderer.render(this.scene, this.camera);
-    this.animationFrame = window.requestAnimationFrame(this.onAnimationFrame);
+      schedule: () => {
+        if (!this.disposed) this.animationFrame = window.requestAnimationFrame(this.onAnimationFrame);
+      },
+      fail: () => this.core.fail(),
+      stop: () => this.stopRuntimeLoop(),
+      clearInput: () => this.clearInput(),
+      beginTeardown: () => void this.dispose(),
+      notify: () => this.options.onRuntimeError?.(RUNTIME_ERROR_MESSAGE),
+    });
   };
 
   private readonly onControlsLock = (): void => {
@@ -771,8 +905,7 @@ export class GameRuntime {
 
   private readonly onControlsUnlock = (): void => {
     if (!this.disposed && this.started) {
-      this.clearInput();
-      this.core.pause();
+      this.pauseForMenu(false);
     }
   };
 
@@ -841,10 +974,11 @@ export class GameRuntime {
   private readonly onVisibilityChange = (): void => {
     if (document.visibilityState !== "hidden") return;
     this.pause();
-    void this.queueSave();
   };
 
-  private readonly onWindowBlur = (): void => this.pause();
+  private readonly onWindowBlur = (): void => {
+    this.pause();
+  };
   private readonly onResize = (): void => this.resize();
   private readonly onPointerLockError = (): void => this.handleControlError();
 
@@ -981,8 +1115,19 @@ export class GameRuntime {
     if (this.disposed || this.inputMode !== "pointer-lock") return;
     applyRuntimeControlError({
       clearInput: () => this.clearInput(),
-      pause: () => this.core.pause(),
+      pause: () => void this.pauseForMenu(false),
       notify: this.options.onControlError,
+    });
+  }
+
+  private pauseForMenu(unlockPointer: boolean): boolean {
+    return applyRuntimePauseTransition({
+      clearInput: () => this.clearInput(),
+      pause: () => this.core.pause(),
+      unlockPointer: unlockPointer && this.controls?.isLocked
+        ? () => this.controls?.unlock()
+        : undefined,
+      queueSave: () => void this.queueSave(),
     });
   }
 
@@ -990,11 +1135,11 @@ export class GameRuntime {
     const save = this.core.createSave();
     const pending = this.saveChain.then(() => this.saveStore.save(save));
     this.saveChain = pending.catch((error: unknown) => {
-      const message = error instanceof SaveStoreError
-        ? error.message
-        : "Unable to save this world locally.";
+      const warning: RuntimeSaveWarning = error instanceof SaveStoreError
+        ? "storage-full"
+        : "save-failed";
       try {
-        this.options.onSaveError(message);
+        this.options.onSaveError(warning);
       } catch {
         // A UI reporting callback must not break the autosave chain.
       }
@@ -1002,33 +1147,42 @@ export class GameRuntime {
     return this.saveChain;
   }
 
-  private async performDispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
+  private stopRuntimeLoop(): void {
     if (this.animationFrame !== null) window.cancelAnimationFrame(this.animationFrame);
     this.animationFrame = null;
     if (this.autosaveTimer !== null) window.clearInterval(this.autosaveTimer);
     this.autosaveTimer = null;
-    this.detachListeners();
-    this.controls?.removeEventListener("lock", this.onControlsLock);
-    this.controls?.removeEventListener("unlock", this.onControlsUnlock);
-    if (this.controls?.isLocked) this.controls.unlock();
-    this.controls?.dispose();
-    this.unsubscribeCore();
-    this.listeners.clear();
+  }
 
-    await this.queueSave();
-    await this.audio.close();
-    this.chunks.dispose();
-    this.environment.dispose();
-    this.scene.remove(this.creatureRoot);
-    this.creatureVisuals.clear();
-    this.creatureRoot.clear();
-    this.creatureGeometry.dispose();
-    this.creatureMaterial.dispose();
-    this.creatureFlashMaterial.dispose();
-    this.renderer.dispose();
-    this.renderer.forceContextLoss();
-    this.scene.clear();
+  private async performDispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.stopRuntimeLoop();
+    await beginRuntimeTeardown({
+      startSave: () => this.queueSave(),
+      startAudioClose: () => this.audio.close(),
+      releases: [
+        () => this.detachListeners(),
+        () => this.controls?.removeEventListener("lock", this.onControlsLock),
+        () => this.controls?.removeEventListener("unlock", this.onControlsUnlock),
+        () => {
+          if (this.controls?.isLocked) this.controls.unlock();
+        },
+        () => this.controls?.dispose(),
+        () => this.unsubscribeCore(),
+        () => this.listeners.clear(),
+        () => this.chunks.dispose(),
+        () => this.environment.dispose(),
+        () => this.scene.remove(this.creatureRoot),
+        () => this.creatureVisuals.clear(),
+        () => this.creatureRoot.clear(),
+        () => this.creatureGeometry.dispose(),
+        () => this.creatureMaterial.dispose(),
+        () => this.creatureFlashMaterial.dispose(),
+        () => this.renderer.dispose(),
+        () => this.renderer.forceContextLoss(),
+        () => this.scene.clear(),
+      ],
+    });
   }
 }

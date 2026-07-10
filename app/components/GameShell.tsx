@@ -7,7 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { GameRuntime, InputState } from "../game/GameRuntime";
+import type { GameRuntime, InputState, RuntimeSaveWarning } from "../game/GameRuntime";
 import { SaveStore } from "../game/persistence/SaveStore";
 import type { GameSaveV1 } from "../game/persistence/saveSchema";
 import type { ItemId, RuntimeSnapshot } from "../game/types";
@@ -39,15 +39,15 @@ type RuntimeStore = {
   getSnapshot: () => RuntimeSnapshot;
 };
 
-type PendingLaunch = {
+export type PendingLaunch = {
   seed: number;
   save: GameSaveV1 | null;
 };
 
 type GameError = {
-  kind: "control" | "save" | "webgl";
+  kind: "control" | "save" | "webgl" | "runtime";
   message: string;
-  action: "resume" | "reload-save" | "retry-launch";
+  action: "resume" | "reload-save" | "retry-launch" | "retry-runtime";
 };
 
 const EMPTY_SNAPSHOT: RuntimeSnapshot = {
@@ -59,6 +59,8 @@ const EMPTY_SNAPSHOT: RuntimeSnapshot = {
   inventory: Array.from({ length: 24 }, () => null),
   timeOfDay: 0.25,
   message: null,
+  breakProgress: 0,
+  breakPulse: 0,
 };
 
 const subscribeEmpty = () => () => undefined;
@@ -70,16 +72,33 @@ function randomSeed(): number {
   return values[0];
 }
 
-function storageMessage(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return `로컬 저장 데이터를 사용할 수 없습니다. ${error.message}`;
-  }
+function storageMessage(): string {
   return "로컬 저장 데이터를 사용할 수 없습니다.";
+}
+
+export function presentSaveWarning(
+  current: string | null,
+  warning: RuntimeSaveWarning,
+): { message: string; modal: false } {
+  const message = current ?? (warning === "storage-full"
+    ? "로컬 저장 공간이 부족합니다. 공간을 확보한 뒤 계속해 주세요."
+    : "월드를 로컬에 저장하지 못했습니다. 계속 플레이할 수 있지만 진행 상황이 남지 않을 수 있습니다.");
+  return { message, modal: false };
+}
+
+export function chooseRuntimeRetryLaunch(
+  activeSave: GameSaveV1 | null,
+  pending: PendingLaunch | null,
+): PendingLaunch | null {
+  return activeSave ? { seed: activeSave.seed, save: activeSave } : pending;
 }
 
 function ReadyPanel({ onPlay }: { onPlay: () => void }) {
   return (
-    <section className="game-panel game-panel--compact" role="dialog" aria-modal="true" aria-label="시작">
+    <section className="game-panel game-panel--compact" role="dialog" aria-modal="true" aria-labelledby="ready-title">
+      <span className="panel-kicker">WORLD READY</span>
+      <h2 id="ready-title">첫 발걸음</h2>
+      <p>월드가 준비되었습니다. 시작하면 화면을 잠그고 탐험을 시작합니다.</p>
       <button type="button" className="game-button game-button--primary" onClick={onPlay} autoFocus>
         시작
       </button>
@@ -99,7 +118,10 @@ function PausePanel({
   onSaveAndExit: () => void;
 }) {
   return (
-    <section className="game-panel" role="dialog" aria-modal="true" aria-label="계속하기">
+    <section className="game-panel" role="dialog" aria-modal="true" aria-labelledby="pause-title">
+      <span className="panel-kicker">PAUSED</span>
+      <h2 id="pause-title">일시 정지</h2>
+      <p>월드는 멈춰 있습니다. 준비가 되면 다시 이어가세요.</p>
       <div className="game-panel__actions" aria-busy={busy}>
         <button type="button" className="game-button game-button--primary" onClick={onContinue} disabled={busy} autoFocus>
           계속하기
@@ -120,7 +142,10 @@ function PausePanel({
 
 function DeadPanel({ onRestart }: { onRestart: () => void }) {
   return (
-    <section className="game-panel" role="alertdialog" aria-modal="true" aria-label="안전하게 다시 시작">
+    <section className="game-panel" role="alertdialog" aria-modal="true" aria-labelledby="dead-title">
+      <span className="panel-kicker">DAWN WAITS</span>
+      <h2 id="dead-title">쓰러졌습니다</h2>
+      <p>물자의 절반을 잃었지만 안전한 시작 지점에서 다시 일어날 수 있습니다.</p>
       <button type="button" className="game-button game-button--primary" onClick={onRestart} autoFocus>
         안전하게 다시 시작
       </button>
@@ -131,6 +156,8 @@ function DeadPanel({ onRestart }: { onRestart: () => void }) {
 function ErrorPanel({ error, busy, onRetry }: { error: GameError; busy: boolean; onRetry: () => void }) {
   const title = error.kind === "webgl"
     ? "지원되는 브라우저가 필요합니다"
+    : error.kind === "runtime"
+      ? "게임을 다시 시작하세요"
     : error.kind === "control"
       ? "조작을 다시 연결하세요"
       : "저장 오류";
@@ -138,6 +165,7 @@ function ErrorPanel({ error, busy, onRetry }: { error: GameError; busy: boolean;
 
   return (
     <section className="game-panel game-panel--error" role="alertdialog" aria-modal="true" aria-labelledby="error-title">
+      <span className="panel-kicker">NOTICE</span>
       <h2 id="error-title">{title}</h2>
       <p>{error.message}</p>
       <button
@@ -160,6 +188,7 @@ export function GameShell() {
   const mountedRef = useRef(false);
   const disposingRef = useRef(false);
   const lastSaveErrorRef = useRef<string | null>(null);
+  const failedRuntimeDisposalRef = useRef<Promise<void> | null>(null);
   const launchGenerationRef = useRef(0);
   const saveCheckGenerationRef = useRef(0);
   const [saveStore] = useState(() => new SaveStore());
@@ -169,6 +198,7 @@ export function GameShell() {
   const [checkingSave, setCheckingSave] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [saveWarning, setSaveWarning] = useState<string | null>(null);
   const [gameError, setGameError] = useState<GameError | null>(null);
 
   const snapshot = useSyncExternalStore(
@@ -186,10 +216,10 @@ export function GameShell() {
       setNotice(result.recoveredFromCorruption
         ? "손상된 저장 데이터는 별도로 보관했습니다. 새 월드를 시작해 주세요."
         : null);
-    } catch (error) {
+    } catch {
       if (!mountedRef.current || request !== saveCheckGenerationRef.current) return;
       setHasSave(false);
-      setGameError({ kind: "save", message: storageMessage(error), action: "reload-save" });
+      setGameError({ kind: "save", message: storageMessage(), action: "reload-save" });
     } finally {
       if (mountedRef.current && request === saveCheckGenerationRef.current) setCheckingSave(false);
     }
@@ -246,15 +276,16 @@ export function GameShell() {
     runtimeRef.current?.setInput(input);
   }, []);
 
-  async function disposeActiveRuntime(): Promise<void> {
+  function beginDisposeActiveRuntime(): Promise<void> | null {
     const runtime = runtimeRef.current;
-    if (!runtime) return;
-    try {
-      await runtime.dispose();
-    } finally {
-      if (runtimeRef.current === runtime) runtimeRef.current = null;
-      if (mountedRef.current) setRuntimeStore(null);
-    }
+    if (!runtime) return null;
+    runtimeRef.current = null;
+    if (mountedRef.current) setRuntimeStore(null);
+    return runtime.dispose();
+  }
+
+  async function disposeActiveRuntime(): Promise<void> {
+    await beginDisposeActiveRuntime();
   }
 
   async function prepareRuntime(launch: PendingLaunch, generation: number): Promise<void> {
@@ -277,14 +308,20 @@ export function GameShell() {
             action: "resume",
           });
         },
-        onSaveError: (message) => {
-          const localized = message.includes("full")
-            ? "로컬 저장 공간이 부족합니다. 공간을 확보한 뒤 계속해 주세요."
-            : "월드를 로컬에 저장하지 못했습니다. 계속 플레이할 수 있지만 진행 상황이 남지 않을 수 있습니다.";
-          lastSaveErrorRef.current = localized;
+        onSaveError: (warning) => {
+          const presentation = presentSaveWarning(lastSaveErrorRef.current, warning);
+          lastSaveErrorRef.current = presentation.message;
           if (!mountedRef.current || disposingRef.current) return;
-          runtimeRef.current?.pause();
-          setGameError({ kind: "save", message: localized, action: "resume" });
+          setSaveWarning((current) => presentSaveWarning(current, warning).message);
+        },
+        onRuntimeError: () => {
+          if (!mountedRef.current) return;
+          setGameError({
+            kind: "runtime",
+            message: "게임 실행 중 문제가 발생했습니다. 저장된 월드에서 다시 시작해 주세요.",
+            action: "retry-runtime",
+          });
+          failedRuntimeDisposalRef.current = beginDisposeActiveRuntime();
         },
       });
 
@@ -302,6 +339,7 @@ export function GameShell() {
         getSnapshot: () => runtime?.getSnapshot() ?? EMPTY_SNAPSHOT,
       });
       setGameError(null);
+      setSaveWarning(null);
       setView("ready");
     } catch {
       if (runtime) {
@@ -332,9 +370,9 @@ export function GameShell() {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       setHasSave(false);
       await prepareRuntime({ seed: randomSeed(), save: null }, generation);
-    } catch (error) {
+    } catch {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
-      setGameError({ kind: "save", message: storageMessage(error), action: "reload-save" });
+      setGameError({ kind: "save", message: storageMessage(), action: "reload-save" });
     } finally {
       if (mountedRef.current && generation === launchGenerationRef.current) setBusy(false);
     }
@@ -356,9 +394,9 @@ export function GameShell() {
         return;
       }
       await prepareRuntime({ seed: result.save.seed, save: result.save }, generation);
-    } catch (error) {
+    } catch {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
-      setGameError({ kind: "save", message: storageMessage(error), action: "reload-save" });
+      setGameError({ kind: "save", message: storageMessage(), action: "reload-save" });
     } finally {
       if (mountedRef.current && generation === launchGenerationRef.current) setBusy(false);
     }
@@ -423,10 +461,10 @@ export function GameShell() {
       setView("start");
       await refreshAvailableSave();
       if (lastSaveErrorRef.current) setNotice(lastSaveErrorRef.current);
-    } catch (error) {
+    } catch {
       if (!mountedRef.current) return;
       setView("start");
-      setNotice(storageMessage(error));
+      setNotice(storageMessage());
     } finally {
       disposingRef.current = false;
       if (mountedRef.current) setBusy(false);
@@ -446,6 +484,35 @@ export function GameShell() {
     }
   }
 
+  async function retryRuntime(): Promise<void> {
+    if (busy) return;
+    const generation = ++launchGenerationRef.current;
+    setBusy(true);
+    setGameError(null);
+    try {
+      await failedRuntimeDisposalRef.current;
+      failedRuntimeDisposalRef.current = null;
+      const result = await saveStore.load();
+      if (!mountedRef.current || generation !== launchGenerationRef.current) return;
+      const launch = chooseRuntimeRetryLaunch(result.save, pendingLaunchRef.current);
+      if (!launch) {
+        setView("start");
+        setNotice("다시 시작할 월드가 없습니다. 새 월드를 시작해 주세요.");
+        return;
+      }
+      await prepareRuntime(launch, generation);
+    } catch {
+      if (!mountedRef.current || generation !== launchGenerationRef.current) return;
+      setGameError({
+        kind: "runtime",
+        message: "저장된 월드를 다시 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        action: "retry-runtime",
+      });
+    } finally {
+      if (mountedRef.current && generation === launchGenerationRef.current) setBusy(false);
+    }
+  }
+
   function retryError(): void {
     if (!gameError) return;
     if (gameError.action === "resume") {
@@ -454,6 +521,10 @@ export function GameShell() {
     }
     if (gameError.action === "retry-launch") {
       void retryLaunch();
+      return;
+    }
+    if (gameError.action === "retry-runtime") {
+      void retryRuntime();
       return;
     }
     setGameError(null);
@@ -478,6 +549,7 @@ export function GameShell() {
         <GameHud
           inactive={overlayActive}
           snapshot={snapshot}
+          warning={saveWarning}
           onOpenInventory={openInventory}
           onPause={() => runtimeRef.current?.pause()}
           onSelectSlot={(index) => runtimeRef.current?.selectSlot(index)}

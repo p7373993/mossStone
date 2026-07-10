@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { WORLD } from "../../app/game/config";
+import { PLAYER_SAFETY, WORLD } from "../../app/game/config";
 import {
   applyRuntimeControlError,
+  applyRuntimePauseTransition,
+  beginRuntimeTeardown,
   createRuntimeCore,
+  runGuardedRuntimeFrame,
   resolveRuntimeInputMode,
   RuntimeCleanupStack,
   selectRuntimeLookSource,
@@ -11,6 +14,7 @@ import {
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
 import type { InventorySlot } from "../../app/game/types";
+import { itemLabel } from "../../app/game/itemLabels";
 
 function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
   return {
@@ -62,7 +66,8 @@ test("runtime snapshots expose all 24 inventory slots for the crafting panel", (
 test("pause freezes simulation and resume restarts it", () => {
   const core = createRuntimeCore({ seed: 9 });
   core.step(1 / 60);
-  core.pause();
+  assert.equal(core.pause(), true);
+  assert.equal(core.pause(), false);
   const stopped = core.getSnapshot().timeOfDay;
 
   core.step(1);
@@ -73,6 +78,107 @@ test("pause freezes simulation and resume restarts it", () => {
   core.step(1 / 60);
   assert.equal(core.getSnapshot().phase, "playing");
   assert.ok(core.getSnapshot().timeOfDay > stopped);
+});
+
+test("playing-to-paused transition clears input, unlocks, and queues exactly one save", () => {
+  const transitions: string[] = [];
+  let playing = true;
+  const actions = {
+    clearInput: () => transitions.push("clear"),
+    pause: () => {
+      transitions.push("pause");
+      if (!playing) return false;
+      playing = false;
+      return true;
+    },
+    unlockPointer: () => transitions.push("unlock"),
+    queueSave: () => transitions.push("save"),
+  };
+
+  assert.equal(applyRuntimePauseTransition(actions), true);
+  assert.equal(applyRuntimePauseTransition(actions), false);
+  assert.deepEqual(transitions, [
+    "clear",
+    "pause",
+    "unlock",
+    "save",
+    "clear",
+    "pause",
+  ]);
+});
+
+test("frame failure enters error once, clears input, never reschedules, and contains callback throws", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const transitions: string[] = [];
+  let notifications = 0;
+  const actions = {
+    advance: () => {
+      transitions.push("advance");
+      throw new Error("renderer failed");
+    },
+    schedule: () => transitions.push("schedule"),
+    fail: () => core.fail(),
+    stop: () => transitions.push("stop"),
+    clearInput: () => transitions.push("clear"),
+    beginTeardown: () => transitions.push("teardown"),
+    notify: () => {
+      notifications += 1;
+      throw new Error("UI callback failed");
+    },
+  };
+
+  assert.doesNotThrow(() => runGuardedRuntimeFrame(actions));
+  assert.equal(core.getSnapshot().phase, "error");
+  assert.equal(notifications, 1);
+  assert.deepEqual(transitions, ["advance", "stop", "clear", "teardown"]);
+
+  assert.doesNotThrow(() => runGuardedRuntimeFrame(actions));
+  assert.equal(notifications, 1);
+  assert.equal(transitions.includes("schedule"), false);
+});
+
+test("teardown starts save and audio before synchronously releasing every resource", async () => {
+  const transitions: string[] = [];
+  let finishSave!: () => void;
+  const pendingSave = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  let settled = false;
+
+  const teardown = beginRuntimeTeardown({
+    startSave: () => {
+      transitions.push("save:start");
+      return pendingSave;
+    },
+    startAudioClose: () => {
+      transitions.push("audio:start");
+      return Promise.resolve();
+    },
+    releases: [
+      () => transitions.push("listeners:release"),
+      () => {
+        transitions.push("renderer:throw");
+        throw new Error("cleanup failed");
+      },
+      () => transitions.push("context:release"),
+    ],
+  });
+  void teardown.then(() => {
+    settled = true;
+  });
+
+  assert.deepEqual(transitions, [
+    "save:start",
+    "audio:start",
+    "listeners:release",
+    "renderer:throw",
+    "context:release",
+  ]);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  finishSave();
+  await teardown;
+  assert.equal(settled, true);
 });
 
 test("the paused inventory can craft without advancing the world", () => {
@@ -90,6 +196,7 @@ test("the paused inventory can craft without advancing the world", () => {
   assert.equal(core.craft("workbench"), true);
   assert.equal(core.getSnapshot().timeOfDay, stopped);
   assert.deepEqual(core.getSnapshot().inventory[0], { item: "workbench", count: 1 });
+  assert.equal(core.getSnapshot().message, `${itemLabel("workbench")} 제작 완료`);
 });
 
 test("time of day wraps into the normalized day range", () => {
@@ -223,4 +330,132 @@ test("death drops half of supplies, resets survival, and respawns at the seeded 
   assert.deepEqual(respawned.player.velocity, { x: 0, y: 0, z: 0 });
   assert.equal(respawned.player.position.x, Math.floor(WORLD.size / 2) + 0.5);
   assert.equal(respawned.player.position.z, Math.floor(WORLD.size / 2) + 0.5);
+});
+
+function runUntilSettled(core: ReturnType<typeof createRuntimeCore>, maximumFrames = 600): void {
+  for (let frame = 0; frame < maximumFrames; frame += 1) {
+    core.step(1 / 60);
+    if (core.getSnapshot().phase === "dead" || core.player.grounded) return;
+  }
+  assert.fail("player did not land or die within the frame budget");
+}
+
+test("safe falls preserve health while longer falls apply whole-block damage", () => {
+  const safe = createRuntimeCore({ seed: 9 });
+  const safeSurface = safe.world.surfaceY(
+    Math.floor(safe.player.position.x),
+    Math.floor(safe.player.position.z),
+  ) + 1;
+  safe.player.position.y = safeSurface + PLAYER_SAFETY.safeFallDistance;
+  safe.player.velocity.y = 0;
+  runUntilSettled(safe);
+  assert.equal(safe.getSnapshot().health, 10);
+  assert.notEqual(safe.getSnapshot().phase, "dead");
+
+  const damaging = createRuntimeCore({ seed: 9 });
+  const damagingSurface = damaging.world.surfaceY(
+    Math.floor(damaging.player.position.x),
+    Math.floor(damaging.player.position.z),
+  ) + 1;
+  damaging.player.position.y = damagingSurface + PLAYER_SAFETY.safeFallDistance + 3;
+  damaging.player.velocity.y = 0;
+  runUntilSettled(damaging);
+  assert.equal(damaging.getSnapshot().health, 7);
+  assert.equal(damaging.getSnapshot().phase, "playing");
+});
+
+test("lethal falls and the void use normal death drops and safe respawn", () => {
+  for (const cause of ["fall", "void"] as const) {
+    const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+    inventory[0] = { item: "stone", count: 5 };
+    const core = createRuntimeCore({
+      seed: 9,
+      save: savedGame({
+        player: {
+          ...savedGame().player,
+          inventory,
+          health: cause === "fall" ? 2 : 10,
+        },
+      }),
+    });
+
+    if (cause === "fall") {
+      const surface = core.world.surfaceY(
+        Math.floor(core.player.position.x),
+        Math.floor(core.player.position.z),
+      ) + 1;
+      core.player.position.y = surface + PLAYER_SAFETY.safeFallDistance + 5;
+      core.player.velocity.y = 0;
+      runUntilSettled(core);
+    } else {
+      core.player.position.y = PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon;
+      core.step(1 / 60);
+    }
+
+    const snapshot = core.getSnapshot();
+    const respawned = core.createSave(101);
+    assert.equal(snapshot.phase, "dead");
+    assert.deepEqual(snapshot.inventory[0], { item: "stone", count: 2 });
+    assert.equal(respawned.player.position.x, Math.floor(WORLD.size / 2) + 0.5);
+    assert.equal(respawned.player.position.z, Math.floor(WORLD.size / 2) + 0.5);
+    assert.ok(snapshot.message?.includes(cause === "void" ? "공허" : "떨어"));
+  }
+});
+
+test("directly supplied invalid typed saves fall back to a safe spawn", () => {
+  const invalid = savedGame();
+  invalid.player.position.x = 1e308;
+  invalid.player.velocity.y = -1e308;
+
+  const core = createRuntimeCore({ seed: 9, save: invalid });
+  const restored = core.createSave(1);
+
+  assert.equal(restored.player.position.x, Math.floor(WORLD.size / 2) + 0.5);
+  assert.equal(restored.player.position.z, Math.floor(WORLD.size / 2) + 0.5);
+  assert.deepEqual(restored.player.velocity, { x: 0, y: 0, z: 0 });
+});
+
+test("holding primary through air cancels partial mining progress", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const eye = core.player.eyePosition;
+  const target = {
+    x: Math.floor(eye.x),
+    y: Math.floor(eye.y),
+    z: Math.floor(eye.z) - 2,
+  };
+  core.world.setBlock(target.x, target.y, target.z, 3);
+  core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+  for (let frame = 0; frame < 48; frame += 1) core.step(1 / 60);
+
+  core.setInput({ lookDirection: { x: 0, y: 1, z: 0 } });
+  core.step(1 / 60);
+  core.setInput({ lookDirection: { x: 0, y: 0, z: -1 } });
+  for (let frame = 0; frame < 48; frame += 1) core.step(1 / 60);
+
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), 3);
+  for (let frame = 0; frame < 42; frame += 1) core.step(1 / 60);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), 0);
+});
+
+test("runtime snapshots publish bounded mining progress and monotonic completion pulses", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const eye = core.player.eyePosition;
+  const first = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) - 2 };
+  core.world.setBlock(first.x, first.y, first.z, 3);
+  core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+
+  for (let frame = 0; frame < 45; frame += 1) core.step(1 / 60);
+  assert.ok(Math.abs(core.getSnapshot().breakProgress - 0.5) < 1e-9);
+  assert.equal(core.getSnapshot().breakPulse, 0);
+  for (let frame = 0; frame < 45; frame += 1) core.step(1 / 60);
+  assert.equal(core.getSnapshot().breakProgress, 0);
+  assert.equal(core.getSnapshot().breakPulse, 1);
+
+  const second = { ...first, z: first.z - 1 };
+  core.world.setBlock(second.x, second.y, second.z, 1);
+  core.setInput({ primary: false });
+  core.step(1 / 60);
+  core.setInput({ primary: true });
+  for (let frame = 0; frame < 27; frame += 1) core.step(1 / 60);
+  assert.equal(core.getSnapshot().breakPulse, 2);
 });

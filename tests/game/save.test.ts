@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SaveStore, SaveStoreError, type SaveDriver } from "../../app/game/persistence/SaveStore";
 import { parseGameSave } from "../../app/game/persistence/saveSchema";
+import { PHYSICS, PLAYER_SAFETY, WORLD } from "../../app/game/config";
+import { PLAYER_WIDTH } from "../../app/game/math/collision";
 import { BLOCK } from "../../app/game/types";
 
 function validSave() {
@@ -71,6 +73,57 @@ test("rejects invalid save and player numeric ranges", () => {
   ];
 
   for (const candidate of invalid) assert.throws(() => parseGameSave(candidate));
+});
+
+test("accepts safe player endpoints and rejects operationally extreme vectors", () => {
+  const base = validSave();
+  const halfWidth = PLAYER_WIDTH / 2;
+  const safeEndpoints = [
+    {
+      position: { x: halfWidth, y: PLAYER_SAFETY.voidY, z: halfWidth },
+      velocity: {
+        x: -PHYSICS.sprintSpeed,
+        y: -PLAYER_SAFETY.maximumSavedVerticalSpeed,
+        z: PHYSICS.sprintSpeed,
+      },
+    },
+    {
+      position: {
+        x: WORLD.size - halfWidth,
+        y: PLAYER_SAFETY.maximumSavedY,
+        z: WORLD.size - halfWidth,
+      },
+      velocity: {
+        x: PHYSICS.sprintSpeed,
+        y: PLAYER_SAFETY.maximumSavedVerticalSpeed,
+        z: -PHYSICS.sprintSpeed,
+      },
+    },
+  ];
+
+  for (const endpoint of safeEndpoints) {
+    assert.deepEqual(
+      parseGameSave({ ...base, player: { ...base.player, ...endpoint } }).player,
+      { ...base.player, ...endpoint },
+    );
+  }
+
+  const invalidVectors = [
+    { position: { ...base.player.position, x: halfWidth - PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { position: { ...base.player.position, x: WORLD.size - halfWidth + PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { position: { ...base.player.position, y: PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { position: { ...base.player.position, y: PLAYER_SAFETY.maximumSavedY + PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { position: { ...base.player.position, x: 1e308 } },
+    { velocity: { ...base.player.velocity, x: PHYSICS.sprintSpeed + PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { velocity: { ...base.player.velocity, y: PLAYER_SAFETY.maximumSavedVerticalSpeed + PLAYER_SAFETY.boundaryEpsilon * 2 } },
+    { velocity: { ...base.player.velocity, z: -1e308 } },
+  ];
+  for (const playerOverride of invalidVectors) {
+    assert.throws(() => parseGameSave({
+      ...base,
+      player: { ...base.player, ...playerOverride },
+    }));
+  }
 });
 
 test("rejects fractional coordinates and unknown block IDs", () => {
@@ -202,6 +255,18 @@ test("quarantines a corrupt active save under a timestamped key", async () => {
     corruptKey: "corrupt-1700000000123",
     raw,
   }]);
+});
+
+test("quarantines an active save with extreme player coordinates", async () => {
+  const driver = new MemorySaveDriver();
+  const raw = validSave();
+  raw.player.position.x = 1e308;
+  driver.values.set("active", raw);
+  const store = new SaveStore(driver, () => 1_700_000_000_789);
+
+  assert.deepEqual(await store.load(), { save: null, recoveredFromCorruption: true });
+  assert.equal(driver.values.has("active"), false);
+  assert.equal(driver.values.get("corrupt-1700000000789"), raw);
 });
 
 test("quarantines a present active key whose value is undefined", async () => {

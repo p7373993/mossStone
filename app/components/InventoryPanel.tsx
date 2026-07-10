@@ -1,23 +1,8 @@
 "use client";
 
 import { InventorySystem, RECIPES } from "../game/systems/InventorySystem";
+import { ITEM_LABELS } from "../game/itemLabels";
 import type { InventorySlot, ItemId } from "../game/types";
-
-const ITEM_LABELS: Record<ItemId, string> = {
-  grass: "이끼 잔디",
-  dirt: "흙",
-  stone: "돌",
-  log: "통나무",
-  leaves: "잎",
-  amber: "호박석",
-  sand: "모래",
-  workbench: "작업대",
-  wood_pick: "나무 곡괭이",
-  stone_pick: "돌 곡괭이",
-  stone_axe: "돌 도끼",
-  amber_lamp: "호박빛 등불",
-  redberry: "붉은 열매",
-};
 
 type RecipeId = keyof typeof RECIPES;
 

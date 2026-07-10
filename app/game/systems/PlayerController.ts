@@ -16,6 +16,10 @@ export type PlayerInput = {
   yaw?: number;
 };
 
+export type PlayerStepResult = {
+  landedDistance: number;
+};
+
 export class PlayerController {
   static readonly width = PLAYER_WIDTH;
   static readonly height = PLAYER_HEIGHT;
@@ -35,8 +39,8 @@ export class PlayerController {
     return { x: this.position.x, y: this.position.y + PLAYER_EYE_HEIGHT, z: this.position.z };
   }
 
-  step(dt: number, world: World, input: PlayerInput, cameraYaw?: number): void {
-    if (!Number.isFinite(dt) || dt <= 0) return;
+  step(dt: number, world: World, input: PlayerInput, cameraYaw?: number): PlayerStepResult {
+    if (!Number.isFinite(dt) || dt <= 0) return { landedDistance: 0 };
     const frameDt = Math.min(dt, 1 / 20);
     const requestedYaw = cameraYaw ?? input.yaw;
     if (requestedYaw !== undefined && Number.isFinite(requestedYaw)) this.yaw = requestedYaw;
@@ -61,9 +65,27 @@ export class PlayerController {
     }
 
     const result = moveAabb(world, this.position, this.velocity, frameDt);
-    this.position = result.position;
-    this.velocity = result.velocity;
+    const position = { ...result.position };
+    const velocity = { ...result.velocity };
+    const halfWidth = PLAYER_WIDTH / 2;
+    const minimumX = halfWidth;
+    const maximumX = world.width - halfWidth;
+    const minimumZ = halfWidth;
+    const maximumZ = world.depth - halfWidth;
+    const clampedX = Math.max(minimumX, Math.min(maximumX, position.x));
+    const clampedZ = Math.max(minimumZ, Math.min(maximumZ, position.z));
+    if (clampedX !== position.x) velocity.x = 0;
+    if (clampedZ !== position.z) velocity.z = 0;
+    position.x = clampedX;
+    position.z = clampedZ;
+
+    const landedDistance = result.grounded
+      ? this.fallDistance + result.fallDistance
+      : 0;
+    this.position = position;
+    this.velocity = velocity;
     this.grounded = result.grounded;
     this.fallDistance = this.grounded ? 0 : this.fallDistance + result.fallDistance;
+    return { landedDistance };
   }
 }

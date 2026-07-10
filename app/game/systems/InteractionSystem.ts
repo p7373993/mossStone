@@ -48,6 +48,29 @@ export type VoxelHit = {
   distance: number;
 };
 
+export type BlockPrimaryCandidate = {
+  kind: "block";
+  distance: number;
+  hit: VoxelHit;
+};
+
+export type CreaturePrimaryCandidate = {
+  kind: "creature";
+  id: number;
+  distance: number;
+};
+
+export type DecorationPrimaryCandidate = {
+  kind: "decoration";
+  key: string;
+  distance: number;
+};
+
+export type PrimaryTargetCandidate =
+  | BlockPrimaryCandidate
+  | CreaturePrimaryCandidate
+  | DecorationPrimaryCandidate;
+
 type RayAxis = { step: -1 | 0 | 1; maximum: number; delta: number };
 type BlockTarget = Vec3 | VoxelHit;
 
@@ -135,16 +158,67 @@ export function raycastVoxel(
   }
 }
 
+export function findCreatureRayCandidate(
+  creatures: ReadonlyArray<{ id: number; position: Vec3 }>,
+  origin: Vec3,
+  direction: Vec3,
+  maximumDistance: number = PHYSICS.reach,
+): CreaturePrimaryCandidate | null {
+  if (!finiteVector(origin) || !Number.isFinite(maximumDistance) || maximumDistance <= 0) return null;
+  const ray = normalized(direction);
+  if (!ray) return null;
+  const reach = Math.min(PHYSICS.reach, maximumDistance);
+  let target: CreaturePrimaryCandidate | null = null;
+
+  for (const creature of creatures) {
+    if (!Number.isInteger(creature.id) || !finiteVector(creature.position)) continue;
+    const offset = {
+      x: creature.position.x - origin.x,
+      y: creature.position.y + 0.5 - origin.y,
+      z: creature.position.z - origin.z,
+    };
+    const distance = offset.x * ray.x + offset.y * ray.y + offset.z * ray.z;
+    if (distance < 0 || distance > reach) continue;
+    const miss = Math.hypot(
+      offset.x - ray.x * distance,
+      offset.y - ray.y * distance,
+      offset.z - ray.z * distance,
+    );
+    if (miss <= 0.75 && (!target || distance < target.distance)) {
+      target = { kind: "creature", id: creature.id, distance };
+    }
+  }
+  return target;
+}
+
+export function resolveNearestPrimaryTarget(
+  block: BlockPrimaryCandidate | null,
+  creature: CreaturePrimaryCandidate | null,
+  decoration: DecorationPrimaryCandidate | null,
+): PrimaryTargetCandidate | null {
+  const entity = creature && decoration
+    ? creature.distance <= decoration.distance ? creature : decoration
+    : creature ?? decoration;
+  if (block && (!entity || block.distance <= entity.distance + EPSILON)) return block;
+  return entity;
+}
+
 export class InteractionSystem {
   readonly dirtyChunks = new Set<string>();
   readonly harvestedDecorations = new Set<string>();
   private breakingKey: string | null = null;
   private breakingElapsed = 0;
+  private breakingHardness = 0;
 
   constructor(
     private readonly world: World,
     private readonly inventory: InventorySystem,
   ) {}
+
+  get breakProgress(): number {
+    if (this.breakingKey === null || this.breakingHardness <= 0) return 0;
+    return Math.max(0, Math.min(1, this.breakingElapsed / this.breakingHardness));
+  }
 
   breakBlock(target: BlockTarget, dt: number, selectedSlot = 0): boolean {
     const position = targetBlock(target);
@@ -159,6 +233,7 @@ export class InteractionSystem {
     if (key !== this.breakingKey) {
       this.breakingKey = key;
       this.breakingElapsed = 0;
+      this.breakingHardness = BLOCK_HARDNESS[block];
     }
     const selected = this.inventory.slots[selectedSlot];
     this.breakingElapsed += dt * toolSpeed(selected?.item, block);
@@ -206,12 +281,16 @@ export class InteractionSystem {
     return true;
   }
 
-  harvestDecoration(origin: Vec3, direction: Vec3, maximumDistance: number = PHYSICS.reach): boolean {
-    if (!finiteVector(origin) || !Number.isFinite(maximumDistance) || maximumDistance <= 0) return false;
+  decorationCandidate(
+    origin: Vec3,
+    direction: Vec3,
+    maximumDistance: number = PHYSICS.reach,
+  ): DecorationPrimaryCandidate | null {
+    if (!finiteVector(origin) || !Number.isFinite(maximumDistance) || maximumDistance <= 0) return null;
     const ray = normalized(direction);
-    if (!ray) return false;
+    if (!ray) return null;
     const reach = Math.min(PHYSICS.reach, maximumDistance);
-    let selected: { key: string; distance: number } | null = null;
+    let selected: DecorationPrimaryCandidate | null = null;
 
     for (const decoration of this.world.decorations()) {
       if (decoration.kind !== "redberry" || this.harvestedDecorations.has(decoration.key)) continue;
@@ -234,11 +313,28 @@ export class InteractionSystem {
       ) > DECORATION_RADIUS) {
         continue;
       }
-      if (!selected || distance < selected.distance) selected = { key: decoration.key, distance };
+      if (!selected || distance < selected.distance) {
+        selected = { kind: "decoration", key: decoration.key, distance };
+      }
     }
 
-    if (!selected || !this.inventory.add("redberry", 2)) return false;
-    this.harvestedDecorations.add(selected.key);
+    return selected;
+  }
+
+  harvestDecoration(candidate: DecorationPrimaryCandidate): boolean {
+    if (
+      candidate.kind !== "decoration" ||
+      !Number.isFinite(candidate.distance) ||
+      candidate.distance < 0 ||
+      candidate.distance > PHYSICS.reach ||
+      this.harvestedDecorations.has(candidate.key) ||
+      !this.world.decorations().some((decoration) =>
+        decoration.kind === "redberry" && decoration.key === candidate.key)
+      || !this.inventory.add("redberry", 2)
+    ) {
+      return false;
+    }
+    this.harvestedDecorations.add(candidate.key);
     return true;
   }
 
@@ -258,6 +354,7 @@ export class InteractionSystem {
   private resetBreaking(): void {
     this.breakingKey = null;
     this.breakingElapsed = 0;
+    this.breakingHardness = 0;
   }
 
   private markDirty(position: Vec3): void {

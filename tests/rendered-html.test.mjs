@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -93,4 +94,89 @@ test("server-renders the Moss and Stone launch shell", async () => {
     html,
     /codex-preview|react-loading-skeleton|Your site is taking shape|\/favicon\.svg|\/file\.svg|\/globe\.svg|\/window\.svg/,
   );
+});
+
+test("mining HUD exposes accessible progress and code-native reduced-motion debris", async () => {
+  const [hud, css] = await Promise.all([
+    readFile(new URL("../app/components/GameHud.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(hud, /role="progressbar"/);
+  assert.match(hud, /aria-label="채굴 진행도"/);
+  assert.match(hud, /key=\{snapshot\.breakPulse\}/);
+  assert.match(hud, /break-debris__piece/);
+  assert.match(css, /\.break-progress/);
+  assert.match(css, /\.break-debris__piece/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.break-debris/);
+});
+
+test("save failures use a persistent non-modal HUD warning", async () => {
+  const [shell, hud] = await Promise.all([
+    readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/GameHud.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(shell, /const \[saveWarning, setSaveWarning\]/);
+  assert.match(shell, /warning=\{saveWarning\}/);
+  assert.match(hud, /className="hud-save-warning"/);
+  assert.match(hud, /role="status"/);
+  assert.doesNotMatch(shell, /onSaveError:[\s\S]{0,500}runtimeRef\.current\?\.pause\(\)/);
+});
+
+test("runtime failures expose a retry overlay and begin teardown", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+
+  assert.match(shell, /onRuntimeError:/);
+  assert.match(shell, /kind: "runtime"/);
+  assert.match(shell, /action: "retry-runtime"/);
+  assert.match(shell, /beginDisposeActiveRuntime/);
+  assert.match(shell, /chooseRuntimeRetryLaunch/);
+});
+
+test("coarse-pointer landscape keeps touch look above the 44px hotbar", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const scopedHeader = "@media (pointer: coarse) and (max-height: 620px) and (orientation: landscape)";
+  const scopedStart = css.indexOf(scopedHeader);
+  assert.ok(scopedStart >= 0, "missing coarse-pointer landscape media query");
+  const scopedEnd = css.indexOf("@media", scopedStart + scopedHeader.length);
+  const scopedRule = css.slice(scopedStart, scopedEnd < 0 ? css.length : scopedEnd);
+
+  assert.match(scopedRule, /\.touch-look \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ 148px\);[\s\S]*?height: 72px;/);
+  assert.match(scopedRule, /\.hotbar-rail \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ 96px\);/);
+  assert.match(css, /@media \(pointer: coarse\) \{[\s\S]*?\.hotbar-slot \{[\s\S]*?height: 44px;/);
+});
+
+test("repository identity and handoff docs describe Moss and Stone", async () => {
+  const [packageText, lockText, readme] = await Promise.all([
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+    readFile(new URL("../package-lock.json", import.meta.url), "utf8"),
+    readFile(new URL("../README.md", import.meta.url), "utf8"),
+  ]);
+  const packageJson = JSON.parse(packageText);
+  const packageLock = JSON.parse(lockText);
+
+  assert.equal(packageJson.name, "moss-and-stone");
+  assert.equal(packageLock.name, "moss-and-stone");
+  assert.equal(packageLock.packages[""].name, "moss-and-stone");
+  assert.match(readme, /^# MOSS & STONE/m);
+  assert.match(readme, /## 조작법/);
+  assert.match(readme, /## 주요 기능/);
+  assert.match(readme, /npm run dev/);
+  assert.match(readme, /기기.*로컬|로컬.*기기/);
+  assert.match(readme, /오리지널 프로젝트/);
+  assert.match(readme, /Mojang.*관련이 없습니다/);
+  assert.doesNotMatch(readme, /starter|loading[- ]skeleton/i);
+});
+
+test("runtime panels preserve their descriptive hierarchy and Korean copy", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+
+  for (const kicker of ["WORLD READY", "PAUSED", "DAWN WAITS", "NOTICE"]) {
+    assert.match(shell, new RegExp(`panel-kicker[^>]*>${kicker}<`));
+  }
+  assert.match(shell, /<h2[^>]*>첫 발걸음<\/h2>/);
+  assert.match(shell, /<h2[^>]*>일시 정지<\/h2>/);
+  assert.match(shell, /<h2[^>]*>쓰러졌습니다<\/h2>/);
+  assert.match(shell, /물자의 절반/);
 });

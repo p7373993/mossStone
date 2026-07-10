@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PHYSICS } from "../../app/game/config";
-import { moveAabb } from "../../app/game/math/collision";
-import { InteractionSystem, raycastVoxel } from "../../app/game/systems/InteractionSystem";
+import { PHYSICS, PLAYER_SAFETY } from "../../app/game/config";
+import { PLAYER_WIDTH, moveAabb } from "../../app/game/math/collision";
+import {
+  findCreatureRayCandidate,
+  InteractionSystem,
+  raycastVoxel,
+  resolveNearestPrimaryTarget,
+} from "../../app/game/systems/InteractionSystem";
 import { InventorySystem } from "../../app/game/systems/InventorySystem";
 import { PlayerController } from "../../app/game/systems/PlayerController";
 import { BLOCK } from "../../app/game/types";
@@ -91,6 +96,58 @@ test("grounded player jumps and fall distance resets after landing", () => {
   assert.equal(player.fallDistance, 0);
 });
 
+test("player reports completed landing distance before resetting accumulation", () => {
+  const world = World.empty(8, 8, 8);
+  for (let x = 0; x < 8; x += 1) {
+    for (let z = 0; z < 8; z += 1) world.setBlock(x, 0, z, BLOCK.STONE);
+  }
+  const player = new PlayerController({ x: 4, y: 5, z: 4 });
+  let landedDistance = 0;
+
+  for (let frame = 0; frame < 240 && landedDistance === 0; frame += 1) {
+    ({ landedDistance } = player.step(1 / 60, world, {
+      forward: 0,
+      right: 0,
+      jump: false,
+      sprint: false,
+    }));
+  }
+
+  assert.ok(landedDistance > PLAYER_SAFETY.safeFallDistance);
+  assert.equal(player.grounded, true);
+  assert.equal(player.fallDistance, 0);
+});
+
+test("player center is clamped to horizontal world bounds and only the clamped axis stops", () => {
+  const world = World.empty(8, 8, 8);
+  const halfWidth = PLAYER_WIDTH / 2;
+  const player = new PlayerController({ x: halfWidth, y: 4, z: 4 });
+
+  player.step(1 / 20, world, {
+    forward: 1,
+    right: -1,
+    jump: false,
+    sprint: true,
+    yaw: 0,
+  });
+
+  assert.equal(player.position.x, halfWidth);
+  assert.equal(player.velocity.x, 0);
+  assert.ok(player.position.z < 4);
+  assert.ok(player.velocity.z < 0);
+
+  player.position = { x: world.width - halfWidth, y: 4, z: world.depth - halfWidth };
+  player.step(1 / 20, world, {
+    forward: -1,
+    right: 1,
+    jump: false,
+    sprint: true,
+    yaw: 0,
+  });
+  assert.equal(player.position.x, world.width - halfWidth);
+  assert.equal(player.position.z, world.depth - halfWidth);
+});
+
 test("voxel DDA normalizes direction and enforces the six-block reach cap", () => {
   const world = World.empty(16, 4, 4);
   world.setBlock(4, 1, 1, BLOCK.STONE);
@@ -156,6 +213,24 @@ test("breaking accumulates progress across calls", () => {
   assert.equal(interaction.breakBlock(target, 0.6), false);
   assert.equal(interaction.breakBlock(target, 0.3), true);
   assert.equal(world.getBlock(1, 1, 1), BLOCK.AIR);
+});
+
+test("breaking exposes bounded progress and resets it after cancellation or completion", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  const interaction = new InteractionSystem(world, new InventorySystem());
+  const target = { x: 1, y: 1, z: 1 };
+
+  assert.equal(interaction.breakProgress, 0);
+  interaction.breakBlock(target, 0.75);
+  assert.equal(interaction.breakProgress, 0.5);
+  interaction.breakBlock(target, 100);
+  assert.equal(interaction.breakProgress, 0);
+
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  interaction.breakBlock(target, 0.75);
+  interaction.cancelBreak();
+  assert.equal(interaction.breakProgress, 0);
 });
 
 test("cancelling a break discards partial progress on the same target", () => {
@@ -235,10 +310,14 @@ test("redberry decoration harvesting selects within reach and cannot duplicate f
   const interaction = new InteractionSystem(world, inventory);
   const origin = { x: decoration.position.x, y: decoration.position.y, z: decoration.position.z - 2 };
 
-  assert.equal(interaction.harvestDecoration(origin, { x: 0, y: 0, z: 1 }), true);
+  const candidate = interaction.decorationCandidate(origin, { x: 0, y: 0, z: 1 });
+  assert.ok(candidate);
+  assert.equal(candidate.key, decoration.key);
+  assert.ok(candidate.distance <= PHYSICS.reach);
+  assert.equal(interaction.harvestDecoration(candidate), true);
   assert.equal(inventory.count("redberry"), 2);
   assert.equal(interaction.isDecorationHarvested(decoration.key), true);
-  assert.equal(interaction.harvestDecoration(origin, { x: 0, y: 0, z: 1 }), false);
+  assert.equal(interaction.harvestDecoration(candidate), false);
   assert.equal(inventory.count("redberry"), 2);
 });
 
@@ -250,7 +329,65 @@ test("redberry decoration harvesting rejects a decoration beyond the six-block r
   const interaction = new InteractionSystem(world, inventory);
   const origin = { x: decoration.position.x, y: decoration.position.y, z: decoration.position.z - 7 };
 
-  assert.equal(interaction.harvestDecoration(origin, { x: 0, y: 0, z: 1 }), false);
+  assert.equal(interaction.decorationCandidate(origin, { x: 0, y: 0, z: 1 }), null);
   assert.equal(interaction.isDecorationHarvested(decoration.key), false);
   assert.equal(inventory.count("redberry"), 0);
+});
+
+test("nearest primary target lets closer creatures and berries win over farther blocks", () => {
+  const block = {
+    kind: "block" as const,
+    distance: 4,
+    hit: {
+      block: { x: 4, y: 2, z: 4 },
+      normal: { x: 0, y: 0, z: -1 },
+      distance: 4,
+    },
+  };
+  const creature = { kind: "creature" as const, id: 7, distance: 2 };
+  const decoration = { kind: "decoration" as const, key: "berry", distance: 1.5 };
+
+  assert.equal(resolveNearestPrimaryTarget(block, creature, null)?.kind, "creature");
+  assert.equal(resolveNearestPrimaryTarget(block, null, decoration)?.kind, "decoration");
+});
+
+test("nearest primary target gives block occlusion precedence on nearer and epsilon-tied hits", () => {
+  const block = {
+    kind: "block" as const,
+    distance: 2,
+    hit: {
+      block: { x: 2, y: 2, z: 2 },
+      normal: { x: 0, y: 0, z: -1 },
+      distance: 2,
+    },
+  };
+  const nearerBlock = resolveNearestPrimaryTarget(
+    block,
+    { kind: "creature", id: 7, distance: 3 },
+    { kind: "decoration", key: "berry", distance: 4 },
+  );
+  const tiedBlock = resolveNearestPrimaryTarget(
+    block,
+    { kind: "creature", id: 7, distance: 2 - 5e-11 },
+    { kind: "decoration", key: "berry", distance: 2 },
+  );
+  const entityTie = resolveNearestPrimaryTarget(
+    null,
+    { kind: "creature", id: 7, distance: 2 },
+    { kind: "decoration", key: "berry", distance: 2 },
+  );
+
+  assert.equal(nearerBlock?.kind, "block");
+  assert.equal(tiedBlock?.kind, "block");
+  assert.equal(entityTie?.kind, "creature");
+});
+
+test("creature ray candidates expose the nearest in-reach id and distance", () => {
+  const candidate = findCreatureRayCandidate([
+    { id: 1, position: { x: 2, y: 0, z: 0 } },
+    { id: 2, position: { x: 4, y: 0, z: 0 } },
+    { id: 3, position: { x: 7, y: 0, z: 0 } },
+  ], { x: 0, y: 0.5, z: 0 }, { x: 1, y: 0, z: 0 });
+
+  assert.deepEqual(candidate, { kind: "creature", id: 1, distance: 2 });
 });

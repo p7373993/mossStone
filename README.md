@@ -1,98 +1,52 @@
-# vinext-starter
+# MOSS & STONE
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+채집하고, 만들고, 첫 밤을 견디는 브라우저 복셀 생존 게임입니다. 절차적으로 생성되는 96×96 월드에서 자원을 모으고 도구와 등불을 제작하며 밤에 나타나는 글룸을 상대합니다.
 
-## Prerequisites
+## 주요 기능
 
-- Node.js `>=22.13.0`
+- 파괴와 설치가 가능한 청크 기반 복셀 월드
+- 체력, 배고픔, 낙하 피해, 사망 후 안전한 재시작
+- 24칸 인벤토리, 8칸 단축 슬롯, 다섯 가지 제작법
+- 낮과 밤의 순환, 붉은 열매 채집, 글룸 전투
+- 키보드·마우스와 터치 조작 지원
+- IndexedDB를 이용한 자동 저장과 이어하기
 
-## Quick Start
+## 조작법
+
+### 키보드와 마우스
+
+- `W A S D`: 이동
+- `Shift`: 달리기
+- `Space`: 점프
+- 마우스 왼쪽: 채굴, 채집, 공격
+- 마우스 오른쪽: 블록 설치 또는 붉은 열매 먹기
+- `1`–`8` 또는 마우스 휠: 단축 슬롯 선택
+- `E`: 인벤토리와 제작
+- `Escape`: 일시 정지
+
+### 터치
+
+화면의 이동 패드, 시점 영역, 점프·채굴·사용 버튼으로 조작합니다.
+
+## 로컬 실행
+
+Node.js 22.13 이상이 필요합니다.
 
 ```bash
 npm install
 npm run dev
+```
+
+검증 명령:
+
+```bash
+npm test
+npm run lint
 npm run build
 ```
 
-This starter does not use `wrangler.jsonc`.
+저장 데이터는 계정 서버가 아니라 현재 기기의 브라우저 로컬 저장소에만 남습니다. 브라우저 데이터 삭제, 비공개 모드, 다른 기기에서는 이어할 수 없습니다.
 
-## Included Shape
+## 프로젝트 안내
 
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
-```
-
-## Optional Dispatch-Owned ChatGPT Sign-In
-
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
-
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
-
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
-
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
-
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
-
-## Useful Commands
-
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
-
-## Learn More
-
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+MOSS & STONE은 자체 코드, 절차적 그래픽, 사운드와 세계관으로 만든 오리지널 프로젝트입니다. Mojang Studios 또는 Microsoft와 관련이 없습니다.
