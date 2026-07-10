@@ -2,7 +2,7 @@ import { PHYSICS, WORLD } from "../config";
 import { playerAabbIntersectsVoxel } from "../math/collision";
 import { BLOCK, type BlockId, type ItemId, type Vec3 } from "../types";
 import { blockDefinition } from "../world/blocks";
-import type { World } from "../world/World";
+import type { Decoration, World } from "../world/World";
 import type { InventorySystem } from "./InventorySystem";
 
 const EPSILON = 1e-10;
@@ -209,11 +209,14 @@ export class InteractionSystem {
   private breakingKey: string | null = null;
   private breakingElapsed = 0;
   private breakingHardness = 0;
+  private readonly decorations: ReadonlyArray<Decoration>;
 
   constructor(
     private readonly world: World,
     private readonly inventory: InventorySystem,
-  ) {}
+  ) {
+    this.decorations = world.decorations();
+  }
 
   get breakProgress(): number {
     if (this.breakingKey === null || this.breakingHardness <= 0) return 0;
@@ -292,7 +295,7 @@ export class InteractionSystem {
     const reach = Math.min(PHYSICS.reach, maximumDistance);
     let selected: DecorationPrimaryCandidate | null = null;
 
-    for (const decoration of this.world.decorations()) {
+    for (const decoration of this.decorations) {
       if (decoration.kind !== "redberry" || this.harvestedDecorations.has(decoration.key)) continue;
       const offset = {
         x: decoration.position.x - origin.x,
@@ -328,7 +331,7 @@ export class InteractionSystem {
       candidate.distance < 0 ||
       candidate.distance > PHYSICS.reach ||
       this.harvestedDecorations.has(candidate.key) ||
-      !this.world.decorations().some((decoration) =>
+      !this.decorations.some((decoration) =>
         decoration.kind === "redberry" && decoration.key === candidate.key)
       || !this.inventory.add("redberry", 2)
     ) {

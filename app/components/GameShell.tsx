@@ -276,16 +276,29 @@ export function GameShell() {
     runtimeRef.current?.setInput(input);
   }, []);
 
+  function detachActiveRuntime(runtime: GameRuntime): void {
+    if (runtimeRef.current === runtime) runtimeRef.current = null;
+    if (mountedRef.current) setRuntimeStore(null);
+  }
+
   function beginDisposeActiveRuntime(): Promise<void> | null {
     const runtime = runtimeRef.current;
     if (!runtime) return null;
-    runtimeRef.current = null;
-    if (mountedRef.current) setRuntimeStore(null);
+    detachActiveRuntime(runtime);
     return runtime.dispose();
   }
 
-  async function disposeActiveRuntime(): Promise<void> {
-    await beginDisposeActiveRuntime();
+  async function disposeActiveRuntime(
+    options: { preserveStoreUntilSettled?: boolean } = {},
+  ): Promise<void> {
+    const runtime = runtimeRef.current;
+    if (!runtime) return;
+    if (!options.preserveStoreUntilSettled) detachActiveRuntime(runtime);
+    try {
+      await runtime.dispose();
+    } finally {
+      if (options.preserveStoreUntilSettled) detachActiveRuntime(runtime);
+    }
   }
 
   async function prepareRuntime(launch: PendingLaunch, generation: number): Promise<void> {
@@ -403,13 +416,19 @@ export function GameShell() {
   }
 
   async function handleRuntimeStartFailure(): Promise<void> {
-    await disposeActiveRuntime();
-    if (!mountedRef.current) return;
-    setGameError({
-      kind: "webgl",
-      message: "게임 입력을 시작할 수 없습니다. 최신 브라우저에서 다시 시도하세요.",
-      action: "retry-launch",
-    });
+    if (mountedRef.current) {
+      setBusy(true);
+      setGameError({
+        kind: "webgl",
+        message: "게임 입력을 시작할 수 없습니다. 최신 브라우저에서 다시 시도하세요.",
+        action: "retry-launch",
+      });
+    }
+    try {
+      await disposeActiveRuntime();
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   }
 
   function playRuntime(): void {
@@ -456,7 +475,7 @@ export function GameShell() {
     lastSaveErrorRef.current = null;
     runtime.pause();
     try {
-      await disposeActiveRuntime();
+      await disposeActiveRuntime({ preserveStoreUntilSettled: true });
       if (!mountedRef.current) return;
       setView("start");
       await refreshAvailableSave();

@@ -191,6 +191,16 @@ export function applyRuntimePauseTransition(actions: RuntimePauseActions): boole
   return true;
 }
 
+type HiddenRuntimePersistenceActions = {
+  pause: () => boolean;
+  queueSave: () => void;
+};
+
+export function persistHiddenRuntime(actions: HiddenRuntimePersistenceActions): void {
+  if (actions.pause()) return;
+  actions.queueSave();
+}
+
 type GuardedRuntimeFrameActions = {
   advance: () => void;
   schedule: () => void;
@@ -291,6 +301,7 @@ export class RuntimeCleanupStack {
 }
 
 export type RuntimeEffect = "break" | "place" | "pickup" | "hurt" | "craft" | "death" | "eat" | "attack";
+type RuntimeDeathCause = "fall" | "void" | "exhaustion" | "danger";
 
 export type RuntimeCoreOptions = {
   seed: number;
@@ -544,15 +555,22 @@ export class RuntimeCore {
     }
 
     let survivalEvent = this.survival.tick(dt, { sprinting: this.input.sprint });
+    let deathCause: RuntimeDeathCause | null = survivalEvent === "died" ? "exhaustion" : null;
     const fallDamage = fallDamageForDistance(playerStep.landedDistance);
-    if (fallDamage > 0) survivalEvent = this.survival.damage(fallDamage) ?? survivalEvent;
+    if (fallDamage > 0) {
+      const fallEvent = this.survival.damage(fallDamage);
+      if (fallEvent === "died") deathCause = "fall";
+      survivalEvent = fallEvent ?? survivalEvent;
+    }
     const creatureResult = this.creatures.tick(dt, {
       timeOfDay: this.timeOfDay,
       player: this.player.position,
       world: this.world,
     });
     if (creatureResult.playerDamage > 0) {
-      survivalEvent = this.survival.damage(creatureResult.playerDamage) ?? survivalEvent;
+      const creatureEvent = this.survival.damage(creatureResult.playerDamage);
+      if (creatureEvent === "died") deathCause = "danger";
+      survivalEvent = creatureEvent ?? survivalEvent;
     }
     for (const drop of creatureResult.drops) {
       if (this.inventory.add(drop.item)) this.effects.push("pickup");
@@ -560,7 +578,7 @@ export class RuntimeCore {
 
     this.handleInteraction(dt);
     if (survivalEvent === "died" || this.survival.health <= 0) {
-      this.handleDeath(fallDamage > 0 ? "fall" : survivalEvent === "died" ? "exhaustion" : "danger");
+      this.handleDeath(deathCause ?? "danger");
       return;
     }
     if (survivalEvent === "hurt" || survivalEvent === "starving") this.effects.push("hurt");
@@ -583,33 +601,47 @@ export class RuntimeCore {
     this.primaryWasDown = this.input.primary;
     this.secondaryWasDown = this.input.secondary;
 
+    if (!this.input.primary) this.interaction.cancelBreak();
+    if (!this.input.primary && !secondaryPressed) return;
+
+    const selected = this.inventory.slots[this.selectedSlot];
+    if (!this.input.primary && selected?.item === "redberry") {
+      if (this.survival.eat("redberry") === "ate" && this.inventory.remove("redberry", 1)) {
+        this.effects.push("eat");
+        this.publish();
+      }
+      return;
+    }
+
     const origin = this.player.eyePosition;
     const direction = this.input.lookDirection;
     const hit = raycastVoxel(this.world, origin, direction);
-    const block: BlockPrimaryCandidate | null = hit
-      ? { kind: "block", distance: hit.distance, hit }
-      : null;
-    const creature = findCreatureRayCandidate(this.creatures.snapshot(), origin, direction);
-    const decoration = this.interaction.decorationCandidate(origin, direction);
-    const nearest = resolveNearestPrimaryTarget(block, creature, decoration);
 
-    if (this.input.primary && nearest?.kind === "block") {
-      if (this.interaction.breakBlock(nearest.hit, dt, this.selectedSlot)) {
-        this.breakPulse += 1;
-        this.effects.push("break");
+    if (this.input.primary) {
+      const block: BlockPrimaryCandidate | null = hit
+        ? { kind: "block", distance: hit.distance, hit }
+        : null;
+      const creature = findCreatureRayCandidate(this.creatures.snapshot(), origin, direction);
+      const decoration = this.interaction.decorationCandidate(origin, direction);
+      const nearest = resolveNearestPrimaryTarget(block, creature, decoration);
+
+      if (nearest?.kind === "block") {
+        if (this.interaction.breakBlock(nearest.hit, dt, this.selectedSlot)) {
+          this.breakPulse += 1;
+          this.effects.push("break");
+        }
+      } else {
+        this.interaction.cancelBreak();
       }
-    } else {
-      this.interaction.cancelBreak();
-    }
 
-    if (primaryPressed && nearest?.kind === "creature") {
-      if (this.creatures.attack(nearest.id, 1)) this.effects.push("attack");
-    } else if (primaryPressed && nearest?.kind === "decoration") {
-      if (this.interaction.harvestDecoration(nearest)) this.effects.push("pickup");
+      if (primaryPressed && nearest?.kind === "creature") {
+        if (this.creatures.attack(nearest.id, 1)) this.effects.push("attack");
+      } else if (primaryPressed && nearest?.kind === "decoration") {
+        if (this.interaction.harvestDecoration(nearest)) this.effects.push("pickup");
+      }
     }
 
     if (!secondaryPressed) return;
-    const selected = this.inventory.slots[this.selectedSlot];
     if (selected?.item === "redberry") {
       if (this.survival.eat("redberry") === "ate" && this.inventory.remove("redberry", 1)) {
         this.effects.push("eat");
@@ -623,7 +655,7 @@ export class RuntimeCore {
     }
   }
 
-  private handleDeath(cause: "fall" | "void" | "exhaustion" | "danger" = "danger"): void {
+  private handleDeath(cause: RuntimeDeathCause = "danger"): void {
     this.inventory.dropOnDeath();
     this.survival.reset();
     this.player.position = cloneVector(this.respawnPosition);
@@ -977,7 +1009,10 @@ export class GameRuntime {
 
   private readonly onVisibilityChange = (): void => {
     if (document.visibilityState !== "hidden") return;
-    this.pause();
+    persistHiddenRuntime({
+      pause: () => this.pause(),
+      queueSave: () => void this.queueSave(),
+    });
   };
 
   private readonly onWindowBlur = (): void => {

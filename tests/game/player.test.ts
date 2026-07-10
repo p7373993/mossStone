@@ -334,6 +334,27 @@ test("redberry decoration harvesting rejects a decoration beyond the six-block r
   assert.equal(inventory.count("redberry"), 0);
 });
 
+test("interaction caches the immutable decoration list instead of cloning it per aim test", () => {
+  const world = new World(4137);
+  const decorations = world.decorations();
+  const decoration = decorations[0];
+  assert.ok(decoration);
+  let decorationReads = 0;
+  world.decorations = () => {
+    decorationReads += 1;
+    return decorations.map((entry) => ({ ...entry, position: { ...entry.position } }));
+  };
+  const interaction = new InteractionSystem(world, new InventorySystem());
+  const origin = { x: decoration.position.x, y: decoration.position.y, z: decoration.position.z - 2 };
+
+  const first = interaction.decorationCandidate(origin, { x: 0, y: 0, z: 1 });
+  const second = interaction.decorationCandidate(origin, { x: 0, y: 0, z: 1 });
+  assert.ok(first);
+  assert.ok(second);
+  assert.equal(interaction.harvestDecoration(first), true);
+  assert.equal(decorationReads, 1);
+});
+
 test("nearest primary target lets closer creatures and berries win over farther blocks", () => {
   const block = {
     kind: "block" as const,

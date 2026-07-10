@@ -7,6 +7,7 @@ import {
   beginRuntimeTeardown,
   createRuntimeCore,
   notifyRuntimeListeners,
+  persistHiddenRuntime,
   runGuardedRuntimeFrame,
   resolveRuntimeInputMode,
   RuntimeCleanupStack,
@@ -106,6 +107,58 @@ test("playing-to-paused transition clears input, unlocks, and queues exactly one
     "clear",
     "pause",
   ]);
+});
+
+test("page hide saves a paused craft snapshot without duplicating the playing transition save", () => {
+  let phase: "playing" | "paused" | "dead" = "playing";
+  let snapshotVersion = 0;
+  const saves: number[] = [];
+  const actions = {
+    pause: () => {
+      if (phase !== "playing") return false;
+      phase = "paused";
+      saves.push(snapshotVersion);
+      return true;
+    },
+    queueSave: () => saves.push(snapshotVersion),
+  };
+
+  persistHiddenRuntime(actions);
+  assert.deepEqual(saves, [0]);
+
+  snapshotVersion += 1; // A paused inventory craft mutates the latest snapshot.
+  persistHiddenRuntime(actions);
+  assert.deepEqual(saves, [0, 1]);
+
+  phase = "dead";
+  snapshotVersion += 1;
+  persistHiddenRuntime(actions);
+  assert.deepEqual(saves, [0, 1, 2]);
+});
+
+test("idle and secondary-only ticks skip creature and decoration target scans", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const originalCreatures = core.creatures.snapshot.bind(core.creatures);
+  const originalDecoration = core.interaction.decorationCandidate.bind(core.interaction);
+  let creatureScans = 0;
+  let decorationScans = 0;
+  core.creatures.snapshot = () => {
+    creatureScans += 1;
+    return originalCreatures();
+  };
+  core.interaction.decorationCandidate = (...args) => {
+    decorationScans += 1;
+    return originalDecoration(...args);
+  };
+
+  core.step(1 / 60);
+  core.setInput({ secondary: true });
+  core.step(1 / 60);
+  assert.deepEqual({ creatureScans, decorationScans }, { creatureScans: 0, decorationScans: 0 });
+
+  core.setInput({ secondary: false, primary: true });
+  core.step(1 / 60);
+  assert.deepEqual({ creatureScans, decorationScans }, { creatureScans: 1, decorationScans: 1 });
 });
 
 test("frame failure enters error once, clears input, never reschedules, and contains callback throws", () => {
@@ -358,10 +411,11 @@ test("death drops half of supplies, resets survival, and respawns at the seeded 
   const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
   inventory[0] = { item: "stone", count: 5 };
   inventory[1] = { item: "stone_pick", count: 1, durability: 71 };
+  const safeSpawn = createRuntimeCore({ seed: 9 }).createSave(1).player.position;
   const save = savedGame({
     player: {
-      position: { x: 4.5, y: 30, z: 4.5 },
-      velocity: { x: 2, y: -1, z: 3 },
+      position: safeSpawn,
+      velocity: { x: 0, y: 0, z: 0 },
       health: 1,
       hunger: 0,
       selectedSlot: 0,
@@ -377,12 +431,30 @@ test("death drops half of supplies, resets survival, and respawns at the seeded 
   assert.equal(snapshot.phase, "dead");
   assert.equal(snapshot.health, 10);
   assert.equal(snapshot.hunger, 10);
+  assert.equal(snapshot.message, "기력이 다했습니다. 물자의 절반을 잃었습니다.");
   assert.deepEqual(snapshot.hotbar[0], { item: "stone", count: 2 });
   assert.deepEqual(snapshot.hotbar[1], { item: "stone_pick", count: 1, durability: 71 });
-  assert.notDeepEqual(respawned.player.position, save.player.position);
   assert.deepEqual(respawned.player.velocity, { x: 0, y: 0, z: 0 });
   assert.equal(respawned.player.position.x, Math.floor(WORLD.size / 2) + 0.5);
   assert.equal(respawned.player.position.z, Math.floor(WORLD.size / 2) + 0.5);
+});
+
+test("lethal Gloam contact reports the danger cause in Korean", () => {
+  const initial = createRuntimeCore({ seed: 9 });
+  const nightSave = initial.createSave(1);
+  nightSave.timeOfDay = 0.8;
+  nightSave.player.health = 1;
+  const core = createRuntimeCore({ seed: 9, save: nightSave });
+
+  core.step(1 / 60);
+  const gloam = core.creatureSnapshot()[0];
+  assert.ok(gloam);
+  core.player.position = { ...gloam.position };
+  core.player.velocity = { x: 0, y: 0, z: 0 };
+  core.step(1 / 60);
+
+  assert.equal(core.getSnapshot().phase, "dead");
+  assert.equal(core.getSnapshot().message, "글룸에게 쓰러졌습니다. 물자의 절반을 잃었습니다.");
 });
 
 function runUntilSettled(core: ReturnType<typeof createRuntimeCore>, maximumFrames = 600): void {

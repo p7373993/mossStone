@@ -1088,12 +1088,12 @@ summary:focus-visible,
 
 @media (pointer: coarse) and (max-height: 620px) and (orientation: landscape) {
   .touch-look {
-    bottom: calc(var(--safe-bottom) + 148px);
+    bottom: calc(var(--safe-bottom) + 200px);
     height: 72px;
   }
 
   .hotbar-rail {
-    bottom: calc(var(--safe-bottom) + 96px);
+    bottom: calc(var(--safe-bottom) + 148px);
   }
 }
 

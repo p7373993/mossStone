@@ -150,6 +150,20 @@ test("runtime retry keeps the error overlay until replacement succeeds", async (
   assert.match(retryBody, /setBusy\(true\);[\s\S]*?await failedRuntimeDisposalRef\.current;/);
 });
 
+test("awaited runtime disposal never removes the active overlay early", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const exitStart = shell.indexOf("async function saveAndExit()");
+  const exitEnd = shell.indexOf("\n  async function retryLaunch", exitStart);
+  const exitBody = shell.slice(exitStart, exitEnd);
+  assert.match(exitBody, /setBusy\(true\);[\s\S]*?await disposeActiveRuntime\(\{ preserveStoreUntilSettled: true \}\);[\s\S]*?setView\("start"\);/);
+
+  const startFailureStart = shell.indexOf("async function handleRuntimeStartFailure()");
+  const startFailureEnd = shell.indexOf("\n  function playRuntime", startFailureStart);
+  const startFailureBody = shell.slice(startFailureStart, startFailureEnd);
+  assert.ok(startFailureBody.indexOf("setGameError(") < startFailureBody.indexOf("await disposeActiveRuntime()"));
+  assert.match(startFailureBody, /setBusy\(true\);[\s\S]*?setGameError\([\s\S]*?await disposeActiveRuntime\(\);[\s\S]*?finally \{[\s\S]*?setBusy\(false\);/);
+});
+
 test("coarse-pointer landscape keeps touch look above the 44px hotbar", async () => {
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
   const scopedHeader = "@media (pointer: coarse) and (max-height: 620px) and (orientation: landscape)";
@@ -158,8 +172,16 @@ test("coarse-pointer landscape keeps touch look above the 44px hotbar", async ()
   const scopedEnd = css.indexOf("@media", scopedStart + scopedHeader.length);
   const scopedRule = css.slice(scopedStart, scopedEnd < 0 ? css.length : scopedEnd);
 
-  assert.match(scopedRule, /\.touch-look \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ 148px\);[\s\S]*?height: 72px;/);
-  assert.match(scopedRule, /\.hotbar-rail \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ 96px\);/);
+  const lookBottom = Number(/\.touch-look \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(scopedRule)?.[1]);
+  const hotbarBottom = Number(/\.hotbar-rail \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(scopedRule)?.[1]);
+  const movePadHeight = 3 * 44 + 2 * 2;
+  const hotbarHeight = 44;
+
+  assert.equal(hotbarBottom, 148);
+  assert.equal(lookBottom, 200);
+  assert.ok(hotbarBottom - movePadHeight >= 8, "move pad overlaps hotbar");
+  assert.ok(lookBottom - (hotbarBottom + hotbarHeight) >= 8, "hotbar overlaps look control");
+  assert.match(scopedRule, /\.touch-look \{[\s\S]*?height: 72px;/);
   assert.match(css, /@media \(pointer: coarse\) \{[\s\S]*?\.hotbar-slot \{[\s\S]*?height: 44px;/);
 });
 
