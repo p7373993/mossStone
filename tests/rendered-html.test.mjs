@@ -134,6 +134,22 @@ test("runtime failures expose a retry overlay and begin teardown", async () => {
   assert.match(shell, /chooseRuntimeRetryLaunch/);
 });
 
+test("runtime retry keeps the error overlay until replacement succeeds", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const retryStart = shell.indexOf("async function retryRuntime()");
+  const retryEnd = shell.indexOf("\n  function retryError", retryStart);
+  assert.ok(retryStart >= 0 && retryEnd > retryStart, "retryRuntime function not found");
+  const retryBody = shell.slice(retryStart, retryEnd);
+  const prepareIndex = retryBody.indexOf("await prepareRuntime");
+  const noLaunchIndex = retryBody.indexOf("if (!launch)");
+  assert.ok(prepareIndex > 0, "replacement prepare call not found");
+  assert.ok(noLaunchIndex > 0, "explicit return-to-start path not found");
+
+  assert.doesNotMatch(retryBody.slice(0, noLaunchIndex), /setGameError\(null\)/);
+  assert.match(retryBody, /if \(!launch\) \{[\s\S]*?setGameError\(null\);[\s\S]*?setView\("start"\);/);
+  assert.match(retryBody, /setBusy\(true\);[\s\S]*?await failedRuntimeDisposalRef\.current;/);
+});
+
 test("coarse-pointer landscape keeps touch look above the 44px hotbar", async () => {
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
   const scopedHeader = "@media (pointer: coarse) and (max-height: 620px) and (orientation: landscape)";

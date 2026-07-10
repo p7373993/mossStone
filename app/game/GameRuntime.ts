@@ -209,6 +209,10 @@ function safely(action: (() => void) | undefined): void {
   }
 }
 
+export function notifyRuntimeListeners(listeners: Iterable<RuntimeListener>): void {
+  for (const listener of listeners) safely(listener);
+}
+
 export function runGuardedRuntimeFrame(actions: GuardedRuntimeFrameActions): boolean {
   try {
     actions.advance();
@@ -219,7 +223,7 @@ export function runGuardedRuntimeFrame(actions: GuardedRuntimeFrameActions): boo
     try {
       firstFailure = actions.fail();
     } catch {
-      // Continue stopping the loop even if phase publication itself fails.
+      firstFailure = true;
     }
     safely(actions.stop);
     safely(actions.clearInput);
@@ -647,7 +651,7 @@ export class RuntimeCore {
   }
 
   private publish(): void {
-    for (const listener of [...this.listeners]) listener();
+    notifyRuntimeListeners([...this.listeners]);
   }
 }
 
@@ -740,7 +744,7 @@ export class GameRuntime {
       );
       this.unsubscribeCore = this.core.subscribe(() => {
         this.latestSnapshot = this.core.getSnapshot();
-        for (const listener of [...this.listeners]) listener();
+        notifyRuntimeListeners([...this.listeners]);
       });
       construction.add(this.unsubscribeCore);
 

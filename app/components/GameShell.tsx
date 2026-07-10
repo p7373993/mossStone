@@ -488,7 +488,6 @@ export function GameShell() {
     if (busy) return;
     const generation = ++launchGenerationRef.current;
     setBusy(true);
-    setGameError(null);
     try {
       await failedRuntimeDisposalRef.current;
       failedRuntimeDisposalRef.current = null;
@@ -496,6 +495,7 @@ export function GameShell() {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       const launch = chooseRuntimeRetryLaunch(result.save, pendingLaunchRef.current);
       if (!launch) {
+        setGameError(null);
         setView("start");
         setNotice("다시 시작할 월드가 없습니다. 새 월드를 시작해 주세요.");
         return;

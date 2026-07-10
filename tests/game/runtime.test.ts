@@ -6,6 +6,7 @@ import {
   applyRuntimePauseTransition,
   beginRuntimeTeardown,
   createRuntimeCore,
+  notifyRuntimeListeners,
   runGuardedRuntimeFrame,
   resolveRuntimeInputMode,
   RuntimeCleanupStack,
@@ -135,6 +136,58 @@ test("frame failure enters error once, clears input, never reschedules, and cont
   assert.doesNotThrow(() => runGuardedRuntimeFrame(actions));
   assert.equal(notifications, 1);
   assert.equal(transitions.includes("schedule"), false);
+});
+
+test("subscriber exceptions are isolated for core publication and browser-runtime fanout", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const transitions: string[] = [];
+  core.subscribe(() => {
+    transitions.push("core:throw");
+    throw new Error("broken core subscriber");
+  });
+  core.subscribe(() => transitions.push("core:later"));
+
+  assert.doesNotThrow(() => core.pause());
+  assert.deepEqual(transitions, ["core:throw", "core:later"]);
+
+  transitions.length = 0;
+  assert.doesNotThrow(() => notifyRuntimeListeners([
+    () => {
+      transitions.push("runtime:throw");
+      throw new Error("broken runtime subscriber");
+    },
+    () => transitions.push("runtime:later"),
+  ]));
+  assert.deepEqual(transitions, ["runtime:throw", "runtime:later"]);
+});
+
+test("a throwing fail action still tears down and notifies exactly once", () => {
+  const transitions: string[] = [];
+  let failCalls = 0;
+  let notifications = 0;
+  const actions = {
+    advance: () => {
+      throw new Error("frame failed");
+    },
+    schedule: () => transitions.push("schedule"),
+    fail: () => {
+      failCalls += 1;
+      if (failCalls === 1) throw new Error("error-phase subscriber failed");
+      return false;
+    },
+    stop: () => transitions.push("stop"),
+    clearInput: () => transitions.push("clear"),
+    beginTeardown: () => transitions.push("teardown"),
+    notify: () => {
+      notifications += 1;
+    },
+  };
+
+  runGuardedRuntimeFrame(actions);
+  runGuardedRuntimeFrame(actions);
+
+  assert.deepEqual(transitions, ["stop", "clear", "teardown", "stop", "clear"]);
+  assert.equal(notifications, 1);
 });
 
 test("teardown starts save and audio before synchronously releasing every resource", async () => {
