@@ -11,6 +11,7 @@ import {
   WebGLRenderer,
 } from "three";
 import { WORLD } from "../config";
+import type { Vec3 } from "../types";
 
 type Theme = {
   top: number;
@@ -74,11 +75,17 @@ function sunAngle(timeOfDay: number): number {
   return Math.PI + (nightProgress / 0.36) * Math.PI;
 }
 
+export function centerSkyOnCamera(skyPosition: Vec3, cameraPosition: Vec3): void {
+  skyPosition.x = cameraPosition.x;
+  skyPosition.y = cameraPosition.y;
+  skyPosition.z = cameraPosition.z;
+}
+
 export class WorldEnvironment {
   private readonly fog = new Fog(0xa9b1a0, 28, 112);
   private readonly hemisphere = new HemisphereLight(0xc9d6d2, 0x556044, 1.05);
   private readonly sun = new DirectionalLight(0xffe1a1, 1.15);
-  private readonly skyGeometry = new SphereGeometry(180, 24, 12);
+  private readonly skyGeometry = new SphereGeometry(160, 24, 12);
   private readonly skyMaterial = new ShaderMaterial({
     side: BackSide,
     depthWrite: false,
@@ -112,16 +119,21 @@ export class WorldEnvironment {
     private readonly scene: Scene,
     private readonly renderer: WebGLRenderer,
   ) {
-    this.scene.fog = this.fog;
-    this.hemisphere.name = "world-hemisphere";
-    this.sun.name = "world-sun";
-    this.sky.name = "world-sky";
-    this.sky.position.set(WORLD.size / 2, 0, WORLD.size / 2);
-    this.sky.frustumCulled = false;
-    this.sun.target.position.set(WORLD.size / 2, 18, WORLD.size / 2);
-    this.scene.add(this.sky, this.hemisphere, this.sun, this.sun.target);
-    this.setPixelRatio(globalThis.devicePixelRatio ?? 1);
-    this.update(0.25);
+    try {
+      this.scene.fog = this.fog;
+      this.hemisphere.name = "world-hemisphere";
+      this.sun.name = "world-sun";
+      this.sky.name = "world-sky";
+      this.sky.position.set(WORLD.size / 2, 0, WORLD.size / 2);
+      this.sky.frustumCulled = false;
+      this.sun.target.position.set(WORLD.size / 2, 18, WORLD.size / 2);
+      this.scene.add(this.sky, this.hemisphere, this.sun, this.sun.target);
+      this.setPixelRatio(globalThis.devicePixelRatio ?? 1);
+      this.update(0.25);
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
   setPixelRatio(devicePixelRatio: number): void {
@@ -129,8 +141,9 @@ export class WorldEnvironment {
     this.renderer.setPixelRatio(Math.min(1.5, Math.max(0.5, finiteRatio)));
   }
 
-  update(timeOfDay: number): void {
+  update(timeOfDay: number, cameraPosition?: Vec3): void {
     if (this.disposed) return;
+    if (cameraPosition) centerSkyOnCamera(this.sky.position, cameraPosition);
     const theme = themeAt(timeOfDay);
     this.fog.color.setHex(theme.fog);
     this.hemisphere.color.setHex(theme.skyLight);

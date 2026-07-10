@@ -46,6 +46,79 @@ export type InputState = {
   lookDirection: Vec3;
 };
 
+export type RuntimeInputMode = "pointer-lock" | "touch";
+
+export type RuntimeLookSource = Pick<InputState, "yaw" | "lookDirection">;
+
+export function resolveRuntimeInputMode(
+  requested: RuntimeInputMode | undefined,
+  coarsePointer: boolean,
+): RuntimeInputMode {
+  return requested ?? (coarsePointer ? "touch" : "pointer-lock");
+}
+
+export function selectRuntimeLookSource(
+  mode: RuntimeInputMode,
+  touch: RuntimeLookSource,
+  pointerLock: RuntimeLookSource,
+): RuntimeLookSource {
+  const selected = mode === "touch" ? touch : pointerLock;
+  return { yaw: selected.yaw, lookDirection: cloneVector(selected.lookDirection) };
+}
+
+export const POINTER_LOCK_ERROR_MESSAGE = "Pointer lock was denied. Choose play to try again.";
+
+type RuntimeControlErrorActions = {
+  clearInput: () => void;
+  pause: () => void;
+  notify?: (message: string) => void;
+};
+
+export function applyRuntimeControlError(
+  actions: RuntimeControlErrorActions,
+  message = POINTER_LOCK_ERROR_MESSAGE,
+): void {
+  actions.clearInput();
+  actions.pause();
+  try {
+    actions.notify?.(message);
+  } catch {
+    // Control-error reporting must not interrupt runtime cleanup.
+  }
+}
+
+export class RuntimeCleanupStack {
+  private readonly cleanups: Array<() => void> = [];
+
+  get size(): number {
+    return this.cleanups.length;
+  }
+
+  add(cleanup: () => void): void {
+    this.cleanups.push(cleanup);
+  }
+
+  listen(attach: () => void, detach: () => void): void {
+    attach();
+    this.add(detach);
+  }
+
+  release(): void {
+    this.cleanups.length = 0;
+  }
+
+  dispose(): void {
+    const pending = this.cleanups.splice(0).reverse();
+    for (const cleanup of pending) {
+      try {
+        cleanup();
+      } catch {
+        // Continue unwinding so one faulty target cannot leak later resources.
+      }
+    }
+  }
+}
+
 export type RuntimeEffect = "break" | "place" | "pickup" | "hurt" | "craft" | "death" | "eat" | "attack";
 
 export type RuntimeCoreOptions = {
@@ -379,10 +452,12 @@ export function createRuntimeCore(options: RuntimeCoreOptions): RuntimeCore {
   return new RuntimeCore(options);
 }
 
-type GameRuntimeOptions = {
+export type GameRuntimeOptions = {
   seed: number;
   save: GameSaveV1 | null;
   onSaveError: (message: string) => void;
+  inputMode?: RuntimeInputMode;
+  onControlError?: (message: string) => void;
 };
 
 type CreatureVisual = {
@@ -395,9 +470,10 @@ export class GameRuntime {
   private readonly scene = new Scene();
   private readonly camera = new PerspectiveCamera(72, 1, 0.05, 180);
   private readonly renderer: WebGLRenderer;
-  private readonly controls: PointerLockControls;
+  private readonly controls: PointerLockControls | null;
   private readonly chunks: ChunkRenderer;
   private readonly environment: WorldEnvironment;
+  private readonly inputMode: RuntimeInputMode;
   private readonly audio = new AudioSystem();
   private readonly saveStore = new SaveStore();
   private readonly creatureRoot = new Group();
@@ -420,6 +496,11 @@ export class GameRuntime {
   private readonly listeners = new Set<RuntimeListener>();
   private readonly pressedKeys = new Set<string>();
   private readonly lookDirection = new Vector3(0, 0, -1);
+  private readonly touchLook: RuntimeLookSource = {
+    yaw: 0,
+    lookDirection: { x: 0, y: 0, z: -1 },
+  };
+  private readonly domListeners = new RuntimeCleanupStack();
   private readonly unsubscribeCore: () => void;
   private latestSnapshot: RuntimeSnapshot;
   private saveChain: Promise<void> = Promise.resolve();
@@ -427,7 +508,6 @@ export class GameRuntime {
   private autosaveTimer: number | null = null;
   private lastFrameAt = 0;
   private started = false;
-  private listenersAttached = false;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
 
@@ -435,31 +515,64 @@ export class GameRuntime {
     private readonly canvas: HTMLCanvasElement,
     private readonly options: GameRuntimeOptions,
   ) {
-    this.core = createRuntimeCore({ seed: options.seed, save: options.save });
-    this.latestSnapshot = this.core.getSnapshot();
-    this.unsubscribeCore = this.core.subscribe(() => {
+    const construction = new RuntimeCleanupStack();
+    construction.add(() => void this.audio.close());
+    construction.add(() => this.scene.clear());
+    construction.add(() => this.scene.remove(this.creatureRoot));
+    construction.add(() => this.creatureVisuals.clear());
+    construction.add(() => this.creatureRoot.clear());
+    construction.add(() => this.creatureGeometry.dispose());
+    construction.add(() => this.creatureMaterial.dispose());
+    construction.add(() => this.creatureFlashMaterial.dispose());
+
+    try {
+      this.core = createRuntimeCore({ seed: options.seed, save: options.save });
       this.latestSnapshot = this.core.getSnapshot();
-      for (const listener of [...this.listeners]) listener();
-    });
+      this.inputMode = resolveRuntimeInputMode(
+        options.inputMode,
+        typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches,
+      );
+      this.unsubscribeCore = this.core.subscribe(() => {
+        this.latestSnapshot = this.core.getSnapshot();
+        for (const listener of [...this.listeners]) listener();
+      });
+      construction.add(this.unsubscribeCore);
 
-    this.renderer = new WebGLRenderer({
-      canvas: this.canvas,
-      antialias: false,
-      powerPreference: "high-performance",
-    });
-    this.renderer.setClearColor(0x111713, 1);
-    this.camera.rotation.order = "YXZ";
-    this.controls = new PointerLockControls(this.camera, this.canvas);
-    this.controls.pointerSpeed = 0.78;
-    this.controls.addEventListener("lock", this.onControlsLock);
-    this.controls.addEventListener("unlock", this.onControlsUnlock);
+      this.renderer = new WebGLRenderer({
+        canvas: this.canvas,
+        antialias: false,
+        powerPreference: "high-performance",
+      });
+      construction.add(() => this.renderer.forceContextLoss());
+      construction.add(() => this.renderer.dispose());
+      this.renderer.setClearColor(0x111713, 1);
+      this.camera.rotation.order = "YXZ";
 
-    this.creatureRoot.name = "gloams";
-    this.scene.add(this.creatureRoot);
-    this.environment = new WorldEnvironment(this.scene, this.renderer);
-    this.chunks = new ChunkRenderer(this.scene, this.core.world);
-    this.positionCamera();
-    this.resize();
+      this.controls = this.inputMode === "pointer-lock"
+        ? new PointerLockControls(this.camera, this.canvas)
+        : null;
+      if (this.controls) {
+        construction.add(() => this.controls?.dispose());
+        this.controls.pointerSpeed = 0.78;
+        this.controls.addEventListener("lock", this.onControlsLock);
+        construction.add(() => this.controls?.removeEventListener("lock", this.onControlsLock));
+        this.controls.addEventListener("unlock", this.onControlsUnlock);
+        construction.add(() => this.controls?.removeEventListener("unlock", this.onControlsUnlock));
+      }
+
+      this.creatureRoot.name = "gloams";
+      this.scene.add(this.creatureRoot);
+      this.environment = new WorldEnvironment(this.scene, this.renderer);
+      construction.add(() => this.environment.dispose());
+      this.chunks = new ChunkRenderer(this.scene, this.core.world);
+      construction.add(() => this.chunks.dispose());
+      this.positionCamera();
+      this.resize();
+      construction.release();
+    } catch (error) {
+      construction.dispose();
+      throw error;
+    }
   }
 
   start(): void {
@@ -481,7 +594,7 @@ export class GameRuntime {
     if (this.disposed) return;
     this.clearInput();
     this.core.pause();
-    if (this.controls.isLocked) this.controls.unlock();
+    if (this.controls?.isLocked) this.controls.unlock();
   }
 
   resume(): void {
@@ -508,7 +621,14 @@ export class GameRuntime {
   }
 
   setInput(input: Partial<InputState>): void {
-    if (!this.disposed) this.core.setInput(input);
+    if (this.disposed) return;
+    if (this.inputMode === "touch") {
+      if (input.yaw !== undefined && Number.isFinite(input.yaw)) this.touchLook.yaw = input.yaw;
+      if (input.lookDirection && finiteVector(input.lookDirection)) {
+        this.touchLook.lookDirection = cloneVector(input.lookDirection);
+      }
+    }
+    this.core.setInput(input);
   }
 
   selectSlot(index: number): void {
@@ -529,27 +649,36 @@ export class GameRuntime {
     const elapsed = Math.max(0, Math.min(MAX_FRAME_SECONDS, (now - this.lastFrameAt) / 1_000));
     this.lastFrameAt = now;
 
-    this.controls.getDirection(this.lookDirection);
-    this.core.setInput({
-      yaw: this.camera.rotation.y,
-      lookDirection: {
-        x: this.lookDirection.x,
-        y: this.lookDirection.y,
-        z: this.lookDirection.z,
+    if (this.controls) this.controls.getDirection(this.lookDirection);
+    const frameLook = selectRuntimeLookSource(
+      this.inputMode,
+      this.touchLook,
+      {
+        yaw: this.camera.rotation.y,
+        lookDirection: {
+          x: this.lookDirection.x,
+          y: this.lookDirection.y,
+          z: this.lookDirection.z,
+        },
       },
-    });
+    );
+    this.core.setInput(frameLook);
+    if (this.inputMode === "touch") {
+      const pitch = Math.asin(Math.max(-1, Math.min(1, frameLook.lookDirection.y)));
+      this.camera.rotation.set(pitch, frameLook.yaw, 0, "YXZ");
+    }
     this.core.step(elapsed);
     this.positionCamera();
 
     const current = this.core.getSnapshot();
-    this.environment.update(current.timeOfDay);
+    this.environment.update(current.timeOfDay, this.camera.position);
     this.chunks.queueDirty(this.core.consumeDirtyChunks());
     this.chunks.rebuildNext();
     this.chunks.syncDecorations((key) => this.core.isDecorationHarvested(key));
     this.syncCreatures();
     for (const effect of this.core.consumeEffects()) this.audio.play(effect);
 
-    if (current.phase === "dead" && this.controls.isLocked) this.controls.unlock();
+    if (current.phase === "dead" && this.controls?.isLocked) this.controls.unlock();
     this.renderer.render(this.scene, this.camera);
     this.animationFrame = window.requestAnimationFrame(this.onAnimationFrame);
   };
@@ -586,19 +715,33 @@ export class GameRuntime {
   };
 
   private readonly onMouseDown = (event: MouseEvent): void => {
-    if (this.disposed || !this.controls.isLocked || this.core.getSnapshot().phase !== "playing") return;
+    if (
+      this.disposed ||
+      this.inputMode !== "pointer-lock" ||
+      !this.controls?.isLocked ||
+      this.core.getSnapshot().phase !== "playing"
+    ) {
+      return;
+    }
     if (event.button === 0) this.core.setInput({ primary: true });
     if (event.button === 2) this.core.setInput({ secondary: true });
     if (event.button === 0 || event.button === 2) event.preventDefault();
   };
 
   private readonly onMouseUp = (event: MouseEvent): void => {
+    if (this.inputMode !== "pointer-lock") return;
     if (event.button === 0) this.core.setInput({ primary: false });
     if (event.button === 2) this.core.setInput({ secondary: false });
   };
 
   private readonly onWheel = (event: WheelEvent): void => {
-    if (this.disposed || this.core.getSnapshot().phase !== "playing") return;
+    if (
+      this.disposed ||
+      this.inputMode !== "pointer-lock" ||
+      this.core.getSnapshot().phase !== "playing"
+    ) {
+      return;
+    }
     const selected = this.core.getSnapshot().selectedSlot;
     const direction = event.deltaY >= 0 ? 1 : -1;
     this.selectSlot((selected + direction + HOTBAR_SIZE) % HOTBAR_SIZE);
@@ -615,33 +758,62 @@ export class GameRuntime {
 
   private readonly onWindowBlur = (): void => this.pause();
   private readonly onResize = (): void => this.resize();
+  private readonly onPointerLockError = (): void => this.handleControlError();
 
   private attachListeners(): void {
-    if (this.listenersAttached) return;
-    this.listenersAttached = true;
-    window.addEventListener("keydown", this.onKeyDown);
-    window.addEventListener("keyup", this.onKeyUp);
-    window.addEventListener("mouseup", this.onMouseUp);
-    window.addEventListener("blur", this.onWindowBlur);
-    window.addEventListener("resize", this.onResize);
-    document.addEventListener("visibilitychange", this.onVisibilityChange);
-    this.canvas.addEventListener("mousedown", this.onMouseDown);
-    this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
-    this.canvas.addEventListener("contextmenu", this.onContextMenu);
+    if (this.domListeners.size > 0) return;
+    try {
+      this.domListeners.listen(
+        () => window.addEventListener("keydown", this.onKeyDown),
+        () => window.removeEventListener("keydown", this.onKeyDown),
+      );
+      this.domListeners.listen(
+        () => window.addEventListener("keyup", this.onKeyUp),
+        () => window.removeEventListener("keyup", this.onKeyUp),
+      );
+      this.domListeners.listen(
+        () => window.addEventListener("blur", this.onWindowBlur),
+        () => window.removeEventListener("blur", this.onWindowBlur),
+      );
+      this.domListeners.listen(
+        () => window.addEventListener("resize", this.onResize),
+        () => window.removeEventListener("resize", this.onResize),
+      );
+      this.domListeners.listen(
+        () => document.addEventListener("visibilitychange", this.onVisibilityChange),
+        () => document.removeEventListener("visibilitychange", this.onVisibilityChange),
+      );
+
+      if (this.inputMode === "pointer-lock") {
+        this.domListeners.listen(
+          () => document.addEventListener("pointerlockerror", this.onPointerLockError),
+          () => document.removeEventListener("pointerlockerror", this.onPointerLockError),
+        );
+        this.domListeners.listen(
+          () => window.addEventListener("mouseup", this.onMouseUp),
+          () => window.removeEventListener("mouseup", this.onMouseUp),
+        );
+        this.domListeners.listen(
+          () => this.canvas.addEventListener("mousedown", this.onMouseDown),
+          () => this.canvas.removeEventListener("mousedown", this.onMouseDown),
+        );
+        this.domListeners.listen(
+          () => this.canvas.addEventListener("wheel", this.onWheel, { passive: false }),
+          () => this.canvas.removeEventListener("wheel", this.onWheel),
+        );
+        this.domListeners.listen(
+          () => this.canvas.addEventListener("contextmenu", this.onContextMenu),
+          () => this.canvas.removeEventListener("contextmenu", this.onContextMenu),
+        );
+      }
+    } catch (error) {
+      this.domListeners.dispose();
+      throw error;
+    }
   }
 
   private detachListeners(): void {
-    if (!this.listenersAttached) return;
-    this.listenersAttached = false;
-    window.removeEventListener("keydown", this.onKeyDown);
-    window.removeEventListener("keyup", this.onKeyUp);
-    window.removeEventListener("mouseup", this.onMouseUp);
-    window.removeEventListener("blur", this.onWindowBlur);
-    window.removeEventListener("resize", this.onResize);
-    document.removeEventListener("visibilitychange", this.onVisibilityChange);
-    this.canvas.removeEventListener("mousedown", this.onMouseDown);
-    this.canvas.removeEventListener("wheel", this.onWheel);
-    this.canvas.removeEventListener("contextmenu", this.onContextMenu);
+    this.domListeners.dispose();
   }
 
   private updateKeyboardInput(): void {
@@ -709,11 +881,21 @@ export class GameRuntime {
   }
 
   private lockPointer(): void {
+    if (this.inputMode !== "pointer-lock" || !this.controls) return;
     try {
       this.controls.lock();
     } catch {
-      this.core.pause();
+      this.handleControlError();
     }
+  }
+
+  private handleControlError(): void {
+    if (this.disposed || this.inputMode !== "pointer-lock") return;
+    applyRuntimeControlError({
+      clearInput: () => this.clearInput(),
+      pause: () => this.core.pause(),
+      notify: this.options.onControlError,
+    });
   }
 
   private queueSave(): Promise<void> {
@@ -740,10 +922,10 @@ export class GameRuntime {
     if (this.autosaveTimer !== null) window.clearInterval(this.autosaveTimer);
     this.autosaveTimer = null;
     this.detachListeners();
-    this.controls.removeEventListener("lock", this.onControlsLock);
-    this.controls.removeEventListener("unlock", this.onControlsUnlock);
-    if (this.controls.isLocked) this.controls.unlock();
-    this.controls.dispose();
+    this.controls?.removeEventListener("lock", this.onControlsLock);
+    this.controls?.removeEventListener("unlock", this.onControlsUnlock);
+    if (this.controls?.isLocked) this.controls.unlock();
+    this.controls?.dispose();
     this.unsubscribeCore();
     this.listeners.clear();
 

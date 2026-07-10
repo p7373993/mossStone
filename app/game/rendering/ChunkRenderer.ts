@@ -106,15 +106,20 @@ export class ChunkRenderer {
     private readonly scene: Scene,
     private readonly world: World,
   ) {
-    this.root.name = "voxel-world";
-    this.scene.add(this.root);
+    try {
+      this.root.name = "voxel-world";
+      this.scene.add(this.root);
 
-    const chunksX = Math.ceil(this.world.width / WORLD.chunkSize);
-    const chunksZ = Math.ceil(this.world.depth / WORLD.chunkSize);
-    for (let z = 0; z < chunksZ; z += 1) {
-      for (let x = 0; x < chunksX; x += 1) this.queueChunk(x, z);
+      const chunksX = Math.ceil(this.world.width / WORLD.chunkSize);
+      const chunksZ = Math.ceil(this.world.depth / WORLD.chunkSize);
+      for (let z = 0; z < chunksZ; z += 1) {
+        for (let x = 0; x < chunksX; x += 1) this.queueChunk(x, z);
+      }
+      this.createDecorations();
+    } catch (error) {
+      this.dispose();
+      throw error;
     }
-    this.createDecorations();
   }
 
   queueChunk(x: number, z: number): void {

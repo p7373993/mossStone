@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WORLD } from "../../app/game/config";
-import { createRuntimeCore } from "../../app/game/GameRuntime";
+import {
+  applyRuntimeControlError,
+  createRuntimeCore,
+  resolveRuntimeInputMode,
+  RuntimeCleanupStack,
+  selectRuntimeLookSource,
+} from "../../app/game/GameRuntime";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
+import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
 import type { InventorySlot } from "../../app/game/types";
 
 function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
@@ -71,6 +78,87 @@ test("fixed stepping is deterministic across render-frame partitions", () => {
   for (let index = 0; index < 10; index += 1) second.step(0.1);
 
   assert.deepEqual(first.createSave(100), second.createSave(100));
+});
+
+test("runtime input mode honors an explicit choice and otherwise follows coarse-pointer detection", () => {
+  assert.equal(resolveRuntimeInputMode(undefined, false), "pointer-lock");
+  assert.equal(resolveRuntimeInputMode(undefined, true), "touch");
+  assert.equal(resolveRuntimeInputMode("pointer-lock", true), "pointer-lock");
+  assert.equal(resolveRuntimeInputMode("touch", false), "touch");
+});
+
+test("frame look selection preserves touch look state instead of taking pointer-lock camera state", () => {
+  const touch = { yaw: 1.25, lookDirection: { x: -0.8, y: 0.2, z: -0.4 } };
+  const pointer = { yaw: -0.5, lookDirection: { x: 0.4, y: 0, z: -0.9 } };
+
+  assert.deepEqual(selectRuntimeLookSource("touch", touch, pointer), touch);
+  assert.deepEqual(selectRuntimeLookSource("pointer-lock", touch, pointer), pointer);
+  assert.notEqual(selectRuntimeLookSource("touch", touch, pointer).lookDirection, touch.lookDirection);
+});
+
+test("touch yaw drives camera-relative core movement", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const before = core.createSave(1).player.position;
+  core.setInput({
+    forward: 1,
+    yaw: Math.PI / 2,
+    lookDirection: { x: -1, y: 0, z: 0 },
+  });
+
+  for (let index = 0; index < 6; index += 1) core.step(1 / 60);
+
+  const after = core.createSave(1).player.position;
+  assert.ok(after.x < before.x);
+  assert.ok(Math.abs(after.z - before.z) < 1e-9);
+});
+
+test("pointer-lock errors clear input, pause, and notify the control-error boundary", () => {
+  const transitions: string[] = [];
+  applyRuntimeControlError({
+    clearInput: () => transitions.push("clear"),
+    pause: () => transitions.push("pause"),
+    notify: (message) => transitions.push(`notify:${message}`),
+  });
+
+  assert.deepEqual(transitions, [
+    "clear",
+    "pause",
+    "notify:Pointer lock was denied. Choose play to try again.",
+  ]);
+});
+
+test("runtime cleanup stack removes tracked listeners once in reverse order", () => {
+  const transitions: string[] = [];
+  const stack = new RuntimeCleanupStack();
+  stack.listen(
+    () => transitions.push("attach:first"),
+    () => transitions.push("detach:first"),
+  );
+  stack.listen(
+    () => transitions.push("attach:second"),
+    () => transitions.push("detach:second"),
+  );
+
+  assert.equal(stack.size, 2);
+  stack.dispose();
+  stack.dispose();
+
+  assert.equal(stack.size, 0);
+  assert.deepEqual(transitions, [
+    "attach:first",
+    "attach:second",
+    "detach:second",
+    "detach:first",
+  ]);
+});
+
+test("sky centering follows the camera without retaining the world origin", () => {
+  const sky = { x: WORLD.size / 2, y: 0, z: WORLD.size / 2 };
+  const camera = { x: 92.5, y: 31.25, z: 3.5 };
+
+  centerSkyOnCamera(sky, camera);
+
+  assert.deepEqual(sky, camera);
 });
 
 test("death drops half of supplies, resets survival, and respawns at the seeded start", () => {
