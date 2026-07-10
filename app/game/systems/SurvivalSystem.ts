@@ -29,21 +29,25 @@ export class SurvivalSystem {
     this.elapsed += dt;
 
     if (this.hunger > 0) {
-      this.hungerElapsed += dt * (state.sprinting ? 2 : 1);
+      const hungerRate = state.sprinting ? 2 : 1;
+      const secondsUntilStarving = (this.hunger * SURVIVAL.hungerSeconds - this.hungerElapsed) / hungerRate;
+      if (dt >= secondsUntilStarving) {
+        this.hunger = 0;
+        this.hungerElapsed = 0;
+        this.starvationElapsed += dt - secondsUntilStarving;
+      } else {
+        this.hungerElapsed += dt * hungerRate;
+      }
       const hungerLost = Math.floor(this.hungerElapsed / SURVIVAL.hungerSeconds);
       if (hungerLost > 0) {
-        const applied = Math.min(this.hunger, hungerLost);
-        this.hunger -= applied;
-        this.hungerElapsed -= applied * SURVIVAL.hungerSeconds;
-        if (this.hunger === 0) {
-          this.hungerElapsed = 0;
-          this.starvationElapsed = 0;
-        }
+        this.hunger -= hungerLost;
+        this.hungerElapsed -= hungerLost * SURVIVAL.hungerSeconds;
       }
-      return null;
+      if (this.hunger > 0) return null;
+    } else {
+      this.starvationElapsed += dt;
     }
 
-    this.starvationElapsed += dt;
     const starvationDamage = Math.floor(this.starvationElapsed / SURVIVAL.starveSeconds);
     if (starvationDamage === 0) return null;
     this.starvationElapsed -= starvationDamage * SURVIVAL.starveSeconds;

@@ -2,6 +2,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { InventorySystem, RECIPES } from "../../app/game/systems/InventorySystem";
 import { SurvivalSystem } from "../../app/game/systems/SurvivalSystem";
+import type { InventorySlot, ItemId } from "../../app/game/types";
+
+const CRAFT_CASES = [
+  { output: "workbench", inputs: [["log", 4]], expected: { item: "workbench", count: 1 } },
+  { output: "wood_pick", inputs: [["log", 3]], expected: { item: "wood_pick", count: 1, durability: 100 } },
+  {
+    output: "stone_pick",
+    inputs: [["stone", 3], ["log", 2]],
+    expected: { item: "stone_pick", count: 1, durability: 100 },
+  },
+  {
+    output: "stone_axe",
+    inputs: [["stone", 3], ["log", 2]],
+    expected: { item: "stone_axe", count: 1, durability: 100 },
+  },
+  {
+    output: "amber_lamp",
+    inputs: [["amber", 1], ["log", 1]],
+    expected: { item: "amber_lamp", count: 1 },
+  },
+] satisfies ReadonlyArray<{
+  output: ItemId;
+  inputs: ReadonlyArray<readonly [ItemId, number]>;
+  expected: Exclude<InventorySlot, null>;
+}>;
 
 test("inventory exposes 24 slots with 64-item supply stacks and single-item tools", () => {
   const inventory = new InventorySystem();
@@ -31,14 +56,17 @@ test("exports exactly the five first-release recipes", () => {
   });
 });
 
-test("crafting consumes inputs and creates a stone pick", () => {
-  const inventory = new InventorySystem();
-  inventory.add("log", 2);
-  inventory.add("stone", 3);
-  assert.equal(inventory.craft("stone_pick"), true);
-  assert.equal(inventory.count("stone"), 0);
-  assert.equal(inventory.count("stone_pick"), 1);
-});
+for (const recipe of CRAFT_CASES) {
+  test(`crafting ${recipe.output} consumes exact inputs and creates the expected output`, () => {
+    const inventory = new InventorySystem();
+    for (const [item, count] of recipe.inputs) inventory.add(item, count);
+
+    assert.equal(inventory.craft(recipe.output), true);
+    for (const [item] of recipe.inputs) assert.equal(inventory.count(item), 0);
+    assert.equal(inventory.count(recipe.output), 1);
+    assert.deepEqual(inventory.snapshot().filter((slot) => slot !== null), [recipe.expected]);
+  });
+}
 
 test("crafting is atomic when inputs or output space are missing", () => {
   const missingInputs = new InventorySystem();
@@ -71,6 +99,15 @@ test("starvation damages and redberries restore hunger", () => {
   assert.equal(survival.health, 9);
   survival.eat("redberry");
   assert.equal(survival.hunger, 3);
+});
+
+test("hunger depletion carries leftover time across the starvation boundary", () => {
+  const survival = new SurvivalSystem({ health: 10, hunger: 1 });
+  survival.tick(50, { sprinting: false });
+  assert.equal(survival.hunger, 0);
+  assert.equal(survival.health, 10);
+  assert.equal(survival.tick(1, { sprinting: false }), "starving");
+  assert.equal(survival.health, 9);
 });
 
 test("sprinting doubles hunger drain and eating is bounded to redberries", () => {
@@ -113,4 +150,20 @@ test("death removes half of stackable supplies but preserves tools", () => {
   assert.equal(inventory.count("stone"), 4);
   assert.equal(inventory.count("stone_pick"), 1);
   assert.deepEqual(dropped, [{ item: "stone", count: 5 }]);
+});
+
+test("death drops half of each supply slot in a multi-slot stack and preserves tools", () => {
+  const inventory = new InventorySystem();
+  inventory.add("stone", 65);
+  inventory.add("stone_pick", 1, 80);
+
+  assert.deepEqual(inventory.dropOnDeath(), [
+    { item: "stone", count: 32 },
+    { item: "stone", count: 1 },
+  ]);
+  assert.deepEqual(inventory.slots.slice(0, 3), [
+    { item: "stone", count: 32 },
+    null,
+    { item: "stone_pick", count: 1, durability: 80 },
+  ]);
 });
