@@ -1,0 +1,167 @@
+import { SURVIVAL } from "../config";
+import { BLOCK, type BlockId, type InventorySlot, type ItemId, type PlayerState, type Vec3 } from "../types";
+import type { WorldEdit } from "../world/World";
+
+const INVENTORY_SIZE = 24;
+const HOTBAR_SIZE = 8;
+const MAX_STACK_SIZE = 64;
+const MAX_TOOL_DURABILITY = 100;
+
+const BLOCK_IDS: ReadonlySet<number> = new Set(Object.values(BLOCK));
+const ITEM_IDS: ReadonlySet<ItemId> = new Set([
+  "grass",
+  "dirt",
+  "stone",
+  "log",
+  "leaves",
+  "amber",
+  "sand",
+  "workbench",
+  "wood_pick",
+  "stone_pick",
+  "stone_axe",
+  "amber_lamp",
+  "redberry",
+]);
+const TOOL_IDS: ReadonlySet<ItemId> = new Set(["wood_pick", "stone_pick", "stone_axe"]);
+
+type UnknownRecord = Record<string, unknown>;
+
+export type GameSaveV1 = {
+  schemaVersion: 1;
+  seed: number;
+  edits: WorldEdit[];
+  player: PlayerState;
+  timeOfDay: number;
+  savedAt: number;
+};
+
+function invalid(path: string, expectation: string): never {
+  throw new TypeError(`Invalid game save at ${path}: expected ${expectation}`);
+}
+
+function record(
+  value: unknown,
+  path: string,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[] = [],
+): UnknownRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) invalid(path, "an object");
+
+  const candidate = value as UnknownRecord;
+  const keys = Object.keys(candidate);
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  if (keys.some((key) => !allowed.has(key))) invalid(path, `only fields ${[...allowed].join(", ")}`);
+  if (requiredKeys.some((key) => !Object.hasOwn(candidate, key))) {
+    invalid(path, `fields ${requiredKeys.join(", ")}`);
+  }
+  return candidate;
+}
+
+function finiteNumber(value: unknown, path: string, minimum = -Infinity, maximum = Infinity): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < minimum || value > maximum) {
+    invalid(path, `a finite number from ${minimum} to ${maximum}`);
+  }
+  return value;
+}
+
+function safeInteger(value: unknown, path: string, minimum = Number.MIN_SAFE_INTEGER, maximum = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    invalid(path, `an integer from ${minimum} to ${maximum}`);
+  }
+  return value;
+}
+
+function parseVec3(value: unknown, path: string): Vec3 {
+  const candidate = record(value, path, ["x", "y", "z"]);
+  return {
+    x: finiteNumber(candidate.x, `${path}.x`),
+    y: finiteNumber(candidate.y, `${path}.y`),
+    z: finiteNumber(candidate.z, `${path}.z`),
+  };
+}
+
+function parseBlockId(value: unknown, path: string): BlockId {
+  if (typeof value !== "number" || !Number.isInteger(value) || !BLOCK_IDS.has(value)) {
+    invalid(path, "a known block ID");
+  }
+  return value as BlockId;
+}
+
+function parseWorldEdit(value: unknown, index: number): WorldEdit {
+  const path = `save.edits[${index}]`;
+  const candidate = record(value, path, ["x", "y", "z", "block"]);
+  return {
+    x: safeInteger(candidate.x, `${path}.x`),
+    y: safeInteger(candidate.y, `${path}.y`),
+    z: safeInteger(candidate.z, `${path}.z`),
+    block: parseBlockId(candidate.block, `${path}.block`),
+  };
+}
+
+function parseItemId(value: unknown, path: string): ItemId {
+  if (typeof value !== "string" || !ITEM_IDS.has(value as ItemId)) invalid(path, "a known item ID");
+  return value as ItemId;
+}
+
+function parseInventorySlot(value: unknown, index: number): InventorySlot {
+  if (value === null) return null;
+
+  const path = `save.player.inventory[${index}]`;
+  const candidate = record(value, path, ["item", "count"], ["durability"]);
+  const item = parseItemId(candidate.item, `${path}.item`);
+  const count = safeInteger(candidate.count, `${path}.count`, 1, MAX_STACK_SIZE);
+  const isTool = TOOL_IDS.has(item);
+  if (isTool && count !== 1) invalid(`${path}.count`, "1 for a tool");
+
+  if (!Object.hasOwn(candidate, "durability")) return { item, count };
+  if (!isTool) invalid(`${path}.durability`, "a field used only by tools");
+  const durability = finiteNumber(candidate.durability, `${path}.durability`, Number.MIN_VALUE, MAX_TOOL_DURABILITY);
+  return { item, count, durability };
+}
+
+function parsePlayer(value: unknown): PlayerState {
+  const path = "save.player";
+  const candidate = record(value, path, [
+    "position",
+    "velocity",
+    "health",
+    "hunger",
+    "selectedSlot",
+    "inventory",
+  ]);
+  if (!Array.isArray(candidate.inventory) || candidate.inventory.length !== INVENTORY_SIZE) {
+    invalid(`${path}.inventory`, `an array of exactly ${INVENTORY_SIZE} slots`);
+  }
+
+  return {
+    position: parseVec3(candidate.position, `${path}.position`),
+    velocity: parseVec3(candidate.velocity, `${path}.velocity`),
+    health: finiteNumber(candidate.health, `${path}.health`, 0, SURVIVAL.maxHealth),
+    hunger: finiteNumber(candidate.hunger, `${path}.hunger`, 0, SURVIVAL.maxHunger),
+    selectedSlot: safeInteger(candidate.selectedSlot, `${path}.selectedSlot`, 0, HOTBAR_SIZE - 1),
+    inventory: candidate.inventory.map(parseInventorySlot),
+  };
+}
+
+export function parseGameSave(input: unknown): GameSaveV1 {
+  const candidate = record(input, "save", [
+    "schemaVersion",
+    "seed",
+    "edits",
+    "player",
+    "timeOfDay",
+    "savedAt",
+  ]);
+  if (candidate.schemaVersion !== 1) invalid("save.schemaVersion", "1");
+  if (!Array.isArray(candidate.edits)) invalid("save.edits", "an array");
+
+  return {
+    schemaVersion: 1,
+    seed: safeInteger(candidate.seed, "save.seed"),
+    edits: candidate.edits.map(parseWorldEdit),
+    player: parsePlayer(candidate.player),
+    timeOfDay: finiteNumber(candidate.timeOfDay, "save.timeOfDay", 0, 1),
+    savedAt: safeInteger(candidate.savedAt, "save.savedAt", 0),
+  };
+}
