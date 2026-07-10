@@ -129,6 +129,7 @@ Expected: PASS, 1 test.
 
 ```bash
 git add --all
+git restore --staged public/og.png
 git commit -m "feat: establish voxel game contracts"
 ```
 
