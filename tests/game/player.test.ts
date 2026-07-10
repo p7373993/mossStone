@@ -106,6 +106,17 @@ test("voxel DDA normalizes direction and enforces the six-block reach cap", () =
   assert.equal(raycastVoxel(world, { x: 1, y: 1.5, z: 1.5 }, { x: 0, y: 0, z: 0 }, 6), null);
 });
 
+test("voxel DDA traverses negatively from an exact grid boundary", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+
+  assert.deepEqual(raycastVoxel(world, { x: 3, y: 1.5, z: 1.5 }, { x: -1, y: 0, z: 0 }), {
+    block: { x: 1, y: 1, z: 1 },
+    normal: { x: 1, y: 0, z: 0 },
+    distance: 1,
+  });
+});
+
 test("breaking waits for hardness, applies pick and axe speeds, awards items, and dirties chunk neighbors", () => {
   const bareWorld = World.empty(32, 4, 4);
   bareWorld.setBlock(15, 1, 1, BLOCK.STONE);
@@ -132,6 +143,63 @@ test("breaking waits for hardness, applies pick and axe speeds, awards items, an
   const axe = new InteractionSystem(axeWorld, axeInventory);
   assert.equal(axe.breakBlock({ x: 2, y: 1, z: 1 }, 0.3, 0), true);
   assert.equal(axeInventory.count("log"), 1);
+});
+
+test("breaking accumulates progress across calls", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  const inventory = new InventorySystem();
+  const interaction = new InteractionSystem(world, inventory);
+  const target = { x: 1, y: 1, z: 1 };
+
+  assert.equal(interaction.breakBlock(target, 0.6), false);
+  assert.equal(interaction.breakBlock(target, 0.6), false);
+  assert.equal(interaction.breakBlock(target, 0.3), true);
+  assert.equal(world.getBlock(1, 1, 1), BLOCK.AIR);
+});
+
+test("cancelling a break discards partial progress on the same target", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  const inventory = new InventorySystem();
+  const interaction = new InteractionSystem(world, inventory);
+  const target = { x: 1, y: 1, z: 1 };
+
+  assert.equal(interaction.breakBlock(target, 0.8), false);
+  interaction.cancelBreak();
+  assert.equal(interaction.breakBlock(target, 0.8), false);
+  assert.equal(world.getBlock(1, 1, 1), BLOCK.STONE);
+  assert.equal(interaction.breakBlock(target, 0.7), true);
+});
+
+test("switching break targets resets progress instead of retaining either target", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  world.setBlock(2, 1, 1, BLOCK.STONE);
+  const interaction = new InteractionSystem(world, new InventorySystem());
+  const first = { x: 1, y: 1, z: 1 };
+  const second = { x: 2, y: 1, z: 1 };
+
+  assert.equal(interaction.breakBlock(first, 0.8), false);
+  assert.equal(interaction.breakBlock(second, 0.8), false);
+  assert.equal(interaction.breakBlock(first, 0.8), false);
+  assert.equal(interaction.breakBlock(first, 0.7), true);
+  assert.equal(world.getBlock(2, 1, 1), BLOCK.STONE);
+});
+
+test("successful breaks decrement tool durability and remove a broken tool", () => {
+  const world = World.empty(4, 4, 4);
+  world.setBlock(1, 1, 1, BLOCK.STONE);
+  world.setBlock(2, 1, 1, BLOCK.STONE);
+  const inventory = new InventorySystem();
+  inventory.add("stone_pick", 1, 2);
+  const interaction = new InteractionSystem(world, inventory);
+
+  assert.equal(interaction.breakBlock({ x: 1, y: 1, z: 1 }, 0.375, 0), true);
+  assert.deepEqual(inventory.slots[0], { item: "stone_pick", count: 1, durability: 1 });
+  assert.equal(interaction.breakBlock({ x: 2, y: 1, z: 1 }, 0.375, 0), true);
+  assert.equal(inventory.slots[0], null);
+  assert.equal(inventory.count("stone"), 2);
 });
 
 test("placement consumes the selected block and rejects a cell intersecting the player AABB", () => {
@@ -172,4 +240,17 @@ test("redberry decoration harvesting selects within reach and cannot duplicate f
   assert.equal(interaction.isDecorationHarvested(decoration.key), true);
   assert.equal(interaction.harvestDecoration(origin, { x: 0, y: 0, z: 1 }), false);
   assert.equal(inventory.count("redberry"), 2);
+});
+
+test("redberry decoration harvesting rejects a decoration beyond the six-block reach", () => {
+  const world = new World(4137);
+  const decoration = world.decorations()[0];
+  assert.ok(decoration);
+  const inventory = new InventorySystem();
+  const interaction = new InteractionSystem(world, inventory);
+  const origin = { x: decoration.position.x, y: decoration.position.y, z: decoration.position.z - 7 };
+
+  assert.equal(interaction.harvestDecoration(origin, { x: 0, y: 0, z: 1 }), false);
+  assert.equal(interaction.isDecorationHarvested(decoration.key), false);
+  assert.equal(inventory.count("redberry"), 0);
 });

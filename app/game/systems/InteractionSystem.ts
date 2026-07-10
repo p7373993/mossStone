@@ -175,6 +175,10 @@ export class InteractionSystem {
     return true;
   }
 
+  cancelBreak(): void {
+    this.resetBreaking();
+  }
+
   placeBlock(target: BlockTarget, selectedSlot: number, playerPosition: Vec3): boolean {
     if (!Number.isInteger(selectedSlot) || selectedSlot < 0 || selectedSlot >= this.inventory.slots.length) return false;
     const position = placementCell(target);
