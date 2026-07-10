@@ -1,22 +1,26 @@
 import { BLOCK, type BlockId } from "../types";
 
 export type BlockDefinition = {
-  id: BlockId;
-  tile: number;
-  solid: boolean;
+  readonly id: BlockId;
+  readonly tile: number;
+  readonly solid: boolean;
 };
 
-export const BLOCKS: Readonly<Record<BlockId, BlockDefinition>> = {
-  [BLOCK.AIR]: { id: BLOCK.AIR, tile: 0, solid: false },
-  [BLOCK.GRASS]: { id: BLOCK.GRASS, tile: 0, solid: true },
-  [BLOCK.DIRT]: { id: BLOCK.DIRT, tile: 1, solid: true },
-  [BLOCK.STONE]: { id: BLOCK.STONE, tile: 2, solid: true },
-  [BLOCK.LOG]: { id: BLOCK.LOG, tile: 3, solid: true },
-  [BLOCK.LEAVES]: { id: BLOCK.LEAVES, tile: 4, solid: true },
-  [BLOCK.AMBER_ORE]: { id: BLOCK.AMBER_ORE, tile: 5, solid: true },
-  [BLOCK.SAND]: { id: BLOCK.SAND, tile: 6, solid: true },
-  [BLOCK.WORKBENCH]: { id: BLOCK.WORKBENCH, tile: 7, solid: true },
-};
+function defineBlock(id: BlockId, tile: number, solid: boolean): BlockDefinition {
+  return Object.freeze({ id, tile, solid });
+}
+
+export const BLOCKS: Readonly<Record<BlockId, BlockDefinition>> = Object.freeze({
+  [BLOCK.AIR]: defineBlock(BLOCK.AIR, 0, false),
+  [BLOCK.GRASS]: defineBlock(BLOCK.GRASS, 0, true),
+  [BLOCK.DIRT]: defineBlock(BLOCK.DIRT, 1, true),
+  [BLOCK.STONE]: defineBlock(BLOCK.STONE, 2, true),
+  [BLOCK.LOG]: defineBlock(BLOCK.LOG, 3, true),
+  [BLOCK.LEAVES]: defineBlock(BLOCK.LEAVES, 4, true),
+  [BLOCK.AMBER_ORE]: defineBlock(BLOCK.AMBER_ORE, 5, true),
+  [BLOCK.SAND]: defineBlock(BLOCK.SAND, 6, true),
+  [BLOCK.WORKBENCH]: defineBlock(BLOCK.WORKBENCH, 7, true),
+});
 
 export function blockDefinition(block: BlockId): BlockDefinition {
   return BLOCKS[block];
