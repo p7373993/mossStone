@@ -118,10 +118,25 @@ test("save failures use a persistent non-modal HUD warning", async () => {
   ]);
 
   assert.match(shell, /const \[saveWarning, setSaveWarning\]/);
-  assert.match(shell, /warning=\{saveWarning\}/);
+  assert.match(shell, /warning=\{overlayActive \? null : saveWarning\}/);
   assert.match(hud, /className="hud-save-warning"/);
   assert.match(hud, /role="status"/);
   assert.doesNotMatch(shell, /onSaveError:[\s\S]{0,500}runtimeRef\.current\?\.pause\(\)/);
+});
+
+test("crash-time save warnings survive HUD detach and runtime replacement", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const prepareStart = shell.indexOf("async function prepareRuntime(");
+  const prepareEnd = shell.indexOf("\n  async function startNewWorld", prepareStart);
+  assert.ok(prepareStart >= 0 && prepareEnd > prepareStart, "prepareRuntime function not found");
+  const prepareBody = shell.slice(prepareStart, prepareEnd);
+
+  assert.doesNotMatch(prepareBody, /setSaveWarning\(null\)/);
+  assert.match(shell, /warning=\{overlayActive \? null : saveWarning\}/);
+  assert.match(
+    shell,
+    /saveWarning && overlayActive[\s\S]{0,250}className="hud-save-warning shell-save-warning"[\s\S]{0,120}role="status"[\s\S]{0,120}aria-live="polite"/,
+  );
 });
 
 test("runtime failures expose a retry overlay and begin teardown", async () => {
@@ -132,6 +147,28 @@ test("runtime failures expose a retry overlay and begin teardown", async () => {
   assert.match(shell, /action: "retry-runtime"/);
   assert.match(shell, /beginDisposeActiveRuntime/);
   assert.match(shell, /chooseRuntimeRetryLaunch/);
+});
+
+test("runtime teardown preserves the reusable canvas WebGL context", async () => {
+  const [shell, runtime] = await Promise.all([
+    readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/game/GameRuntime.ts", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(shell, /const canvasRef = useRef<HTMLCanvasElement>\(null\)/);
+  assert.match(shell, /const canvas = canvasRef\.current;[\s\S]*?new RuntimeConstructor\(canvas,/);
+
+  for (const release of [
+    "chunks.dispose()",
+    "environment.dispose()",
+    "creatureGeometry.dispose()",
+    "creatureMaterial.dispose()",
+    "creatureFlashMaterial.dispose()",
+    "renderer.dispose()",
+  ]) {
+    assert.ok(runtime.includes(release), `missing resource release: ${release}`);
+  }
+  assert.doesNotMatch(runtime, /forceContextLoss\(\)/);
 });
 
 test("runtime retry keeps the error overlay until replacement succeeds", async () => {
@@ -148,6 +185,30 @@ test("runtime retry keeps the error overlay until replacement succeeds", async (
   assert.doesNotMatch(retryBody.slice(0, noLaunchIndex), /setGameError\(null\)/);
   assert.match(retryBody, /if \(!launch\) \{[\s\S]*?setGameError\(null\);[\s\S]*?setView\("start"\);/);
   assert.match(retryBody, /setBusy\(true\);[\s\S]*?await failedRuntimeDisposalRef\.current;/);
+});
+
+test("runtime retry reports Korean cleanup and loading progress from the error panel", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const panelStart = shell.indexOf("function ErrorPanel(");
+  const panelEnd = shell.indexOf("\nexport function GameShell", panelStart);
+  assert.ok(panelStart >= 0 && panelEnd > panelStart, "ErrorPanel function not found");
+  const panel = shell.slice(panelStart, panelEnd);
+
+  assert.match(panel, /status: string \| null/);
+  assert.match(panel, /aria-busy=\{busy\}/);
+  assert.match(panel, /role="status"/);
+  assert.match(panel, /aria-live="polite"/);
+  assert.match(panel, /\{busy \? status : null\}/);
+
+  const retryStart = shell.indexOf("async function retryRuntime()");
+  const retryEnd = shell.indexOf("\n  function retryError", retryStart);
+  const retryBody = shell.slice(retryStart, retryEnd);
+  assert.match(
+    retryBody,
+    /setRetryStatus\("게임을 정리하는 중입니다\."\);[\s\S]*?await failedRuntimeDisposalRef\.current;[\s\S]*?setRetryStatus\("저장된 월드를 불러오는 중입니다\."\);/,
+  );
+  assert.match(retryBody, /finally \{[\s\S]*?setRetryStatus\(null\);[\s\S]*?setBusy\(false\);/);
+  assert.match(shell, /<ErrorPanel[\s\S]{0,180}status=\{retryStatus\}/);
 });
 
 test("awaited runtime disposal never removes the active overlay early", async () => {

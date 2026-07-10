@@ -592,6 +592,11 @@ summary:focus-visible,
   line-height: 1.45;
 }
 
+.shell-save-warning {
+  z-index: 50;
+  pointer-events: none;
+}
+
 .hotbar-rail {
   position: absolute;
   bottom: var(--safe-bottom);

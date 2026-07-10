@@ -785,7 +785,6 @@ export class GameRuntime {
         antialias: false,
         powerPreference: "high-performance",
       });
-      construction.add(() => this.renderer.forceContextLoss());
       construction.add(() => this.renderer.dispose());
       this.renderer.setClearColor(0x111713, 1);
       this.camera.rotation.order = "YXZ";
@@ -1219,7 +1218,6 @@ export class GameRuntime {
         () => this.creatureMaterial.dispose(),
         () => this.creatureFlashMaterial.dispose(),
         () => this.renderer.dispose(),
-        () => this.renderer.forceContextLoss(),
         () => this.scene.clear(),
       ],
     });

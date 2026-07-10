@@ -153,7 +153,17 @@ function DeadPanel({ onRestart }: { onRestart: () => void }) {
   );
 }
 
-function ErrorPanel({ error, busy, onRetry }: { error: GameError; busy: boolean; onRetry: () => void }) {
+function ErrorPanel({
+  error,
+  busy,
+  status,
+  onRetry,
+}: {
+  error: GameError;
+  busy: boolean;
+  status: string | null;
+  onRetry: () => void;
+}) {
   const title = error.kind === "webgl"
     ? "지원되는 브라우저가 필요합니다"
     : error.kind === "runtime"
@@ -164,7 +174,13 @@ function ErrorPanel({ error, busy, onRetry }: { error: GameError; busy: boolean;
   const actionLabel = error.action === "resume" ? "계속하기" : "다시 시도";
 
   return (
-    <section className="game-panel game-panel--error" role="alertdialog" aria-modal="true" aria-labelledby="error-title">
+    <section
+      className="game-panel game-panel--error"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="error-title"
+      aria-busy={busy}
+    >
       <span className="panel-kicker">NOTICE</span>
       <h2 id="error-title">{title}</h2>
       <p>{error.message}</p>
@@ -177,6 +193,9 @@ function ErrorPanel({ error, busy, onRetry }: { error: GameError; busy: boolean;
       >
         {actionLabel}
       </button>
+      <div className="panel-status" role="status" aria-live="polite" aria-atomic="true">
+        {busy ? status : null}
+      </div>
     </section>
   );
 }
@@ -200,6 +219,7 @@ export function GameShell() {
   const [notice, setNotice] = useState<string | null>(null);
   const [saveWarning, setSaveWarning] = useState<string | null>(null);
   const [gameError, setGameError] = useState<GameError | null>(null);
+  const [retryStatus, setRetryStatus] = useState<string | null>(null);
 
   const snapshot = useSyncExternalStore(
     runtimeStore?.subscribe ?? subscribeEmpty,
@@ -352,7 +372,6 @@ export function GameShell() {
         getSnapshot: () => runtime?.getSnapshot() ?? EMPTY_SNAPSHOT,
       });
       setGameError(null);
-      setSaveWarning(null);
       setView("ready");
     } catch {
       if (runtime) {
@@ -507,9 +526,12 @@ export function GameShell() {
     if (busy) return;
     const generation = ++launchGenerationRef.current;
     setBusy(true);
+    setRetryStatus("게임을 정리하는 중입니다.");
     try {
       await failedRuntimeDisposalRef.current;
       failedRuntimeDisposalRef.current = null;
+      if (!mountedRef.current || generation !== launchGenerationRef.current) return;
+      setRetryStatus("저장된 월드를 불러오는 중입니다.");
       const result = await saveStore.load();
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       const launch = chooseRuntimeRetryLaunch(result.save, pendingLaunchRef.current);
@@ -528,7 +550,10 @@ export function GameShell() {
         action: "retry-runtime",
       });
     } finally {
-      if (mountedRef.current && generation === launchGenerationRef.current) setBusy(false);
+      if (mountedRef.current && generation === launchGenerationRef.current) {
+        setRetryStatus(null);
+        setBusy(false);
+      }
     }
   }
 
@@ -568,13 +593,19 @@ export function GameShell() {
         <GameHud
           inactive={overlayActive}
           snapshot={snapshot}
-          warning={saveWarning}
+          warning={overlayActive ? null : saveWarning}
           onOpenInventory={openInventory}
           onPause={() => runtimeRef.current?.pause()}
           onSelectSlot={(index) => runtimeRef.current?.selectSlot(index)}
         />
       ) : null}
       {runtimeStore ? <TouchControls onInput={onTouchInput} /> : null}
+
+      {saveWarning && overlayActive ? (
+        <div className="hud-save-warning shell-save-warning" role="status" aria-live="polite">
+          {saveWarning}
+        </div>
+      ) : null}
 
       {view === "start" && !gameError ? (
         <StartScreen
@@ -603,7 +634,14 @@ export function GameShell() {
           onSaveAndExit={() => void saveAndExit()}
         />
       ) : null}
-      {gameError ? <ErrorPanel error={gameError} busy={busy} onRetry={retryError} /> : null}
+      {gameError ? (
+        <ErrorPanel
+          error={gameError}
+          busy={busy}
+          status={retryStatus}
+          onRetry={retryError}
+        />
+      ) : null}
     </main>
   );
 }
