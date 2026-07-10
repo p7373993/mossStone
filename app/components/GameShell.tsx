@@ -16,7 +16,23 @@ import { InventoryPanel } from "./InventoryPanel";
 import { StartScreen } from "./StartScreen";
 import { TouchControls } from "./TouchControls";
 
-type ShellView = "start" | "ready" | "playing" | "inventory";
+export type ShellView = "start" | "ready" | "playing" | "inventory";
+
+export type GameShellHotkeyAction = "inventory" | "pause" | null;
+
+export function resolveGameShellHotkey(
+  code: string,
+  state: {
+    view: ShellView;
+    phase: RuntimeSnapshot["phase"];
+    hasError: boolean;
+  },
+): GameShellHotkeyAction {
+  if (state.view !== "playing" || state.phase !== "playing" || state.hasError) return null;
+  if (code === "KeyE") return "inventory";
+  if (code === "Escape") return "pause";
+  return null;
+}
 
 type RuntimeStore = {
   subscribe: (listener: () => void) => () => void;
@@ -208,19 +224,23 @@ export function GameShell() {
     const onKeyDown = (event: KeyboardEvent): void => {
       const runtime = runtimeRef.current;
       if (!runtime || event.repeat) return;
-      if (event.code === "KeyE" && runtime.getSnapshot().phase === "playing") {
-        event.preventDefault();
+      const action = resolveGameShellHotkey(event.code, {
+        view,
+        phase: runtime.getSnapshot().phase,
+        hasError: gameError !== null,
+      });
+      if (!action) return;
+      event.preventDefault();
+      if (action === "inventory") {
         runtime.pause();
         setView("inventory");
         return;
       }
-      if (event.code !== "Escape") return;
-      if (runtime.getSnapshot().phase === "playing") runtime.pause();
-      setView((current) => current === "inventory" ? "playing" : current);
+      runtime.pause();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [gameError, view]);
 
   const onTouchInput = useCallback((input: Partial<InputState>): void => {
     runtimeRef.current?.setInput(input);
