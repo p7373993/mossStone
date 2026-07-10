@@ -19,6 +19,7 @@ export type SaveReadResult =
 export interface SaveDriver {
   read(key: string): Promise<SaveReadResult>;
   write(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<void>;
   quarantine(activeKey: string, corruptKey: string, raw: unknown): Promise<void>;
 }
 
@@ -96,6 +97,17 @@ class IndexedDbSaveDriver implements SaveDriver {
     }
   }
 
+  async delete(key: string): Promise<void> {
+    const database = await openDatabase();
+    try {
+      const transaction = database.transaction(STORE_NAME, "readwrite");
+      const request = transaction.objectStore(STORE_NAME).delete(key);
+      await Promise.all([requestResult(request), transactionComplete(transaction)]);
+    } finally {
+      database.close();
+    }
+  }
+
   async quarantine(activeKey: string, corruptKey: string, raw: unknown): Promise<void> {
     const database = await openDatabase();
     try {
@@ -144,6 +156,10 @@ export class SaveStore {
       if (isQuotaExceeded(error)) throw new SaveStoreError(error);
       throw error;
     }
+  }
+
+  async clearActive(): Promise<void> {
+    await this.driver.delete(ACTIVE_KEY);
   }
 
   async quarantine(raw: unknown): Promise<string> {

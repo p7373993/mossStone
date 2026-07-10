@@ -133,6 +133,7 @@ test("rejects sparse edit and inventory arrays", () => {
 class MemorySaveDriver implements SaveDriver {
   readonly values = new Map<string, unknown>();
   readonly writes: string[] = [];
+  readonly deletes: string[] = [];
   readonly quarantines: Array<{ activeKey: string; corruptKey: string; raw: unknown }> = [];
   writeError: unknown;
 
@@ -148,12 +149,30 @@ class MemorySaveDriver implements SaveDriver {
     this.values.set(key, value);
   }
 
+  async delete(key: string): Promise<void> {
+    this.deletes.push(key);
+    this.values.delete(key);
+  }
+
   async quarantine(activeKey: string, corruptKey: string, raw: unknown): Promise<void> {
     this.quarantines.push({ activeKey, corruptKey, raw });
     this.values.set(corruptKey, raw);
     this.values.delete(activeKey);
   }
 }
+
+test("clears only the active save and preserves quarantined data", async () => {
+  const driver = new MemorySaveDriver();
+  driver.values.set("active", validSave());
+  driver.values.set("corrupt-1700000000123", { broken: true });
+  const store = new SaveStore(driver);
+
+  await store.clearActive();
+
+  assert.deepEqual(driver.deletes, ["active"]);
+  assert.equal(driver.values.has("active"), false);
+  assert.deepEqual(driver.values.get("corrupt-1700000000123"), { broken: true });
+});
 
 test("saves and loads the active V1 save", async () => {
   const driver = new MemorySaveDriver();

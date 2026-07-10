@@ -163,6 +163,7 @@ function cloneSnapshot(snapshot: RuntimeSnapshot): RuntimeSnapshot {
   return {
     ...snapshot,
     hotbar: snapshot.hotbar.map((slot) => (slot ? { ...slot } : null)),
+    inventory: snapshot.inventory.map((slot) => (slot ? { ...slot } : null)),
   };
 }
 
@@ -247,12 +248,14 @@ export class RuntimeCore {
   }
 
   getSnapshot(): RuntimeSnapshot {
+    const inventory = this.inventory.snapshot();
     return cloneSnapshot({
       phase: this.phase,
       health: this.survival.health,
       hunger: this.survival.hunger,
       selectedSlot: this.selectedSlot,
-      hotbar: this.inventory.snapshot().slice(0, HOTBAR_SIZE),
+      hotbar: inventory.slice(0, HOTBAR_SIZE),
+      inventory,
       timeOfDay: this.timeOfDay,
       message: this.message,
     });
@@ -278,7 +281,7 @@ export class RuntimeCore {
   }
 
   craft(item: ItemId): boolean {
-    if (this.phase !== "playing" || !this.inventory.craft(item)) return false;
+    if ((this.phase !== "playing" && this.phase !== "paused") || !this.inventory.craft(item)) return false;
     this.effects.push("craft");
     this.setMessage(`Crafted ${item.replaceAll("_", " ")}.`);
     this.publish();

@@ -1,15 +1,11 @@
 import type { Metadata } from "next";
-import { SkeletonPreview } from "./_sites-preview/SkeletonPreview";
+import { GameShell } from "./components/GameShell";
 
 export const metadata: Metadata = {
-  title: "Your site is taking shape",
-  description:
-    "Codex is building the first version. It’ll appear here automatically when it’s ready.",
-  other: {
-    "codex-preview": "development",
-  },
+  title: "MOSS & STONE — 브라우저 복셀 생존",
+  description: "채집하고, 만들고, 첫 밤을 견디는 브라우저 복셀 생존 게임.",
 };
 
 export default function Home() {
-  return <SkeletonPreview />;
+  return <GameShell />;
 }

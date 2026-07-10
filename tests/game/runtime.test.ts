@@ -43,6 +43,22 @@ test("runtime advances fixed simulation time and publishes bounded HUD snapshots
   assert.ok(updates >= 1 && updates <= 12);
 });
 
+test("runtime snapshots expose all 24 inventory slots for the crafting panel", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[23] = { item: "amber", count: 3 };
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, inventory },
+    }),
+  });
+
+  const snapshot = core.getSnapshot();
+  assert.equal(snapshot.inventory.length, 24);
+  assert.deepEqual(snapshot.inventory[23], { item: "amber", count: 3 });
+  assert.notEqual(snapshot.inventory, inventory);
+});
+
 test("pause freezes simulation and resume restarts it", () => {
   const core = createRuntimeCore({ seed: 9 });
   core.step(1 / 60);
@@ -57,6 +73,23 @@ test("pause freezes simulation and resume restarts it", () => {
   core.step(1 / 60);
   assert.equal(core.getSnapshot().phase, "playing");
   assert.ok(core.getSnapshot().timeOfDay > stopped);
+});
+
+test("the paused inventory can craft without advancing the world", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "log", count: 4 };
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, inventory },
+    }),
+  });
+  core.pause();
+  const stopped = core.getSnapshot().timeOfDay;
+
+  assert.equal(core.craft("workbench"), true);
+  assert.equal(core.getSnapshot().timeOfDay, stopped);
+  assert.deepEqual(core.getSnapshot().inventory[0], { item: "workbench", count: 1 });
 });
 
 test("time of day wraps into the normalized day range", () => {
