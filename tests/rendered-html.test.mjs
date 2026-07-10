@@ -171,6 +171,33 @@ test("runtime teardown preserves the reusable canvas WebGL context", async () =>
   assert.doesNotMatch(runtime, /forceContextLoss\(\)/);
 });
 
+test("constructor failure replaces the canvas before the next WebGL retry", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const prepareStart = shell.indexOf("async function prepareRuntime(");
+  const prepareEnd = shell.indexOf("\n  async function startNewWorld", prepareStart);
+  assert.ok(prepareStart >= 0 && prepareEnd > prepareStart, "prepareRuntime function not found");
+  const prepareBody = shell.slice(prepareStart, prepareEnd);
+
+  assert.match(shell, /const \[canvasEpoch, setCanvasEpoch\] = useState\(0\)/);
+  assert.match(shell, /<canvas key=\{canvasEpoch\} ref=\{canvasRef\}/);
+  assert.match(prepareBody, /let constructorPending = false;/);
+  assert.match(
+    prepareBody,
+    /constructorPending = true;\s*runtime = new RuntimeConstructor\(canvas,[\s\S]*?\);\s*constructorPending = false;/,
+  );
+  assert.match(
+    prepareBody,
+    /if \(constructorPending\) setCanvasEpoch\(\(current\) => current \+ 1\);[\s\S]*?setGameError\(\{/,
+  );
+  assert.equal(shell.match(/setCanvasEpoch\(/g)?.length, 1, "only constructor failure may rotate the canvas");
+
+  const retryStart = shell.indexOf("async function retryLaunch()");
+  const retryEnd = shell.indexOf("\n  async function retryRuntime", retryStart);
+  const retryBody = shell.slice(retryStart, retryEnd);
+  assert.doesNotMatch(retryBody, /setCanvasEpoch/);
+  assert.match(retryBody, /await prepareRuntime\(launch, generation\)/);
+});
+
 test("runtime retry keeps the error overlay until replacement succeeds", async () => {
   const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
   const retryStart = shell.indexOf("async function retryRuntime()");
@@ -195,7 +222,12 @@ test("runtime retry reports Korean cleanup and loading progress from the error p
   const panel = shell.slice(panelStart, panelEnd);
 
   assert.match(panel, /status: string \| null/);
-  assert.match(panel, /aria-busy=\{busy\}/);
+  const panelOpeningTag = /<section[\s\S]*?>/.exec(panel)?.[0] ?? "";
+  assert.doesNotMatch(panelOpeningTag, /aria-busy/, "live status must not have a busy ancestor");
+  assert.match(
+    panel,
+    /<div className="game-panel__actions" aria-busy=\{busy\}>[\s\S]*?disabled=\{busy\}[\s\S]*?<\/div>\s*<div className="panel-status"/,
+  );
   assert.match(panel, /role="status"/);
   assert.match(panel, /aria-live="polite"/);
   assert.match(panel, /\{busy \? status : null\}/);

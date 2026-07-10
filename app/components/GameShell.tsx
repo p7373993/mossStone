@@ -179,20 +179,21 @@ function ErrorPanel({
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="error-title"
-      aria-busy={busy}
     >
       <span className="panel-kicker">NOTICE</span>
       <h2 id="error-title">{title}</h2>
       <p>{error.message}</p>
-      <button
-        type="button"
-        className="game-button game-button--primary"
-        onClick={onRetry}
-        disabled={busy}
-        autoFocus
-      >
-        {actionLabel}
-      </button>
+      <div className="game-panel__actions" aria-busy={busy}>
+        <button
+          type="button"
+          className="game-button game-button--primary"
+          onClick={onRetry}
+          disabled={busy}
+          autoFocus
+        >
+          {actionLabel}
+        </button>
+      </div>
       <div className="panel-status" role="status" aria-live="polite" aria-atomic="true">
         {busy ? status : null}
       </div>
@@ -210,6 +211,7 @@ export function GameShell() {
   const failedRuntimeDisposalRef = useRef<Promise<void> | null>(null);
   const launchGenerationRef = useRef(0);
   const saveCheckGenerationRef = useRef(0);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
   const [saveStore] = useState(() => new SaveStore());
   const [runtimeStore, setRuntimeStore] = useState<RuntimeStore | null>(null);
   const [view, setView] = useState<ShellView>("start");
@@ -324,12 +326,14 @@ export function GameShell() {
   async function prepareRuntime(launch: PendingLaunch, generation: number): Promise<void> {
     pendingLaunchRef.current = launch;
     let runtime: GameRuntime | null = null;
+    let constructorPending = false;
     try {
       const { GameRuntime: RuntimeConstructor } = await import("../game/GameRuntime");
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       const canvas = canvasRef.current;
       if (!canvas) throw new Error("Game canvas is unavailable.");
 
+      constructorPending = true;
       runtime = new RuntimeConstructor(canvas, {
         seed: launch.seed,
         save: launch.save,
@@ -357,6 +361,7 @@ export function GameShell() {
           failedRuntimeDisposalRef.current = beginDisposeActiveRuntime();
         },
       });
+      constructorPending = false;
 
       if (!mountedRef.current || generation !== launchGenerationRef.current) {
         try {
@@ -384,6 +389,8 @@ export function GameShell() {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       runtimeRef.current = null;
       setRuntimeStore(null);
+      // The keyed canvas and retry panel commit together, so the next click sees the replacement ref.
+      if (constructorPending) setCanvasEpoch((current) => current + 1);
       setGameError({
         kind: "webgl",
         message: "WebGL 2를 사용할 수 있는 최신 브라우저에서 다시 시도하세요.",
@@ -585,7 +592,7 @@ export function GameShell() {
 
   return (
     <main className="game-shell" data-overlay={overlayActive} data-phase={snapshot.phase}>
-      <canvas ref={canvasRef} className="game-canvas" aria-label="MOSS & STONE 3D 월드">
+      <canvas key={canvasEpoch} ref={canvasRef} className="game-canvas" aria-label="MOSS & STONE 3D 월드">
         WebGL을 지원하는 브라우저가 필요합니다.
       </canvas>
 
