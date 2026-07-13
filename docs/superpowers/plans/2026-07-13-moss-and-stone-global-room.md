@@ -51,7 +51,7 @@ assert.equal(MULTIPLAYER.syncMs, 1_250);
 assert.equal(MULTIPLAYER.retryMs, 5_000);
 assert.deepEqual(parseSyncRequest({ protocol: 1, seq: 2, ackRevision: 0, actions: [] }).ok, true);
 assert.deepEqual(parseSyncRequest({ protocol: 2, seq: 2, ackRevision: 0 }).ok, false);
-assert.deepEqual(parseSyncRequest({ protocol: 1, seq: 0, ackRevision: 0, actions: Array(5).fill(action) }).ok, false);
+assert.deepEqual(parseSyncRequest({ protocol: 1, seq: 0, ackRevision: 0, actions: [action, anotherAction] }).ok, false);
 assert.deepEqual(parsePose({ x: NaN, y: 2, z: 3, yaw: 0, pitch: 0 }).ok, false);
 ```
 
@@ -73,7 +73,9 @@ export const MULTIPLAYER = Object.freeze({
   leaseMs: 20_000,
   syncMs: 1_250,
   retryMs: 5_000,
-  maxActions: 4,
+  maxActions: 1,
+  actionDedupeMs: 300_000,
+  maxWorldEdits: 4_096,
 });
 
 export type WorldAction = {
@@ -91,7 +93,7 @@ export type MultiplayerStatus =
   | { state: "full"; active: 10; maxPlayers: 10 };
 ```
 
-Validation must reject non-object bodies, protocol mismatch, non-integer/negative sequences and revisions, non-finite/out-of-world pose, invalid BlockId, invalid UUID action IDs, and more than four actions.
+Validation must reject non-object bodies, protocol mismatch, non-integer/negative sequences and revisions, non-finite/out-of-world pose, invalid BlockId, invalid break/place shapes, invalid UUID action IDs, and more than one action.
 
 - [ ] **Step 4: Define Drizzle schema and migration**
 
@@ -109,7 +111,7 @@ Set `.openai/hosting.json` to:
 
 Run: `node_modules\.bin\drizzle-kit.CMD generate`
 
-Expected: a new SQLite migration containing all four tables, the unique token/action indexes, the `(room_id, revision)` index, and the 10 slot seed rows. Inspect the SQL before proceeding.
+Expected: migrations containing all four tables, `room_slots.ack_revision`, the unique token/action indexes, the `(room_id, revision)` and event TTL indexes, and the 10 slot seed rows. Inspect the SQL before proceeding.
 
 - [ ] **Step 5: Implement Worker join/sync**
 
@@ -126,9 +128,11 @@ Expected: a new SQLite migration containing all four tables, the unique token/ac
 
 1. authenticate the Bearer token hash and active lease;
 2. update pose only when `state_seq < request.seq`;
-3. process up to four actions with `world_events.action_id` idempotency and an expected-block conditional;
-4. materialize accepted events into `world_blocks` in the same D1 batch;
-5. return current players, edits newer than `ackRevision`, accepted IDs, rejected actions, server time and renewed lease.
+3. process at most one shape-valid action, using the canonical procedural block when no materialized row exists;
+4. keep action IDs idempotent for five minutes, garbage-collect older events, and cap distinct edited positions at 4,096;
+5. materialize accepted events into `world_blocks` in the same ordered D1 batch;
+6. clamp each slot's monotonic ack high-water and return newer edits, accepted IDs, rejected actions, server time and renewed lease;
+7. derive canonical revision from `world_blocks` so event GC cannot rewind it.
 
 All responses use `application/json; charset=utf-8` and `Cache-Control: no-store`. `worker/index.ts` routes the two API paths before image and vinext handlers.
 
@@ -474,3 +478,14 @@ Deploy the saved version to the existing site address. The requested no-code pub
 - [ ] **Step 5: Verify deployed behavior**
 
 Open the deployed URL, verify status becomes `온라인 1/10`, start the world, inspect console errors, open inventory/crafting, and confirm the D1 API returns the `main` room with max 10. Keep the deployed game tab open as the deliverable.
+
+### Task 6B: Multiplayer server authority and bounded D1 state
+
+- [x] Restrict requests to one action and validate authoritative break/place shapes.
+- [x] Validate positions absent from `world_blocks` against `createTerrain(rooms.seed, WORLD.size, WORLD.height, WORLD.size)` instead of trusting `expectedBlock`.
+- [x] Add `room_slots.ack_revision`, keep it monotonic and clamp it to the current canonical revision.
+- [x] Keep action IDs idempotent for five minutes, index and garbage-collect expired events, and derive revision from `world_blocks` so GC cannot rewind it.
+- [x] Bind event ownership to the SHA-256 token hash so a lost response remains idempotent after lease loss, slot takeover and same-token reassignment; backfill compatible existing events where possible.
+- [x] Cap distinct `world_blocks` positions at 4,096 while allowing updates to positions already materialized.
+- [x] Keep lease renewal, GC, conditional event insertion, materialization and response queries in one ordered D1 batch.
+- [x] Cover valid break/place, forged transmutation, procedural solid-cell placement, retry, GC revision, ack rewind, edit cap and the normal ten-seat contract with Miniflare tests.

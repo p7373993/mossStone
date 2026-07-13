@@ -8,7 +8,9 @@ export const MULTIPLAYER = Object.freeze({
   leaseMs: 20_000,
   syncMs: 1_250,
   retryMs: 5_000,
-  maxActions: 4,
+  maxActions: 1,
+  actionDedupeMs: 300_000,
+  maxWorldEdits: 4_096,
 });
 
 export type PlayerPose = {
@@ -88,6 +90,7 @@ export type RejectedAction = {
   y: number;
   z: number;
   block: BlockId;
+  reason?: "BLOCK_MISMATCH" | "WORLD_EDIT_LIMIT";
 };
 
 export type SyncResponse = {
@@ -118,6 +121,16 @@ const ACTION_KEYS = new Set(["actionId", "kind", "x", "y", "z", "expectedBlock",
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const BLOCK_IDS = new Set<number>(Object.values(BLOCK));
+const PLACEABLE_BLOCK_IDS = new Set<BlockId>([
+  BLOCK.GRASS,
+  BLOCK.DIRT,
+  BLOCK.STONE,
+  BLOCK.LOG,
+  BLOCK.LEAVES,
+  BLOCK.SAND,
+  BLOCK.WORKBENCH,
+  BLOCK.AMBER_LAMP,
+]);
 
 function invalid<T>(error: string): ValidationResult<T> {
   return { ok: false, error };
@@ -197,6 +210,12 @@ function parseWorldAction(value: unknown): ValidationResult<WorldAction> {
     return invalid("INVALID_ACTION_COORDINATE");
   }
   if (!isBlockId(value.expectedBlock) || !isBlockId(value.block)) return invalid("INVALID_BLOCK_ID");
+  if (
+    (value.kind === "break" && (value.expectedBlock === BLOCK.AIR || value.block !== BLOCK.AIR)) ||
+    (value.kind === "place" && (value.expectedBlock !== BLOCK.AIR || !PLACEABLE_BLOCK_IDS.has(value.block)))
+  ) {
+    return invalid("INVALID_ACTION_SHAPE");
+  }
 
   return {
     ok: true,

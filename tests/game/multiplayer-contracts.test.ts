@@ -28,7 +28,9 @@ test("locks the shared-room multiplayer constants", () => {
   assert.equal(MULTIPLAYER.leaseMs, 20_000);
   assert.equal(MULTIPLAYER.syncMs, 1_250);
   assert.equal(MULTIPLAYER.retryMs, 5_000);
-  assert.equal(MULTIPLAYER.maxActions, 4);
+  assert.equal(MULTIPLAYER.maxActions, 1);
+  assert.equal(MULTIPLAYER.actionDedupeMs, 300_000);
+  assert.equal(MULTIPLAYER.maxWorldEdits, 4_096);
   assert.equal(Object.isFrozen(MULTIPLAYER), true);
 });
 
@@ -89,7 +91,7 @@ test("rejects invalid or excessive world actions", () => {
     protocol: 1,
     seq: 0,
     ackRevision: 0,
-    actions: Array(5).fill(action),
+    actions: [action, { ...action, actionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }],
   }).ok, false);
 
   const invalidActions = [
@@ -111,13 +113,37 @@ test("rejects invalid or excessive world actions", () => {
   }
 });
 
+test("enforces authoritative break and place action shapes", () => {
+  const validPlace = {
+    ...action,
+    actionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    kind: "place" as const,
+    expectedBlock: 0 as const,
+    block: 9 as const,
+  };
+  assert.equal(parseSyncRequest({ protocol: 1, seq: 1, ackRevision: 0, actions: [action] }).ok, true);
+  assert.equal(parseSyncRequest({ protocol: 1, seq: 2, ackRevision: 0, actions: [validPlace] }).ok, true);
+
+  const forgedActions = [
+    { ...action, block: 2 },
+    { ...action, expectedBlock: 0 },
+    { ...validPlace, expectedBlock: 6 },
+    { ...validPlace, block: 6 },
+    { ...validPlace, block: 0 },
+  ];
+  for (const forged of forgedActions) {
+    const parsed = parseSyncRequest({ protocol: 1, seq: 3, ackRevision: 0, actions: [forged] });
+    assert.deepEqual(parsed, { ok: false, error: "INVALID_ACTION_SHAPE" });
+  }
+});
+
 test("defines the four D1 shared-room tables and required indexes", () => {
   const configs = [rooms, roomSlots, worldEvents, worldBlocks].map(getTableConfig);
   assert.deepEqual(configs.map((config) => config.name), ["rooms", "room_slots", "world_events", "world_blocks"]);
   assert.deepEqual(configs.map((config) => config.columns.map((column) => column.name)), [
     ["id", "seed", "epoch_ms", "max_players"],
-    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "lease_until_ms", "updated_at_ms"],
-    ["revision", "action_id", "room_id", "player_id", "x", "y", "z", "previous_block", "block", "created_at_ms"],
+    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "ack_revision", "lease_until_ms", "updated_at_ms"],
+    ["revision", "action_id", "room_id", "player_id", "token_hash", "x", "y", "z", "previous_block", "block", "created_at_ms"],
     ["room_id", "x", "y", "z", "block", "revision", "updated_by", "updated_at_ms"],
   ]);
 
@@ -126,6 +152,7 @@ test("defines the four D1 shared-room tables and required indexes", () => {
     "room_slots_token_hash_unique",
     "world_blocks_room_revision_idx",
     "world_events_action_id_unique",
+    "world_events_room_created_at_idx",
   ]);
   assert.equal(getTableConfig(rooms).checks.length, 1);
   assert.equal(getTableConfig(roomSlots).checks.length, 1);
@@ -148,6 +175,10 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
     .join("\n");
   assert.match(migrationSql, /INSERT INTO `rooms` \(`id`, `seed`, `epoch_ms`, `max_players`\)/);
   assert.match(migrationSql, /'main', 1836020595, 0, 10/);
+  assert.match(migrationSql, /`ack_revision` integer DEFAULT 0 NOT NULL/);
+  assert.match(migrationSql, /ALTER TABLE `world_events` ADD `token_hash` text/);
+  assert.match(migrationSql, /UPDATE `world_events` SET `token_hash` =\s*\(\s*SELECT `token_hash` FROM `room_slots`/);
+  assert.match(migrationSql, /CREATE INDEX `world_events_room_created_at_idx` ON `world_events` \(`room_id`,`created_at_ms`\)/);
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }

@@ -3,8 +3,14 @@ import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
-import { type JoinResponse, type SyncResponse, type WorldAction } from "../../app/game/multiplayer/contracts";
+import { MULTIPLAYER, type JoinResponse, type SyncResponse, type WorldAction } from "../../app/game/multiplayer/contracts";
+import { WORLD } from "../../app/game/config";
+import { BLOCK } from "../../app/game/types";
+import { createTerrain } from "../../app/game/world/terrain";
 import { handleMultiplayerRequest } from "../../worker/multiplayer";
+
+const CANONICAL_SEED = 1836020595;
+const canonicalTerrain = createTerrain(CANONICAL_SEED, WORLD.size, WORLD.height, WORLD.size);
 
 async function createD1(t: test.TestContext): Promise<D1Database> {
   const miniflare = new Miniflare({
@@ -16,11 +22,13 @@ async function createD1(t: test.TestContext): Promise<D1Database> {
   t.after(() => miniflare.dispose());
   const db = await miniflare.getD1Database("DB");
   const drizzleDirectory = fileURLToPath(new URL("../../drizzle/", import.meta.url));
-  const migrationFile = readdirSync(drizzleDirectory).find((file) => file.endsWith(".sql"));
-  assert.ok(migrationFile);
-  const migration = readFileSync(`${drizzleDirectory}/${migrationFile}`, "utf8");
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await db.prepare(statement).run();
+  const migrationFiles = readdirSync(drizzleDirectory).filter((file) => file.endsWith(".sql")).sort();
+  assert.ok(migrationFiles.length > 0);
+  for (const migrationFile of migrationFiles) {
+    const migration = readFileSync(`${drizzleDirectory}/${migrationFile}`, "utf8");
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      if (statement.trim()) await db.prepare(statement).run();
+    }
   }
   return db as unknown as D1Database;
 }
@@ -141,8 +149,8 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     x: 4,
     y: 5,
     z: 6,
-    expectedBlock: 1,
-    block: 0,
+    expectedBlock: canonicalTerrain.blockAt(4, 5, 6),
+    block: BLOCK.AIR,
   };
   const accepted = await sync(db, first.self.token, {
     protocol: 1,
@@ -181,6 +189,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     y: 5,
     z: 6,
     block: 0,
+    reason: "BLOCK_MISMATCH",
   }]);
 
   const count = await db.prepare("SELECT COUNT(*) AS count FROM world_events").first<{ count: number }>();
@@ -193,6 +202,311 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     ackRevision: 1,
   }, first.self.token), db);
   assert.equal(expired.status, 401);
+});
+
+test("an action retry stays idempotent when the same token resumes in a new slot", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const original = (await join(db)).body;
+  const position = { x: 5, y: 0, z: 0 };
+  const action: WorldAction = {
+    actionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    kind: "break",
+    ...position,
+    expectedBlock: canonicalTerrain.blockAt(position.x, position.y, position.z),
+    block: BLOCK.AIR,
+  };
+  const accepted = await sync(db, original.self.token, {
+    protocol: 1,
+    seq: 1,
+    ackRevision: 0,
+    actions: [action],
+  });
+  assert.deepEqual(accepted.body.acceptedActionIds, [action.actionId]);
+
+  await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?")
+    .bind(original.self.id)
+    .run();
+  const replacement = (await join(db)).body;
+  assert.equal(replacement.self.slot, original.self.slot);
+  const resumed = (await join(db, original.self.token)).body;
+  assert.notEqual(resumed.self.id, original.self.id);
+  assert.notEqual(resumed.self.slot, original.self.slot);
+
+  const replayed = await sync(db, resumed.self.token, {
+    protocol: 1,
+    seq: 2,
+    ackRevision: 0,
+    actions: [action],
+  });
+  assert.deepEqual(replayed.body.acceptedActionIds, [action.actionId]);
+  assert.deepEqual(replayed.body.rejectedActions, []);
+  assert.equal(replayed.body.revision, 1);
+  const eventCount = await db.prepare("SELECT COUNT(*) AS count FROM world_events")
+    .first<{ count: number }>();
+  assert.equal(eventCount?.count, 1);
+});
+
+test("sync validates action shape and the canonical procedural baseline", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  const solid = { x: 0, y: 0, z: 0 };
+  const baseline = canonicalTerrain.blockAt(solid.x, solid.y, solid.z);
+  assert.notEqual(baseline, BLOCK.AIR);
+
+  const forged = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
+    protocol: 1,
+    seq: 1,
+    ackRevision: 0,
+    actions: [{
+      actionId: "33333333-3333-4333-8333-333333333333",
+      kind: "place",
+      ...solid,
+      expectedBlock: BLOCK.AMBER_ORE,
+      block: BLOCK.AMBER_LAMP,
+    }],
+  }, player.self.token), db);
+  assert.equal(forged.status, 400);
+  assert.deepEqual(await forged.json(), { code: "INVALID_ACTION_SHAPE" });
+
+  const solidCellPlace: WorldAction = {
+    actionId: "44444444-4444-4444-8444-444444444444",
+    kind: "place",
+    ...solid,
+    expectedBlock: BLOCK.AIR,
+    block: BLOCK.DIRT,
+  };
+  const rejected = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 2,
+    ackRevision: 0,
+    actions: [solidCellPlace],
+  });
+  assert.deepEqual(rejected.body.acceptedActionIds, []);
+  assert.deepEqual(rejected.body.rejectedActions, [{
+    actionId: solidCellPlace.actionId,
+    ...solid,
+    block: baseline,
+    reason: "BLOCK_MISMATCH",
+  }]);
+
+  const validBreak: WorldAction = {
+    actionId: "55555555-5555-4555-8555-555555555555",
+    kind: "break",
+    ...solid,
+    expectedBlock: baseline,
+    block: BLOCK.AIR,
+  };
+  const broken = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 3,
+    ackRevision: 0,
+    actions: [validBreak],
+  });
+  assert.deepEqual(broken.body.acceptedActionIds, [validBreak.actionId]);
+
+  const validPlace: WorldAction = {
+    actionId: "66666666-6666-4666-8666-666666666666",
+    kind: "place",
+    ...solid,
+    expectedBlock: BLOCK.AIR,
+    block: BLOCK.AMBER_LAMP,
+  };
+  const placed = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 4,
+    ackRevision: broken.body.revision,
+    actions: [validPlace],
+  });
+  assert.deepEqual(placed.body.acceptedActionIds, [validPlace.actionId]);
+  assert.equal(placed.body.edits.at(-1)?.block, BLOCK.AMBER_LAMP);
+});
+
+test("sync clamps a session's acknowledged revision monotonically", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  const position = { x: 1, y: 0, z: 0 };
+  const baseline = canonicalTerrain.blockAt(position.x, position.y, position.z);
+  assert.notEqual(baseline, BLOCK.AIR);
+  const action: WorldAction = {
+    actionId: "77777777-7777-4777-8777-777777777777",
+    kind: "break",
+    ...position,
+    expectedBlock: baseline,
+    block: BLOCK.AIR,
+  };
+  const changed = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 1,
+    ackRevision: 0,
+    actions: [action],
+  });
+  assert.equal(changed.body.revision, 1);
+
+  const acknowledged = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 2,
+    ackRevision: 1,
+  });
+  assert.deepEqual(acknowledged.body.edits, []);
+
+  const rewound = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 3,
+    ackRevision: 0,
+  });
+  assert.deepEqual(rewound.body.edits, []);
+  const slot = await db.prepare("SELECT ack_revision FROM room_slots WHERE player_id = ?")
+    .bind(player.self.id)
+    .first<{ ack_revision: number }>();
+  assert.equal(slot?.ack_revision, 1);
+});
+
+test("sync garbage-collects expired dedupe events without rewinding canonical revisions", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  const firstPosition = { x: 2, y: 0, z: 0 };
+  const firstAction: WorldAction = {
+    actionId: "88888888-8888-4888-8888-888888888888",
+    kind: "break",
+    ...firstPosition,
+    expectedBlock: canonicalTerrain.blockAt(firstPosition.x, firstPosition.y, firstPosition.z),
+    block: BLOCK.AIR,
+  };
+  const first = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 1,
+    ackRevision: 0,
+    actions: [firstAction],
+  });
+  assert.equal(first.body.revision, 1);
+
+  await db.prepare("UPDATE world_events SET created_at_ms = ? WHERE action_id = ?")
+    .bind(Date.now() - 300_001, firstAction.actionId)
+    .run();
+  const cleaned = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 2,
+    ackRevision: 0,
+  });
+  const eventCount = await db.prepare("SELECT COUNT(*) AS count FROM world_events")
+    .first<{ count: number }>();
+  assert.equal(eventCount?.count, 0);
+  assert.equal(cleaned.body.revision, 1);
+
+  const secondPosition = { x: 3, y: 0, z: 0 };
+  const secondAction: WorldAction = {
+    actionId: "99999999-9999-4999-8999-999999999999",
+    kind: "break",
+    ...secondPosition,
+    expectedBlock: canonicalTerrain.blockAt(secondPosition.x, secondPosition.y, secondPosition.z),
+    block: BLOCK.AIR,
+  };
+  const second = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 3,
+    ackRevision: 1,
+    actions: [secondAction],
+  });
+  assert.deepEqual(second.body.acceptedActionIds, [secondAction.actionId]);
+  assert.equal(second.body.revision, 2);
+  assert.equal(second.body.edits[0]?.revision, 2);
+});
+
+test("sync caps distinct edited positions while allowing an existing position to change", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  await db.prepare(`
+    WITH digits(d) AS (
+      VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)
+    ), positions(n) AS (
+      SELECT a.d + b.d * 10 + c.d * 100 + d.d * 1000
+      FROM digits AS a CROSS JOIN digits AS b CROSS JOIN digits AS c CROSS JOIN digits AS d
+    )
+    INSERT INTO world_blocks (room_id, x, y, z, block, revision, updated_by, updated_at_ms)
+    SELECT 'main', n % 96, CAST(n / 96 AS INTEGER) % 48, CAST(n / (96 * 48) AS INTEGER),
+      ?, n + 1, 'cap-fixture', 0
+    FROM positions WHERE n < ?
+  `).bind(BLOCK.STONE, MULTIPLAYER.maxWorldEdits).run();
+  await db.prepare(`
+    INSERT INTO world_events (
+      revision, action_id, room_id, player_id, x, y, z, previous_block, block, created_at_ms
+    ) VALUES (?, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'main', 'cap-fixture', 0, 0, 0, 3, 0, 0)
+  `).bind(MULTIPLAYER.maxWorldEdits).run();
+  await db.prepare("DELETE FROM world_events").run();
+
+  const newPosition = { x: WORLD.size - 1, y: WORLD.height - 1, z: WORLD.size - 1 };
+  assert.equal(canonicalTerrain.blockAt(newPosition.x, newPosition.y, newPosition.z), BLOCK.AIR);
+  const overCap: WorldAction = {
+    actionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    kind: "place",
+    ...newPosition,
+    expectedBlock: BLOCK.AIR,
+    block: BLOCK.DIRT,
+  };
+  const rejected = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 1,
+    ackRevision: MULTIPLAYER.maxWorldEdits,
+    actions: [overCap],
+  });
+  assert.deepEqual(rejected.body.acceptedActionIds, []);
+  assert.deepEqual(rejected.body.rejectedActions, [{
+    actionId: overCap.actionId,
+    ...newPosition,
+    block: BLOCK.AIR,
+    reason: "WORLD_EDIT_LIMIT",
+  }]);
+  const cappedCount = await db.prepare("SELECT COUNT(*) AS count FROM world_blocks")
+    .first<{ count: number }>();
+  assert.equal(cappedCount?.count, MULTIPLAYER.maxWorldEdits);
+
+  const mismatchedPosition = { x: 0, y: 0, z: 1 };
+  const proceduralBlock = canonicalTerrain.blockAt(
+    mismatchedPosition.x,
+    mismatchedPosition.y,
+    mismatchedPosition.z,
+  );
+  assert.notEqual(proceduralBlock, BLOCK.AIR);
+  const mismatchAtCap: WorldAction = {
+    actionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    kind: "place",
+    ...mismatchedPosition,
+    expectedBlock: BLOCK.AIR,
+    block: BLOCK.DIRT,
+  };
+  const mismatched = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 2,
+    ackRevision: MULTIPLAYER.maxWorldEdits,
+    actions: [mismatchAtCap],
+  });
+  assert.deepEqual(mismatched.body.rejectedActions, [{
+    actionId: mismatchAtCap.actionId,
+    ...mismatchedPosition,
+    block: proceduralBlock,
+    reason: "BLOCK_MISMATCH",
+  }]);
+
+  const existingPosition = { x: 0, y: 0, z: 0 };
+  const existing: WorldAction = {
+    actionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    kind: "break",
+    ...existingPosition,
+    expectedBlock: BLOCK.STONE,
+    block: BLOCK.AIR,
+  };
+  const accepted = await sync(db, player.self.token, {
+    protocol: 1,
+    seq: 3,
+    ackRevision: MULTIPLAYER.maxWorldEdits,
+    actions: [existing],
+  });
+  assert.deepEqual(accepted.body.acceptedActionIds, [existing.actionId]);
+  assert.equal(accepted.body.revision, MULTIPLAYER.maxWorldEdits + 1);
+  assert.equal(accepted.body.edits[0]?.block, BLOCK.AIR);
+  const finalCount = await db.prepare("SELECT COUNT(*) AS count FROM world_blocks")
+    .first<{ count: number }>();
+  assert.equal(finalCount?.count, MULTIPLAYER.maxWorldEdits);
 });
 
 test("multiplayer endpoints reject wrong methods, content types and oversized JSON", { concurrency: false }, async (t) => {

@@ -54,7 +54,7 @@
 
 - `(room_id, slot) PRIMARY KEY`, 슬롯은 1~10
 - `player_id`, `token_hash`, `color`
-- `x`, `y`, `z`, `yaw`, `pitch`, `state_seq`
+- `x`, `y`, `z`, `yaw`, `pitch`, `state_seq`, `ack_revision`
 - `lease_until_ms`, `updated_at_ms`
 - `token_hash`는 유일 인덱스
 
@@ -62,8 +62,9 @@
 
 - `revision INTEGER PRIMARY KEY AUTOINCREMENT`
 - `action_id TEXT UNIQUE`
-- `room_id`, `player_id`, `x`, `y`, `z`
+- `room_id`, `player_id`, nullable upgrade-compatible `token_hash`, `x`, `y`, `z`
 - `previous_block`, `block`, `created_at_ms`
+- `(room_id, created_at_ms)` TTL 정리 인덱스
 
 `world_blocks`
 
@@ -71,7 +72,7 @@
 - `block`, `revision`, `updated_by`, `updated_at_ms`
 - `(room_id, revision)` 인덱스
 
-월드 변경은 `action_id`로 멱등 처리한다. `world_events` 삽입은 현재 `world_blocks.block`이 클라이언트의 `expectedBlock`과 일치할 때만 성공한다. 좌표가 아직 D1에 없으면 첫 변경으로 간주한다. 이벤트가 승인된 경우에만 같은 transaction의 `world_blocks`가 갱신된다. 같은 블록을 동시에 캔 경우 먼저 승인된 한 명만 보상을 유지하고, 거절된 클라이언트는 블록과 인벤토리 스냅샷을 되돌린다.
+월드 변경은 `action_id`와 SHA-256 `token_hash`로 5분 동안 멱등 처리하고 만료된 `world_events`는 TTL 정리한다. 따라서 lease 만료 뒤 같은 토큰이 새 슬롯과 새 `player_id`를 받아도 손실된 성공 응답을 안전하게 재시도할 수 있으며, `player_id`는 원래 변경 주체 표시용으로 유지한다. 기존 이벤트의 hash는 migration 시 현재 슬롯의 `(room_id, player_id)`로 가능한 범위에서 backfill한다. `break`는 `block=AIR` 및 `expectedBlock!=AIR`, `place`는 `expectedBlock=AIR` 및 실제 배치 가능 블록만 허용한다. `world_blocks`에 좌표가 없으면 클라이언트 값을 믿지 않고 `rooms.seed`로 만든 canonical procedural terrain의 블록을 기준값으로 사용한다. 이벤트가 승인된 경우에만 같은 D1 batch transaction의 `world_blocks`가 갱신된다. 방당 서로 다른 편집 좌표는 4,096개로 제한하되 기존 좌표 변경은 계속 허용한다. 현재 revision은 이벤트 GC 뒤에도 단조 증가하도록 `MAX(world_blocks.revision)`에서 계산한다. `room_slots.ack_revision`은 현재 revision을 넘지 않게 clamp하고 같은 슬롯에서 감소시키지 않는다. 같은 블록을 동시에 캔 경우 먼저 승인된 한 명만 보상을 유지하고, 거절된 클라이언트는 canonical 블록과 인벤토리 스냅샷을 되돌린다.
 
 ## API
 
@@ -87,8 +88,8 @@
 - 인증: Bearer 세션 토큰
 - 입력: `{ protocol, seq, ackRevision, pose?, actions? }`
 - `pose`는 유한한 월드 내부 좌표와 제한된 yaw/pitch만 허용한다.
-- `actions`는 요청당 최대 4개이고 좌표, BlockId, actionId를 검증한다.
-- 성공: 서버 시각, lease, 플레이어 목록, `ackRevision` 이후의 최신 좌표별 편집, 승인/거절 action 목록
+- `actions`는 요청당 최대 1개이고 좌표, 동작 형상, 배치 가능 BlockId, actionId를 검증한다.
+- 성공: 서버 시각, lease, 플레이어 목록, 세션별 monotonic ack high-water 이후의 최신 좌표별 편집, 승인/거절 action 목록
 - 유효하지 않거나 만료된 세션: HTTP 401
 
 ## 클라이언트 구조
@@ -158,4 +159,3 @@
 - 방 목록, 초대 코드, 방 생성/삭제 UI
 - 외부 WebSocket/Socket.IO/PartyKit/Colyseus 서버
 - 계정별 영구 인벤토리 서버 저장
-

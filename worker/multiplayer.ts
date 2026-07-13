@@ -11,7 +11,9 @@ import {
   type WorldAction,
   type WorldEdit,
 } from "../app/game/multiplayer/contracts";
-import type { BlockId } from "../app/game/types";
+import { WORLD } from "../app/game/config";
+import { BLOCK, type BlockId } from "../app/game/types";
+import { createTerrain, type Terrain } from "../app/game/world/terrain";
 
 const JSON_HEADERS = {
   "Cache-Control": "no-store",
@@ -36,6 +38,7 @@ type SlotRow = {
   yaw: number;
   pitch: number;
   state_seq: number;
+  ack_revision: number;
   lease_until_ms: number;
   updated_at_ms: number;
 };
@@ -51,6 +54,7 @@ type BlockRow = {
 type EventRow = {
   action_id: string;
   player_id: string;
+  token_hash: string | null;
   x: number;
   y: number;
   z: number;
@@ -58,6 +62,8 @@ type EventRow = {
   block: number;
 };
 type CurrentBlockRow = { x: number; y: number; z: number; block: number };
+
+let cachedTerrain: { seed: number; terrain: Terrain } | undefined;
 
 const ALLOCATE_SLOT_SQL = `
 UPDATE room_slots
@@ -76,6 +82,7 @@ SET
   yaw = CASE WHEN token_hash = ?1 THEN yaw ELSE 0 END,
   pitch = CASE WHEN token_hash = ?1 THEN pitch ELSE 0 END,
   state_seq = CASE WHEN token_hash = ?1 THEN state_seq ELSE 0 END,
+  ack_revision = CASE WHEN token_hash = ?1 THEN ack_revision ELSE 0 END,
   lease_until_ms = CASE WHEN token_hash = ?1 THEN MAX(lease_until_ms, ?5) ELSE ?5 END,
   updated_at_ms = CASE WHEN token_hash = ?1 THEN MAX(updated_at_ms, ?6) ELSE ?6 END
 WHERE room_id = ?3
@@ -99,19 +106,22 @@ SET
   yaw = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?6 ELSE yaw END,
   pitch = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?7 ELSE pitch END,
   state_seq = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?2 ELSE state_seq END,
+  ack_revision = MAX(ack_revision, MIN(?13, COALESCE((
+    SELECT MAX(revision) FROM world_blocks WHERE room_id = ?10
+  ), 0))),
   lease_until_ms = MAX(lease_until_ms, ?8),
   updated_at_ms = MAX(updated_at_ms, ?9)
 WHERE room_id = ?10
   AND token_hash = ?11
   AND lease_until_ms > ?12
-RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, lease_until_ms, updated_at_ms
+RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision, lease_until_ms, updated_at_ms
 `;
 
 const INSERT_EVENT_SQL = `
 INSERT INTO world_events (
-  action_id, room_id, player_id, x, y, z, previous_block, block, created_at_ms
+  action_id, room_id, player_id, token_hash, x, y, z, previous_block, block, created_at_ms
 )
-SELECT ?1, ?2, slot.player_id, ?3, ?4, ?5, ?6, ?7, ?8
+SELECT ?1, ?2, slot.player_id, ?9, ?3, ?4, ?5, ?6, ?7, ?8
 FROM room_slots AS slot
 WHERE slot.room_id = ?2
   AND slot.token_hash = ?9
@@ -124,7 +134,14 @@ WHERE slot.room_id = ?2
     SELECT current.block
     FROM world_blocks AS current
     WHERE current.room_id = ?2 AND current.x = ?3 AND current.y = ?4 AND current.z = ?5
-  ), ?6) = ?6
+  ), ?11) = ?6
+  AND (
+    EXISTS (
+      SELECT 1 FROM world_blocks AS existing
+      WHERE existing.room_id = ?2 AND existing.x = ?3 AND existing.y = ?4 AND existing.z = ?5
+    )
+    OR (SELECT COUNT(*) FROM world_blocks WHERE room_id = ?2) < ?12
+  )
 ON CONFLICT(action_id) DO NOTHING
 RETURNING revision
 `;
@@ -136,8 +153,9 @@ INSERT INTO world_blocks (
 SELECT event.room_id, event.x, event.y, event.z, event.block, event.revision, event.player_id, event.created_at_ms
 FROM world_events AS event
 WHERE event.action_id = ?1
-  AND event.player_id = (
-    SELECT slot.player_id
+  AND event.token_hash = ?2
+  AND EXISTS (
+    SELECT 1
     FROM room_slots AS slot
     WHERE slot.room_id = event.room_id
       AND slot.token_hash = ?2
@@ -246,9 +264,16 @@ function positionKey(position: { x: number; y: number; z: number }): string {
   return `${position.x}:${position.y}:${position.z}`;
 }
 
-function eventMatchesAction(event: EventRow | undefined, playerId: string, action: WorldAction): boolean {
+function terrainForSeed(seed: number): Terrain {
+  if (cachedTerrain?.seed !== seed) {
+    cachedTerrain = { seed, terrain: createTerrain(seed, WORLD.size, WORLD.height, WORLD.size) };
+  }
+  return cachedTerrain.terrain;
+}
+
+function eventMatchesAction(event: EventRow | undefined, tokenHash: string, action: WorldAction): boolean {
   return event !== undefined &&
-    event.player_id === playerId &&
+    event.token_hash === tokenHash &&
     event.x === action.x &&
     event.y === action.y &&
     event.z === action.z &&
@@ -299,7 +324,7 @@ async function handleJoin(request: Request, db: D1Database): Promise<Response> {
       SELECT x, y, z, block, revision, updated_by, updated_at_ms
       FROM world_blocks WHERE room_id = ? ORDER BY revision
     `).bind(MULTIPLAYER.roomId),
-    db.prepare("SELECT COALESCE(MAX(revision), 0) AS revision FROM world_events WHERE room_id = ?")
+    db.prepare("SELECT COALESCE(MAX(revision), 0) AS revision FROM world_blocks WHERE room_id = ?")
       .bind(MULTIPLAYER.roomId),
   ]);
   const room = resultRows<RoomRow>(snapshot[0])[0];
@@ -339,6 +364,17 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const leaseUntilMs = now + MULTIPLAYER.leaseMs;
   const pose: PlayerPose = parsed.value.pose ?? { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
   const actions = parsed.value.actions ?? [];
+  const proceduralBlocks = new Map<string, BlockId>();
+  if (actions.length > 0) {
+    const room = await db.prepare("SELECT seed FROM rooms WHERE id = ? LIMIT 1")
+      .bind(MULTIPLAYER.roomId)
+      .first<{ seed: number }>();
+    if (!room || !Number.isSafeInteger(room.seed)) throw new Error("Canonical multiplayer room is missing");
+    const terrain = terrainForSeed(room.seed);
+    for (const action of actions) {
+      proceduralBlocks.set(positionKey(action), terrain.blockAt(action.x, action.y, action.z));
+    }
+  }
   const statements: D1PreparedStatement[] = [
     db.prepare(RENEW_SLOT_SQL).bind(
       parsed.value.pose === undefined ? 0 : 1,
@@ -350,6 +386,21 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       pose.pitch,
       leaseUntilMs,
       now,
+      MULTIPLAYER.roomId,
+      tokenHash,
+      now,
+      parsed.value.ackRevision,
+    ),
+    db.prepare(`
+      DELETE FROM world_events
+      WHERE room_id = ? AND created_at_ms < ?
+        AND EXISTS (
+          SELECT 1 FROM room_slots
+          WHERE room_id = ? AND token_hash = ? AND lease_until_ms > ?
+        )
+    `).bind(
+      MULTIPLAYER.roomId,
+      now - MULTIPLAYER.actionDedupeMs,
       MULTIPLAYER.roomId,
       tokenHash,
       now,
@@ -368,6 +419,8 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       now,
       tokenHash,
       leaseUntilMs,
+      proceduralBlocks.get(positionKey(action)) ?? BLOCK.AIR,
+      MULTIPLAYER.maxWorldEdits,
     ));
     statements.push(db.prepare(MATERIALIZE_EVENT_SQL).bind(action.actionId, tokenHash, leaseUntilMs));
   }
@@ -378,20 +431,23 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   statements.push(db.prepare(`
     SELECT x, y, z, block, revision, updated_by, updated_at_ms
     FROM world_blocks
-    WHERE room_id = ? AND revision > ?
+    WHERE room_id = ? AND revision > COALESCE((
+      SELECT ack_revision FROM room_slots WHERE room_id = ? AND token_hash = ?
+    ), 0)
     ORDER BY revision
-  `).bind(MULTIPLAYER.roomId, parsed.value.ackRevision));
+  `).bind(MULTIPLAYER.roomId, MULTIPLAYER.roomId, tokenHash));
   const revisionIndex = statements.length;
-  statements.push(db.prepare("SELECT COALESCE(MAX(revision), 0) AS revision FROM world_events WHERE room_id = ?")
+  statements.push(db.prepare("SELECT COALESCE(MAX(revision), 0) AS revision FROM world_blocks WHERE room_id = ?")
     .bind(MULTIPLAYER.roomId));
 
   let eventsIndex = -1;
   let currentBlocksIndex = -1;
+  let worldEditCountIndex = -1;
   if (actions.length > 0) {
     eventsIndex = statements.length;
     const placeholders = actions.map(() => "?").join(", ");
     statements.push(db.prepare(`
-      SELECT action_id, player_id, x, y, z, previous_block, block
+      SELECT action_id, player_id, token_hash, x, y, z, previous_block, block
       FROM world_events WHERE action_id IN (${placeholders})
     `).bind(...actions.map((action) => action.actionId)));
 
@@ -404,6 +460,10 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       MULTIPLAYER.roomId,
       ...actions.flatMap((action) => [action.x, action.y, action.z]),
     ));
+
+    worldEditCountIndex = statements.length;
+    statements.push(db.prepare("SELECT COUNT(*) AS count FROM world_blocks WHERE room_id = ?")
+      .bind(MULTIPLAYER.roomId));
   }
 
   const results = await db.batch(statements);
@@ -414,18 +474,28 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const eventsById = new Map(events.map((event) => [event.action_id, event]));
   const currentBlocks = currentBlocksIndex < 0 ? [] : resultRows<CurrentBlockRow>(results[currentBlocksIndex]);
   const currentBlocksByPosition = new Map(currentBlocks.map((block) => [positionKey(block), block.block as BlockId]));
+  const worldEditCount = worldEditCountIndex < 0
+    ? 0
+    : Number(resultRows<{ count: number }>(results[worldEditCountIndex])[0]?.count ?? 0);
   const acceptedActionIds: string[] = [];
   const rejectedActions: RejectedAction[] = [];
   for (const action of actions) {
-    if (eventMatchesAction(eventsById.get(action.actionId), authenticated.player_id, action)) {
+    const event = eventsById.get(action.actionId);
+    if (eventMatchesAction(event, tokenHash, action)) {
       acceptedActionIds.push(action.actionId);
     } else {
+      const key = positionKey(action);
+      const canonicalBlock = currentBlocksByPosition.get(key) ?? proceduralBlocks.get(key) ?? BLOCK.AIR;
       rejectedActions.push({
         actionId: action.actionId,
         x: action.x,
         y: action.y,
         z: action.z,
-        block: currentBlocksByPosition.get(positionKey(action)) ?? action.expectedBlock,
+        block: canonicalBlock,
+        reason: event === undefined && canonicalBlock === action.expectedBlock &&
+          !currentBlocksByPosition.has(key) && worldEditCount >= MULTIPLAYER.maxWorldEdits
+          ? "WORLD_EDIT_LIMIT"
+          : "BLOCK_MISMATCH",
       });
     }
   }

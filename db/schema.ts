@@ -31,6 +31,7 @@ export const roomSlots = sqliteTable("room_slots", {
   yaw: real("yaw").notNull().default(0),
   pitch: real("pitch").notNull().default(0),
   stateSeq: integer("state_seq").notNull().default(0),
+  ackRevision: integer("ack_revision").notNull().default(0),
   leaseUntilMs: integer("lease_until_ms").notNull().default(0),
   updatedAtMs: integer("updated_at_ms").notNull().default(0),
 }, (table) => [
@@ -44,6 +45,7 @@ export const worldEvents = sqliteTable("world_events", {
   actionId: text("action_id").notNull(),
   roomId: text("room_id").notNull().references(() => rooms.id, { onDelete: "cascade" }),
   playerId: text("player_id").notNull(),
+  tokenHash: text("token_hash"),
   x: integer("x").notNull(),
   y: integer("y").notNull(),
   z: integer("z").notNull(),
@@ -52,6 +54,7 @@ export const worldEvents = sqliteTable("world_events", {
   createdAtMs: integer("created_at_ms").notNull(),
 }, (table) => [
   uniqueIndex("world_events_action_id_unique").on(table.actionId),
+  index("world_events_room_created_at_idx").on(table.roomId, table.createdAtMs),
 ]);
 
 export const worldBlocks = sqliteTable("world_blocks", {
