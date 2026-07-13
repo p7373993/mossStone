@@ -229,15 +229,19 @@ git commit -m "feat: auto join the shared ten player room"
 **Files:**
 - Create: `app/game/multiplayer/RemotePlayersRenderer.ts`
 - Create: `tests/game/remote-players.test.ts`
+- Modify: `app/components/GameShell.tsx`
+- Modify: `app/game/multiplayer/MultiplayerClient.ts`
 - Modify: `app/game/GameRuntime.ts`
 - Modify: `app/game/types.ts`
 - Modify: `app/game/world/World.ts`
 - Modify: `app/game/systems/InteractionSystem.ts`
 - Modify: `tests/game/runtime.test.ts`
 - Modify: `tests/game/player.test.ts`
+- Modify: `tests/game/multiplayer-client.test.ts`
 
 **Interfaces:**
 - Consumes: `MultiplayerClient.start(adapter)` and sync contracts.
+- Produces: `MultiplayerClient.detach(adapter)`, which clears only the matching runtime adapter while keeping room lease polling active.
 - Produces: `RuntimeCore.applySharedEdits(edits)`, `setSharedTime(timeOfDay)`, `getPose()`, `resolveWorldAction(result)`.
 - Produces: `RemotePlayersRenderer.update(players, selfId, nowMs)`, `render(nowMs)`, `dispose()`.
 
@@ -259,7 +263,7 @@ On accepted action, clear the pending journal. On rejection, restore the invento
 
 - [ ] **Step 4: Synchronize pose and time**
 
-Expose finite pose `{x,y,z,yaw,pitch}` from GameRuntime. Each sync callback applies `serverTimeMs` to compute the existing 480-second day phase even while paused, applies remote edits in one batch, resolves local actions, and queues dirty chunks once. Local autosave calls `createSave(savedAt, false)` so `edits` is `[]` during multiplayer.
+Expose finite pose `{x,y,z,yaw,pitch}` from GameRuntime. `GameShell.prepareRuntime()` passes its existing `MultiplayerClient` instance to the `GameRuntimeOptions.multiplayerClient` field. GameRuntime calls `start(adapter)` while alive and `detach(adapter)` during disposal; detach must leave the shared-room lease polling active. Only the whole-shell unmount calls `stop()`. Each sync callback applies `serverTimeMs` to compute the existing 480-second day phase even while paused, applies remote edits in one batch, resolves local actions, and queues dirty chunks once. Local autosave calls `createSave(savedAt, false)` so `edits` is `[]` during multiplayer.
 
 - [ ] **Step 5: Render remote players**
 
@@ -279,7 +283,7 @@ Expected: PASS.
 - [ ] **Step 7: Commit**
 
 ```powershell
-git add app/game/multiplayer/RemotePlayersRenderer.ts app/game/GameRuntime.ts app/game/types.ts app/game/world/World.ts app/game/systems/InteractionSystem.ts tests/game/runtime.test.ts tests/game/player.test.ts tests/game/remote-players.test.ts
+git add app/components/GameShell.tsx app/game/multiplayer/MultiplayerClient.ts app/game/multiplayer/RemotePlayersRenderer.ts app/game/GameRuntime.ts app/game/types.ts app/game/world/World.ts app/game/systems/InteractionSystem.ts tests/game/runtime.test.ts tests/game/player.test.ts tests/game/multiplayer-client.test.ts tests/game/remote-players.test.ts
 git commit -m "feat: synchronize world edits and remote explorers"
 ```
 
