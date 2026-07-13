@@ -393,17 +393,17 @@ git commit -m "feat: repair crafting and resource progression"
 
 - [ ] **Step 1: Write failing rendering/input tests**
 
-Assert every emitted UV is strictly inside its tile's mathematical boundaries; tile 8 produces valid UVs; the current player/spawn chunk sorts first; duplicate dirty chunks coalesce; cached repeated `getBlock()` calls, including AIR, do not re-run the terrain reader; `World.empty()` does not allocate/use procedural cache; and a rejected Promise returned by `requestPointerLock()` invokes `onError` without an unhandled rejection or duplicate event notification.
+Lock the already-established nine-tile lamp atlas, then assert every emitted UV is strictly inside its tile's mathematical boundaries through `atlasUvBounds`; tile 8 produces inset UVs; the current player/spawn chunk sorts first; duplicate dirty chunks coalesce; cached repeated `getBlock()` calls, including AIR, do not re-run the terrain reader; `World.empty()` does not allocate/use procedural cache; and a rejected Promise returned by `requestPointerLock()` invokes `onError` without an unhandled rejection or duplicate event notification.
 
 - [ ] **Step 2: Run focused tests and verify RED**
 
 Run: `node_modules\.bin\tsx.CMD --test tests/game/world.test.ts tests/game/controls.test.ts`
 
-Expected: FAIL on exact-boundary UVs, eight-tile constants, queue order, no cache and ignored pointer-lock Promise.
+Expected: FAIL on the missing inset helper/exact-boundary UVs, queue order, no cache and ignored pointer-lock Promise. The nine-tile atlas count itself is an existing Task 4 characterization and must remain green.
 
 - [ ] **Step 3: Fix atlas and lamp tile**
 
-Set `ATLAS_TILE_COUNT = 9`, append a bright amber/charcoal lamp palette, and calculate UVs as:
+Keep `ATLAS_TILE_COUNT = 9` and its bright amber/charcoal lamp palette from Task 4, add `atlasUvBounds(tile)` validation, and calculate UVs as:
 
 ```ts
 const atlasPixels = ATLAS_TILE_SIZE * ATLAS_TILE_COUNT;
