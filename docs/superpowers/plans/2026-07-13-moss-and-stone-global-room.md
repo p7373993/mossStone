@@ -382,15 +382,18 @@ git commit -m "feat: repair crafting and resource progression"
 - Modify: `app/game/GameRuntime.ts`
 - Modify: `tests/game/world.test.ts`
 - Modify: `tests/game/controls.test.ts`
+- Modify: `tests/game/runtime.test.ts`
 
 **Interfaces:**
 - Produces: `atlasUvBounds(tile)` using `ATLAS_TILE_SIZE`, `ATLAS_TILE_COUNT`.
 - Produces: `prioritizeChunks(chunks, origin)` deterministic ordering.
 - Produces: `requestPointerLockSafely(element, onError)`.
 
+`atlasUvBounds(tile)` accepts only integer tiles in `[0, ATLAS_TILE_COUNT)` and throws `RangeError` otherwise. `prioritizeChunks(chunks, origin)` treats `origin` as chunk coordinates, returns a new array without mutating its input, and sorts by squared distance then `z` then `x`. `requestPointerLockSafely` handles synchronous throws, legacy `void`, and Promise/thenable returns. Runtime notification deduplicates Promise rejection plus `pointerlockerror` for one attempt, while allowing a later attempt to report again.
+
 - [ ] **Step 1: Write failing rendering/input tests**
 
-Assert every emitted UV is strictly inside its tile's mathematical boundaries; tile 8 produces valid UVs; center/spawn chunk sorts first; duplicate dirty chunks coalesce; cached repeated `getBlock()` calls do not re-run the terrain reader; and a rejected Promise returned by `requestPointerLock()` invokes `onError` without an unhandled rejection.
+Assert every emitted UV is strictly inside its tile's mathematical boundaries; tile 8 produces valid UVs; the current player/spawn chunk sorts first; duplicate dirty chunks coalesce; cached repeated `getBlock()` calls, including AIR, do not re-run the terrain reader; `World.empty()` does not allocate/use procedural cache; and a rejected Promise returned by `requestPointerLock()` invokes `onError` without an unhandled rejection or duplicate event notification.
 
 - [ ] **Step 2: Run focused tests and verify RED**
 
@@ -412,11 +415,11 @@ const v1 = (ATLAS_TILE_SIZE - 0.5) / ATLAS_TILE_SIZE;
 
 - [ ] **Step 4: Prioritize chunks and cache terrain**
 
-Queue all chunks sorted by squared distance from the spawn chunk. Keep Map-based dirty coalescing. Add a lazy `Uint8Array` block cache plus generated mask for procedural base blocks; edits remain in the existing Map and always override the cache. `World.empty()` must bypass procedural caching.
+Queue all chunks sorted by squared distance from the current player's chunk so a saved-position resume also renders locally first. Keep Map-based dirty coalescing and deterministic `z` then `x` ties. Add a lazy `Uint8Array` block cache plus generated mask for procedural base blocks; edits remain in the existing Map and always override the cache. Cache AIR as a generated value, and make `World.empty()` bypass procedural cache allocation entirely.
 
 - [ ] **Step 5: Catch pointer lock promise rejection**
 
-Replace the ignored `PointerLockControls.lock()` Promise path with a helper that calls `canvas.requestPointerLock({ unadjustedMovement: false })`, detects a thenable return, and attaches `.catch(onError)`. Keep the existing `pointerlockerror` listener as a second browser compatibility signal and deduplicate repeated UI notifications.
+Replace the ignored `PointerLockControls.lock()` Promise path with a helper that calls `canvas.requestPointerLock({ unadjustedMovement: false })`, handles synchronous throws, detects a thenable return, and attaches rejection handling. Do not also call `controls.lock()`. Keep the existing `pointerlockerror` listener as a second browser compatibility signal and deduplicate Promise/event notifications per attempt.
 
 - [ ] **Step 6: Run all verification commands**
 
@@ -438,7 +441,7 @@ On local `http://localhost:3000/`, verify start status, automatic join, world lo
 - [ ] **Step 8: Commit**
 
 ```powershell
-git add app/game/rendering app/game/world app/game/GameRuntime.ts tests/game/world.test.ts tests/game/controls.test.ts
+git add app/game/rendering app/game/world app/game/GameRuntime.ts tests/game/world.test.ts tests/game/controls.test.ts tests/game/runtime.test.ts
 git commit -m "fix: stabilize voxel resources and startup rendering"
 ```
 
