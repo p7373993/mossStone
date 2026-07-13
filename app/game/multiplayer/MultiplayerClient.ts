@@ -1,0 +1,606 @@
+import { WORLD } from "../config";
+import {
+  isSessionToken,
+  MULTIPLAYER,
+  parsePose,
+  type JoinResponse,
+  type MultiplayerStatus,
+  type PlayerPose,
+  type RejectedAction,
+  type RemotePlayer,
+  type SharedRoom,
+  type SyncResponse,
+  type WorldAction,
+  type WorldEdit,
+} from "./contracts";
+import { BLOCK, type BlockId } from "../types";
+
+export const MULTIPLAYER_TOKEN_KEY = "moss-and-stone.multiplayer-token.v1";
+
+type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+type TimerCallback = () => void | Promise<void>;
+
+export type MultiplayerClock = {
+  now(): number;
+  setTimeout(callback: TimerCallback, delay: number): unknown;
+  clearTimeout(handle: unknown): void;
+};
+
+export type MultiplayerTokenStore = {
+  get(): string | null;
+  set(token: string): void;
+};
+
+export type MultiplayerAdapter = {
+  getPose(): PlayerPose;
+  applySync(response: SyncResponse): void;
+};
+
+export type MultiplayerSnapshot = Readonly<{
+  status: MultiplayerStatus;
+  room: SharedRoom | null;
+  self: JoinResponse["self"] | null;
+  players: JoinResponse["players"];
+  edits: WorldEdit[];
+  revision: number;
+  serverTimeMs: number | null;
+  leaseUntilMs: number | null;
+  timeOfDay: number;
+}>;
+
+export type MultiplayerClientDependencies = {
+  fetch?: FetchLike;
+  clock?: MultiplayerClock;
+  tokenStore?: MultiplayerTokenStore;
+};
+
+const INITIAL_STATUS: MultiplayerStatus = {
+  state: "connecting",
+  active: 0,
+  maxPlayers: MULTIPLAYER.maxPlayers,
+};
+
+const INITIAL_SNAPSHOT: MultiplayerSnapshot = {
+  status: INITIAL_STATUS,
+  room: null,
+  self: null,
+  players: [],
+  edits: [],
+  revision: 0,
+  serverTimeMs: null,
+  leaseUntilMs: null,
+  timeOfDay: 0.25,
+};
+
+function browserClock(): MultiplayerClock {
+  return {
+    now: Date.now,
+    setTimeout(callback, delay) {
+      return globalThis.setTimeout(() => {
+        void Promise.resolve(callback()).catch(() => undefined);
+      }, delay);
+    },
+    clearTimeout(handle) {
+      globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>);
+    },
+  };
+}
+
+function browserTokenStore(): MultiplayerTokenStore {
+  return {
+    get: () => globalThis.localStorage.getItem(MULTIPLAYER_TOKEN_KEY),
+    set: (token) => globalThis.localStorage.setItem(MULTIPLAYER_TOKEN_KEY, token),
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function nonNegativeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+const BLOCK_IDS = new Set<number>(Object.values(BLOCK));
+
+function blockId(value: unknown): value is BlockId {
+  return typeof value === "number" && Number.isInteger(value) && BLOCK_IDS.has(value);
+}
+
+function worldCoordinate(value: unknown, maximumExclusive: number): value is number {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) < maximumExclusive;
+}
+
+function parseRemotePlayer(value: unknown): RemotePlayer {
+  if (!isRecord(value) || typeof value.id !== "string" || value.id.length === 0) {
+    throw new TypeError("Invalid remote player");
+  }
+  if (
+    !Number.isInteger(value.slot) ||
+    (value.slot as number) < 1 ||
+    (value.slot as number) > MULTIPLAYER.maxPlayers ||
+    typeof value.name !== "string" ||
+    typeof value.color !== "string" ||
+    !nonNegativeInteger(value.stateSeq) ||
+    !finiteNumber(value.updatedAtMs)
+  ) {
+    throw new TypeError("Invalid remote player");
+  }
+  const pose = parsePose(value.pose);
+  if (!pose.ok) throw new TypeError("Invalid remote player pose");
+  return {
+    id: value.id,
+    slot: value.slot as number,
+    name: value.name,
+    color: value.color,
+    pose: pose.value,
+    stateSeq: value.stateSeq,
+    updatedAtMs: value.updatedAtMs,
+  };
+}
+
+function parseWorldEdit(value: unknown): WorldEdit {
+  if (!isRecord(value)) throw new TypeError("Invalid world edit");
+  if (
+    !worldCoordinate(value.x, WORLD.size) ||
+    !worldCoordinate(value.y, WORLD.height) ||
+    !worldCoordinate(value.z, WORLD.size) ||
+    !blockId(value.block) ||
+    !nonNegativeInteger(value.revision) ||
+    typeof value.updatedBy !== "string" ||
+    !finiteNumber(value.updatedAtMs)
+  ) {
+    throw new TypeError("Invalid world edit");
+  }
+  return {
+    x: value.x,
+    y: value.y,
+    z: value.z,
+    block: value.block,
+    revision: value.revision,
+    updatedBy: value.updatedBy,
+    updatedAtMs: value.updatedAtMs,
+  };
+}
+
+function parseRejectedAction(value: unknown): RejectedAction {
+  if (!isRecord(value) || typeof value.actionId !== "string" || value.actionId.length === 0) {
+    throw new TypeError("Invalid rejected action");
+  }
+  if (
+    !worldCoordinate(value.x, WORLD.size) ||
+    !worldCoordinate(value.y, WORLD.height) ||
+    !worldCoordinate(value.z, WORLD.size) ||
+    !blockId(value.block)
+  ) {
+    throw new TypeError("Invalid rejected action");
+  }
+  return { actionId: value.actionId, x: value.x, y: value.y, z: value.z, block: value.block };
+}
+
+function parseJoinResponse(value: unknown): JoinResponse {
+  if (!isRecord(value) || value.protocol !== MULTIPLAYER.protocol) throw new TypeError("Invalid join response");
+  if (!isRecord(value.room) || value.room.id !== MULTIPLAYER.roomId) throw new TypeError("Invalid shared room");
+  if (
+    !Number.isSafeInteger(value.room.seed) ||
+    !nonNegativeInteger(value.room.epochMs) ||
+    value.room.maxPlayers !== MULTIPLAYER.maxPlayers
+  ) {
+    throw new TypeError("Invalid shared room");
+  }
+  if (
+    !isRecord(value.self) ||
+    typeof value.self.id !== "string" ||
+    value.self.id.length === 0 ||
+    !Number.isInteger(value.self.slot) ||
+    (value.self.slot as number) < 1 ||
+    (value.self.slot as number) > MULTIPLAYER.maxPlayers ||
+    typeof value.self.token !== "string" ||
+    value.self.token.length === 0
+  ) {
+    throw new TypeError("Invalid multiplayer identity");
+  }
+  if (!Array.isArray(value.players) || !Array.isArray(value.edits)) throw new TypeError("Invalid join snapshot");
+  if (
+    !nonNegativeInteger(value.revision) ||
+    !finiteNumber(value.serverTimeMs) ||
+    !finiteNumber(value.leaseUntilMs) ||
+    value.leaseMs !== MULTIPLAYER.leaseMs ||
+    value.syncMs !== MULTIPLAYER.syncMs
+  ) {
+    throw new TypeError("Invalid join timing");
+  }
+  return {
+    protocol: MULTIPLAYER.protocol,
+    room: {
+      id: MULTIPLAYER.roomId,
+      seed: value.room.seed as number,
+      epochMs: value.room.epochMs as number,
+      maxPlayers: MULTIPLAYER.maxPlayers,
+    },
+    self: { id: value.self.id, slot: value.self.slot as number, token: value.self.token },
+    players: value.players.map(parseRemotePlayer),
+    edits: value.edits.map(parseWorldEdit),
+    revision: value.revision,
+    serverTimeMs: value.serverTimeMs,
+    leaseUntilMs: value.leaseUntilMs,
+    leaseMs: MULTIPLAYER.leaseMs,
+    syncMs: MULTIPLAYER.syncMs,
+  };
+}
+
+function parseSyncResponse(value: unknown): SyncResponse {
+  if (!isRecord(value) || value.protocol !== MULTIPLAYER.protocol) throw new TypeError("Invalid sync response");
+  if (
+    !finiteNumber(value.serverTimeMs) ||
+    !finiteNumber(value.leaseUntilMs) ||
+    !Array.isArray(value.players) ||
+    !Array.isArray(value.edits) ||
+    !nonNegativeInteger(value.revision) ||
+    !Array.isArray(value.acceptedActionIds) ||
+    !Array.isArray(value.rejectedActions)
+  ) {
+    throw new TypeError("Invalid sync snapshot");
+  }
+  if (!value.acceptedActionIds.every((actionId) => typeof actionId === "string" && actionId.length > 0)) {
+    throw new TypeError("Invalid accepted action IDs");
+  }
+  return {
+    protocol: MULTIPLAYER.protocol,
+    serverTimeMs: value.serverTimeMs,
+    leaseUntilMs: value.leaseUntilMs,
+    players: value.players.map(parseRemotePlayer),
+    edits: value.edits.map(parseWorldEdit),
+    revision: value.revision,
+    acceptedActionIds: value.acceptedActionIds as string[],
+    rejectedActions: value.rejectedActions.map(parseRejectedAction),
+  };
+}
+
+function activePlayerCount(players: JoinResponse["players"]): number {
+  return Math.min(Math.max(players.length, 0), MULTIPLAYER.maxPlayers);
+}
+
+function normalizedTimeOfDay(room: SharedRoom, serverTimeMs: number): number {
+  const day = (serverTimeMs - room.epochMs) / (WORLD.daySeconds * 1_000);
+  return ((day % 1) + 1) % 1;
+}
+
+function sanitizePose(pose: PlayerPose): PlayerPose {
+  return { x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch };
+}
+
+function sanitizeAction(action: WorldAction): WorldAction {
+  return {
+    actionId: action.actionId,
+    kind: action.kind,
+    x: action.x,
+    y: action.y,
+    z: action.z,
+    expectedBlock: action.expectedBlock,
+    block: action.block,
+  };
+}
+
+export function multiplayerStatusLabel(status: MultiplayerStatus): string {
+  if (status.state === "online") return `온라인 ${status.active}/10`;
+  if (status.state === "reconnecting") return "재연결 중";
+  if (status.state === "full") return "방이 가득 찼습니다 (10/10)";
+  return "연결 중";
+}
+
+export class MultiplayerClient {
+  private readonly fetchImpl: FetchLike;
+  private readonly clock: MultiplayerClock;
+  private readonly tokenStore: MultiplayerTokenStore;
+  private readonly listeners = new Set<() => void>();
+  private readonly editsByPosition = new Map<string, WorldEdit>();
+  private readonly actions: WorldAction[] = [];
+  private snapshot: MultiplayerSnapshot = INITIAL_SNAPSHOT;
+  private timer: unknown = null;
+  private adapter: MultiplayerAdapter | null = null;
+  private token: string | null = null;
+  private serverTimeOffsetMs: number | null = null;
+  private sequence = 0;
+  private generation = 0;
+  private stopped = false;
+
+  constructor(dependencies: MultiplayerClientDependencies = {}) {
+    this.fetchImpl = dependencies.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.clock = dependencies.clock ?? browserClock();
+    this.tokenStore = dependencies.tokenStore ?? browserTokenStore();
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getSnapshot = (): MultiplayerSnapshot => this.snapshot;
+
+  getSharedTimeOfDay = (): number => {
+    if (!this.snapshot.room || this.serverTimeOffsetMs === null) return this.snapshot.timeOfDay;
+    return normalizedTimeOfDay(this.snapshot.room, this.clock.now() + this.serverTimeOffsetMs);
+  };
+
+  async join(): Promise<void> {
+    this.activate();
+    const generation = this.generation;
+    this.clearTimer();
+    await this.performJoin(generation);
+  }
+
+  start(adapter: MultiplayerAdapter): void {
+    this.activate();
+    this.adapter = adapter;
+    if (this.snapshot.status.state !== "online") {
+      const delay = this.snapshot.status.state === "full" ? MULTIPLAYER.retryMs : MULTIPLAYER.syncMs;
+      this.scheduleJoin(delay, this.generation);
+      return;
+    }
+
+    try {
+      this.applyCurrentSnapshot(adapter);
+    } catch {
+      this.publishReconnecting();
+      this.scheduleJoin(MULTIPLAYER.syncMs, this.generation);
+      return;
+    }
+    this.scheduleSync(MULTIPLAYER.syncMs, this.generation);
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.generation += 1;
+    this.adapter = null;
+    this.actions.length = 0;
+    this.clearTimer();
+  }
+
+  enqueueAction(action: WorldAction): void {
+    if (this.actions.some((candidate) => candidate.actionId === action.actionId)) return;
+    this.actions.push(sanitizeAction(action));
+  }
+
+  private activate(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.generation += 1;
+  }
+
+  private isCurrent(generation: number): boolean {
+    return !this.stopped && generation === this.generation;
+  }
+
+  private publish(next: MultiplayerSnapshot): void {
+    this.snapshot = next;
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // A broken subscriber cannot stop lease renewal for the other clients.
+      }
+    }
+  }
+
+  private publishReconnecting(): void {
+    if (this.stopped) return;
+    this.publish({
+      ...this.snapshot,
+      status: {
+        state: "reconnecting",
+        active: this.snapshot.status.active,
+        maxPlayers: MULTIPLAYER.maxPlayers,
+      },
+    });
+  }
+
+  private safeStoredToken(): string | null {
+    try {
+      const token = this.tokenStore.get();
+      return isSessionToken(token) ? token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private persistToken(token: string): void {
+    try {
+      this.tokenStore.set(token);
+    } catch {
+      // Storage can be unavailable in private or policy-restricted browser contexts.
+    }
+  }
+
+  private async performJoin(generation: number): Promise<void> {
+    try {
+      this.token ??= this.safeStoredToken();
+      const response = await this.fetchImpl("/api/multiplayer/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          protocol: MULTIPLAYER.protocol,
+          ...(this.token === null ? {} : { sessionToken: this.token }),
+        }),
+      });
+      if (!this.isCurrent(generation)) return;
+      if (response.status === 409) {
+        this.publish({
+          ...this.snapshot,
+          status: { state: "full", active: 10, maxPlayers: MULTIPLAYER.maxPlayers },
+        });
+        this.scheduleJoin(MULTIPLAYER.retryMs, generation);
+        return;
+      }
+      if (!response.ok) throw new Error(`Join failed with ${response.status}`);
+      const joined = parseJoinResponse(await response.json());
+      if (!this.isCurrent(generation)) return;
+
+      this.token = joined.self.token;
+      this.persistToken(joined.self.token);
+      this.sequence = Math.max(
+        this.sequence,
+        joined.players.find((player) => player.id === joined.self.id)?.stateSeq ?? 0,
+      );
+      this.replaceEdits(joined.edits);
+      const timeOfDay = this.captureSharedTime(joined.room, joined.serverTimeMs);
+      this.publish({
+        status: {
+          state: "online",
+          active: activePlayerCount(joined.players),
+          maxPlayers: MULTIPLAYER.maxPlayers,
+        },
+        room: joined.room,
+        self: joined.self,
+        players: joined.players,
+        edits: this.sortedEdits(),
+        revision: joined.revision,
+        serverTimeMs: joined.serverTimeMs,
+        leaseUntilMs: joined.leaseUntilMs,
+        timeOfDay,
+      });
+      if (this.adapter) this.applyCurrentSnapshot(this.adapter);
+      this.scheduleSync(MULTIPLAYER.syncMs, generation);
+    } catch {
+      if (!this.isCurrent(generation)) return;
+      this.publishReconnecting();
+      this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+    }
+  }
+
+  private async performSync(generation: number): Promise<void> {
+    if (!this.token || !this.snapshot.room) {
+      await this.performJoin(generation);
+      return;
+    }
+
+    try {
+      const queuedActions = this.actions.slice(0, MULTIPLAYER.maxActions).map(sanitizeAction);
+      const pose = this.adapter ? sanitizePose(this.adapter.getPose()) : undefined;
+      const response = await this.fetchImpl("/api/multiplayer/sync", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${this.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          protocol: MULTIPLAYER.protocol,
+          seq: ++this.sequence,
+          ackRevision: this.snapshot.revision,
+          ...(pose === undefined ? {} : { pose }),
+          ...(queuedActions.length === 0 ? {} : { actions: queuedActions }),
+        }),
+      });
+      if (!this.isCurrent(generation)) return;
+      if (!response.ok) throw new Error(`Sync failed with ${response.status}`);
+      const synced = parseSyncResponse(await response.json());
+      if (!this.isCurrent(generation)) return;
+
+      this.adapter?.applySync(synced);
+      const completed = new Set([
+        ...synced.acceptedActionIds,
+        ...synced.rejectedActions.map((action) => action.actionId),
+      ]);
+      if (completed.size > 0) {
+        const pending = this.actions.filter((action) => !completed.has(action.actionId));
+        this.actions.length = 0;
+        this.actions.push(...pending);
+      }
+      this.mergeEdits(synced.edits);
+      const room = this.snapshot.room;
+      const timeOfDay = this.captureSharedTime(room, synced.serverTimeMs);
+      this.publish({
+        ...this.snapshot,
+        status: {
+          state: "online",
+          active: activePlayerCount(synced.players),
+          maxPlayers: MULTIPLAYER.maxPlayers,
+        },
+        players: synced.players,
+        edits: this.sortedEdits(),
+        revision: synced.revision,
+        serverTimeMs: synced.serverTimeMs,
+        leaseUntilMs: synced.leaseUntilMs,
+        timeOfDay,
+      });
+      this.scheduleSync(MULTIPLAYER.syncMs, generation);
+    } catch {
+      if (!this.isCurrent(generation)) return;
+      this.publishReconnecting();
+      this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+    }
+  }
+
+  private applyCurrentSnapshot(adapter: MultiplayerAdapter): void {
+    const { serverTimeMs, leaseUntilMs } = this.snapshot;
+    if (serverTimeMs === null || leaseUntilMs === null) return;
+    adapter.applySync({
+      protocol: MULTIPLAYER.protocol,
+      serverTimeMs,
+      leaseUntilMs,
+      players: this.snapshot.players,
+      edits: this.snapshot.edits,
+      revision: this.snapshot.revision,
+      acceptedActionIds: [],
+      rejectedActions: [],
+    });
+  }
+
+  private captureSharedTime(room: SharedRoom, serverTimeMs: number): number {
+    const receivedAtMs = this.clock.now();
+    this.serverTimeOffsetMs = serverTimeMs - receivedAtMs;
+    return normalizedTimeOfDay(room, receivedAtMs + this.serverTimeOffsetMs);
+  }
+
+  private replaceEdits(edits: WorldEdit[]): void {
+    this.editsByPosition.clear();
+    this.mergeEdits(edits);
+  }
+
+  private mergeEdits(edits: WorldEdit[]): void {
+    for (const edit of edits) {
+      const key = `${edit.x}:${edit.y}:${edit.z}`;
+      const current = this.editsByPosition.get(key);
+      if (!current || edit.revision >= current.revision) this.editsByPosition.set(key, edit);
+    }
+  }
+
+  private sortedEdits(): WorldEdit[] {
+    return [...this.editsByPosition.values()].sort((left, right) => left.revision - right.revision);
+  }
+
+  private scheduleJoin(delay: number, generation: number): void {
+    this.schedule(delay, generation, () => this.performJoin(generation));
+  }
+
+  private scheduleSync(delay: number, generation: number): void {
+    this.schedule(delay, generation, () => this.performSync(generation));
+  }
+
+  private schedule(delay: number, generation: number, task: () => Promise<void>): void {
+    if (!this.isCurrent(generation)) return;
+    this.clearTimer();
+    this.timer = this.clock.setTimeout(async () => {
+      this.timer = null;
+      if (!this.isCurrent(generation)) return;
+      try {
+        await task();
+      } catch {
+        if (!this.isCurrent(generation)) return;
+        this.publishReconnecting();
+        this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+      }
+    }, delay);
+  }
+
+  private clearTimer(): void {
+    if (this.timer === null) return;
+    this.clock.clearTimeout(this.timer);
+    this.timer = null;
+  }
+}

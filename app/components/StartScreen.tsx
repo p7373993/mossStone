@@ -1,9 +1,13 @@
 "use client";
 
+import { multiplayerStatusLabel } from "../game/multiplayer/MultiplayerClient";
+import type { MultiplayerStatus } from "../game/multiplayer/contracts";
+
 type StartScreenProps = {
   busy: boolean;
   checkingSave: boolean;
   hasSave: boolean;
+  multiplayerStatus: MultiplayerStatus;
   notice: string | null;
   onContinue: () => void;
   onNewWorld: () => void;
@@ -13,10 +17,13 @@ export function StartScreen({
   busy,
   checkingSave,
   hasSave,
+  multiplayerStatus,
   notice,
   onContinue,
   onNewWorld,
 }: StartScreenProps) {
+  const online = multiplayerStatus.state === "online";
+
   return (
     <section className="start-screen" aria-labelledby="game-title">
       <div className="start-screen__content">
@@ -25,15 +32,30 @@ export function StartScreen({
           <p>채집하고, 만들고, 첫 밤을 견디세요</p>
         </div>
 
+        <div
+          className="multiplayer-status start-screen__network"
+          data-state={multiplayerStatus.state}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {multiplayerStatusLabel(multiplayerStatus)}
+        </div>
+
         <div className="start-screen__actions" aria-busy={busy}>
-          <button type="button" className="game-button game-button--primary" onClick={onNewWorld} disabled={busy}>
+          <button
+            type="button"
+            className="game-button game-button--primary"
+            onClick={onNewWorld}
+            disabled={busy || !online}
+          >
             새 월드
           </button>
           <button
             type="button"
             className="game-button"
             onClick={onContinue}
-            disabled={busy || checkingSave || !hasSave}
+            disabled={busy || checkingSave || !hasSave || !online}
           >
             이어하기
           </button>

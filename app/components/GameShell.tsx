@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { GameRuntime, InputState, RuntimeSaveWarning } from "../game/GameRuntime";
+import { MultiplayerClient } from "../game/multiplayer/MultiplayerClient";
 import { SaveStore } from "../game/persistence/SaveStore";
 import type { GameSaveV1 } from "../game/persistence/saveSchema";
 import type { ItemId, RuntimeSnapshot } from "../game/types";
@@ -66,12 +67,6 @@ const EMPTY_SNAPSHOT: RuntimeSnapshot = {
 const subscribeEmpty = () => () => undefined;
 const getEmptySnapshot = () => EMPTY_SNAPSHOT;
 
-function randomSeed(): number {
-  const values = new Uint32Array(1);
-  crypto.getRandomValues(values);
-  return values[0];
-}
-
 function storageMessage(): string {
   return "로컬 저장 데이터를 사용할 수 없습니다.";
 }
@@ -91,6 +86,43 @@ export function chooseRuntimeRetryLaunch(
   pending: PendingLaunch | null,
 ): PendingLaunch | null {
   return activeSave ? { seed: activeSave.seed, save: activeSave } : pending;
+}
+
+export function prepareSharedSave(save: GameSaveV1, seed: number, timeOfDay: number): GameSaveV1 {
+  return { ...save, seed, edits: [], timeOfDay };
+}
+
+export async function prepareNewSharedLaunch(
+  seed: number,
+  clearActive: () => Promise<void>,
+): Promise<PendingLaunch> {
+  await clearActive();
+  return { seed, save: null };
+}
+
+export function chooseSharedRuntimeRetryLaunch(
+  activeSave: GameSaveV1 | null,
+  pending: PendingLaunch | null,
+  seed: number,
+  timeOfDay: number,
+): PendingLaunch | null {
+  return chooseRuntimeRetryLaunch(
+    activeSave ? prepareSharedSave(activeSave, seed, timeOfDay) : null,
+    pending,
+  );
+}
+
+export function scheduleGameShellMount(
+  task: () => void,
+  schedule: (callback: () => void) => void = queueMicrotask,
+): () => void {
+  let cancelled = false;
+  schedule(() => {
+    if (!cancelled) task();
+  });
+  return () => {
+    cancelled = true;
+  };
 }
 
 function ReadyPanel({ onPlay }: { onPlay: () => void }) {
@@ -213,6 +245,7 @@ export function GameShell() {
   const saveCheckGenerationRef = useRef(0);
   const [canvasEpoch, setCanvasEpoch] = useState(0);
   const [saveStore] = useState(() => new SaveStore());
+  const [multiplayerClient] = useState(() => new MultiplayerClient());
   const [runtimeStore, setRuntimeStore] = useState<RuntimeStore | null>(null);
   const [view, setView] = useState<ShellView>("start");
   const [hasSave, setHasSave] = useState(false);
@@ -227,6 +260,11 @@ export function GameShell() {
     runtimeStore?.subscribe ?? subscribeEmpty,
     runtimeStore?.getSnapshot ?? getEmptySnapshot,
     getEmptySnapshot,
+  );
+  const multiplayerSnapshot = useSyncExternalStore(
+    multiplayerClient.subscribe,
+    multiplayerClient.getSnapshot,
+    multiplayerClient.getSnapshot,
   );
 
   const refreshAvailableSave = useCallback(async (): Promise<void> => {
@@ -249,13 +287,14 @@ export function GameShell() {
 
   useEffect(() => {
     mountedRef.current = true;
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (!cancelled) void refreshAvailableSave();
+    const cancelMount = scheduleGameShellMount(() => {
+      void multiplayerClient.join();
+      void refreshAvailableSave();
     });
     return () => {
-      cancelled = true;
+      cancelMount();
       mountedRef.current = false;
+      multiplayerClient.stop();
       launchGenerationRef.current += 1;
       saveCheckGenerationRef.current += 1;
       const runtime = runtimeRef.current;
@@ -270,7 +309,7 @@ export function GameShell() {
         })();
       }
     };
-  }, [refreshAvailableSave]);
+  }, [multiplayerClient, refreshAvailableSave]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -400,15 +439,16 @@ export function GameShell() {
   }
 
   async function startNewWorld(): Promise<void> {
-    if (busy) return;
+    if (busy || multiplayerSnapshot.status.state !== "online" || !multiplayerSnapshot.room) return;
+    const sharedSeed = multiplayerSnapshot.room.seed;
     const generation = ++launchGenerationRef.current;
     setBusy(true);
     setNotice(null);
     try {
-      await saveStore.clearActive();
+      const launch = await prepareNewSharedLaunch(sharedSeed, () => saveStore.clearActive());
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       setHasSave(false);
-      await prepareRuntime({ seed: randomSeed(), save: null }, generation);
+      await prepareRuntime(launch, generation);
     } catch {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       setGameError({ kind: "save", message: storageMessage(), action: "reload-save" });
@@ -418,7 +458,7 @@ export function GameShell() {
   }
 
   async function continueWorld(): Promise<void> {
-    if (busy) return;
+    if (busy || multiplayerSnapshot.status.state !== "online" || !multiplayerSnapshot.room) return;
     const generation = ++launchGenerationRef.current;
     setBusy(true);
     setNotice(null);
@@ -432,7 +472,10 @@ export function GameShell() {
           : "이어갈 월드가 없습니다.");
         return;
       }
-      await prepareRuntime({ seed: result.save.seed, save: result.save }, generation);
+      const shared = multiplayerClient.getSnapshot();
+      if (shared.status.state !== "online" || !shared.room) return;
+      const save = prepareSharedSave(result.save, shared.room.seed, multiplayerClient.getSharedTimeOfDay());
+      await prepareRuntime({ seed: shared.room.seed, save }, generation);
     } catch {
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
       setGameError({ kind: "save", message: storageMessage(), action: "reload-save" });
@@ -541,7 +584,15 @@ export function GameShell() {
       setRetryStatus("저장된 월드를 불러오는 중입니다.");
       const result = await saveStore.load();
       if (!mountedRef.current || generation !== launchGenerationRef.current) return;
-      const launch = chooseRuntimeRetryLaunch(result.save, pendingLaunchRef.current);
+      const shared = multiplayerClient.getSnapshot();
+      const launch = shared.room
+        ? chooseSharedRuntimeRetryLaunch(
+            result.save,
+            pendingLaunchRef.current,
+            shared.room.seed,
+            multiplayerClient.getSharedTimeOfDay(),
+          )
+        : chooseRuntimeRetryLaunch(result.save, pendingLaunchRef.current);
       if (!launch) {
         setGameError(null);
         setView("start");
@@ -599,6 +650,7 @@ export function GameShell() {
       {runtimeStore ? (
         <GameHud
           inactive={overlayActive}
+          multiplayerStatus={multiplayerSnapshot.status}
           snapshot={snapshot}
           warning={overlayActive ? null : saveWarning}
           onOpenInventory={openInventory}
@@ -619,6 +671,7 @@ export function GameShell() {
           busy={busy}
           checkingSave={checkingSave}
           hasSave={hasSave}
+          multiplayerStatus={multiplayerSnapshot.status}
           notice={notice}
           onContinue={() => void continueWorld()}
           onNewWorld={() => void startNewWorld()}

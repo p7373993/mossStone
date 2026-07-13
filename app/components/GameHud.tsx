@@ -1,10 +1,13 @@
 "use client";
 
 import { itemLabel } from "../game/itemLabels";
+import { multiplayerStatusLabel } from "../game/multiplayer/MultiplayerClient";
+import type { MultiplayerStatus } from "../game/multiplayer/contracts";
 import type { InventorySlot, RuntimeSnapshot } from "../game/types";
 
 type GameHudProps = {
   inactive: boolean;
+  multiplayerStatus: MultiplayerStatus;
   snapshot: RuntimeSnapshot;
   warning: string | null;
   onOpenInventory: () => void;
@@ -58,7 +61,15 @@ function Meter({
   );
 }
 
-export function GameHud({ inactive, snapshot, warning, onOpenInventory, onPause, onSelectSlot }: GameHudProps) {
+export function GameHud({
+  inactive,
+  multiplayerStatus,
+  snapshot,
+  warning,
+  onOpenInventory,
+  onPause,
+  onSelectSlot,
+}: GameHudProps) {
   const time = formatTime(snapshot.timeOfDay);
   const isNight = snapshot.timeOfDay >= 0.72 || snapshot.timeOfDay < 0.08;
 
@@ -67,6 +78,16 @@ export function GameHud({ inactive, snapshot, warning, onOpenInventory, onPause,
       <button type="button" className="hud-pause-button" onClick={onPause} aria-label="게임 일시 정지">
         <span aria-hidden="true">Ⅱ</span>
       </button>
+
+      <div
+        className="multiplayer-status hud-network-status"
+        data-state={multiplayerStatus.state}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {multiplayerStatusLabel(multiplayerStatus)}
+      </div>
 
       <div className="hud-time" aria-label={`시간 ${time}`}>
         <span className="hud-time__disc" data-night={isNight} aria-hidden="true" />

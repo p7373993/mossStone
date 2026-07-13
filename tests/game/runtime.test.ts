@@ -17,6 +17,12 @@ import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
 import type { InventorySlot } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
+import {
+  chooseSharedRuntimeRetryLaunch,
+  prepareNewSharedLaunch,
+  prepareSharedSave,
+  scheduleGameShellMount,
+} from "../../app/components/GameShell";
 
 function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
   return {
@@ -36,6 +42,62 @@ function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
     ...overrides,
   };
 }
+
+test("continuing in the shared room keeps personal state but replaces local world state", () => {
+  const local = savedGame({
+    seed: 9,
+    edits: [{ x: 1, y: 2, z: 3, block: 4 }],
+    timeOfDay: 0.8,
+  });
+
+  const shared = prepareSharedSave(local, 37, 0.25);
+
+  assert.deepEqual(shared, {
+    ...local,
+    seed: 37,
+    edits: [],
+    timeOfDay: 0.25,
+  });
+  assert.equal(shared.player, local.player);
+  assert.deepEqual(local.edits, [{ x: 1, y: 2, z: 3, block: 4 }]);
+  assert.equal(local.seed, 9);
+  assert.equal(local.timeOfDay, 0.8);
+});
+
+test("new shared launch captures the room seed before clearing the local save", async () => {
+  let currentRoomSeed = 37;
+
+  const launch = await prepareNewSharedLaunch(currentRoomSeed, async () => {
+    currentRoomSeed = 99;
+  });
+
+  assert.deepEqual(launch, { seed: 37, save: null });
+});
+
+test("cancelled mount work never dispatches its automatic join", () => {
+  let scheduled!: () => void;
+  let joins = 0;
+  const cancel = scheduleGameShellMount(
+    () => joins += 1,
+    (callback) => {
+      scheduled = callback;
+    },
+  );
+
+  cancel();
+  scheduled();
+
+  assert.equal(joins, 0);
+});
+
+test("runtime retry normalizes an active local save to the shared room", () => {
+  const local = savedGame({ seed: 9, edits: [{ x: 1, y: 2, z: 3, block: 4 }], timeOfDay: 0.8 });
+
+  assert.deepEqual(chooseSharedRuntimeRetryLaunch(local, null, 37, 0.25), {
+    seed: 37,
+    save: prepareSharedSave(local, 37, 0.25),
+  });
+});
 
 test("runtime advances fixed simulation time and publishes bounded HUD snapshots", () => {
   const core = createRuntimeCore({ seed: 9 });

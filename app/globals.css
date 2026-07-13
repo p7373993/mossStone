@@ -157,6 +157,35 @@ summary:focus-visible,
   letter-spacing: -0.02em;
 }
 
+.multiplayer-status {
+  width: max-content;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(243, 234, 211, 0.42);
+  background: var(--charcoal-deep);
+  color: var(--sand);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.multiplayer-status[data-state="online"] {
+  border-color: rgba(127, 176, 105, 0.72);
+  color: var(--cream);
+}
+
+.multiplayer-status[data-state="full"] {
+  border-color: rgba(229, 154, 74, 0.78);
+  color: var(--cream);
+}
+
+.start-screen__network {
+  margin-top: 18px;
+}
+
 .start-screen__actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -363,6 +392,14 @@ summary:focus-visible,
 
 .game-hud[inert] button {
   pointer-events: none;
+}
+
+.hud-network-status {
+  position: absolute;
+  top: var(--safe-top);
+  left: 50%;
+  z-index: 1;
+  transform: translateX(-50%);
 }
 
 .hud-time {
