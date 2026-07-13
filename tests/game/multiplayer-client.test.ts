@@ -328,6 +328,65 @@ test("throwing clearTimeout never escapes start or stop", async () => {
   assert.doesNotThrow(() => client.stop());
 });
 
+test("a stale timer cannot erase a reactivated generation's reservation", async () => {
+  const clock = new FakeClock();
+  const requests: Array<RequestInfo | URL> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      requests.push(input);
+      return jsonResponse(input === "/api/multiplayer/join" ? joinResponse() : syncResponse());
+    },
+  });
+  await client.join();
+  clock.throwOnClear = true;
+
+  client.stop();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => [],
+  });
+
+  assert.equal(clock.timers.size, 2);
+  await clock.runNext();
+  assert.equal(requests.length, 1);
+  assert.equal(clock.timers.size, 1);
+
+  clock.throwOnClear = false;
+  client.stop();
+  assert.equal(clock.timers.size, 0);
+});
+
+test("a same-generation stale timer cannot start an obsolete request", async () => {
+  const clock = new FakeClock();
+  const requests: Array<RequestInfo | URL> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      requests.push(input);
+      return jsonResponse(input === "/api/multiplayer/join" ? joinResponse() : syncResponse());
+    },
+  });
+  await client.join();
+  clock.throwOnClear = true;
+
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => [],
+  });
+
+  assert.equal(clock.timers.size, 2);
+  await clock.runNext();
+  assert.equal(requests.length, 1);
+  assert.equal(clock.timers.size, 1);
+
+  clock.throwOnClear = false;
+  client.stop();
+  assert.equal(clock.timers.size, 0);
+});
+
 test("stop clears an already scheduled poll", async () => {
   const clock = new FakeClock();
   const client = new MultiplayerClient({

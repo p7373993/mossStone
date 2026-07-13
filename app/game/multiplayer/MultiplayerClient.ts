@@ -60,6 +60,10 @@ type RequestFlight = {
   promise: Promise<void>;
 };
 
+type TimerReservation = {
+  handle: unknown;
+};
+
 const INITIAL_STATUS: MultiplayerStatus = {
   state: "connecting",
   active: 0,
@@ -326,7 +330,7 @@ export class MultiplayerClient {
   private readonly inFlightActions = new Map<string, RequestFlight>();
   private readonly abandonedActions = new Map<string, RequestFlight>();
   private snapshot: MultiplayerSnapshot = INITIAL_SNAPSHOT;
-  private timer: unknown = null;
+  private timer: TimerReservation | null = null;
   private requestFlight: RequestFlight | null = null;
   private adapter: MultiplayerAdapter | null = null;
   private token: string | null = null;
@@ -734,8 +738,11 @@ export class MultiplayerClient {
     if (!this.isCurrent(generation)) return;
     this.clearTimer();
     if (!this.isCurrent(generation)) return;
+    const reservation: TimerReservation = { handle: null };
+    this.timer = reservation;
     try {
-      this.timer = this.clock.setTimeout(async () => {
+      reservation.handle = this.clock.setTimeout(async () => {
+        if (this.timer !== reservation) return;
         this.timer = null;
         if (!this.isCurrent(generation)) return;
         try {
@@ -747,6 +754,7 @@ export class MultiplayerClient {
         }
       }, delay);
     } catch {
+      if (this.timer !== reservation) return;
       this.timer = null;
       if (this.isCurrent(generation)) this.publishReconnecting();
     }
@@ -754,10 +762,10 @@ export class MultiplayerClient {
 
   private clearTimer(): void {
     if (this.timer === null) return;
-    const timer = this.timer;
+    const reservation = this.timer;
     this.timer = null;
     try {
-      this.clock.clearTimeout(timer);
+      this.clock.clearTimeout(reservation.handle);
     } catch {
       if (!this.stopped) this.publishReconnecting();
     }
