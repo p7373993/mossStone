@@ -15,14 +15,18 @@ export class World {
   private readonly edits = new Map<string, BlockId>();
   private bounds: Bounds = { width: WORLD.size, height: WORLD.height, depth: WORLD.size };
   private terrain: Terrain | null;
+  private blockCache: Uint8Array | undefined;
+  private generatedMask: Uint8Array | undefined;
 
-  constructor(readonly seed: number, edits: WorldEdit[] = []) {
-    this.terrain = createTerrain(seed, this.bounds.width, this.bounds.height, this.bounds.depth);
+  constructor(readonly seed: number, edits: WorldEdit[] = [], terrain?: Terrain | null) {
+    this.terrain = terrain === undefined
+      ? createTerrain(seed, this.bounds.width, this.bounds.height, this.bounds.depth)
+      : terrain;
     this.applyEdits(edits);
   }
 
   static empty(width: number, height: number, depth: number): World {
-    const world = new World(0);
+    const world = new World(0, [], null);
     world.bounds = {
       width: Math.max(0, Math.trunc(width)),
       height: Math.max(0, Math.trunc(height)),
@@ -49,13 +53,33 @@ export class World {
     if (!this.inBounds(x, y, z)) return BLOCK.AIR;
     const edit = this.edits.get(keyFor(x, y, z));
     if (edit !== undefined) return edit;
-    return this.terrain?.blockAt(x, y, z) ?? BLOCK.AIR;
+    if (!this.terrain) return BLOCK.AIR;
+
+    this.ensureProceduralCache();
+    const index = this.cacheIndex(x, y, z);
+    if (this.generatedMask[index] === 0) {
+      this.blockCache[index] = this.terrain.blockAt(x, y, z);
+      this.generatedMask[index] = 1;
+    }
+    return this.blockCache[index] as BlockId;
   }
 
   setBlock(x: number, y: number, z: number, block: BlockId): boolean {
     if (!this.inBounds(x, y, z)) return false;
-    const changed = this.getBlock(x, y, z) !== block;
-    this.edits.set(keyFor(x, y, z), block);
+    const key = keyFor(x, y, z);
+    const edit = this.edits.get(key);
+    let changed: boolean;
+    if (edit !== undefined) {
+      changed = edit !== block;
+    } else if (!this.terrain) {
+      changed = block !== BLOCK.AIR;
+    } else {
+      const index = this.cacheIndex(x, y, z);
+      changed = this.generatedMask?.[index] === 1
+        ? this.blockCache?.[index] !== block
+        : true;
+    }
+    this.edits.set(key, block);
     return changed;
   }
 
@@ -102,5 +126,16 @@ export class World {
       y < this.height &&
       z < this.depth
     );
+  }
+
+  private cacheIndex(x: number, y: number, z: number): number {
+    return x + this.width * (z + this.depth * y);
+  }
+
+  private ensureProceduralCache(): void {
+    if (this.blockCache && this.generatedMask) return;
+    const cells = this.width * this.height * this.depth;
+    this.blockCache = new Uint8Array(cells);
+    this.generatedMask = new Uint8Array(cells);
   }
 }

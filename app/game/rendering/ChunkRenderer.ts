@@ -16,7 +16,21 @@ import type { World } from "../world/World";
 import { createTextureAtlas } from "./textureAtlas";
 import type { Scene } from "three";
 
-type DirtyChunk = { x: number; z: number };
+export type DirtyChunk = { x: number; z: number };
+
+export function prioritizeChunks(
+  chunks: readonly DirtyChunk[],
+  origin: Readonly<DirtyChunk>,
+): DirtyChunk[] {
+  return [...chunks].sort((left, right) => {
+    const leftX = left.x - origin.x;
+    const leftZ = left.z - origin.z;
+    const rightX = right.x - origin.x;
+    const rightZ = right.z - origin.z;
+    const distance = leftX * leftX + leftZ * leftZ - (rightX * rightX + rightZ * rightZ);
+    return distance || left.z - right.z || left.x - right.x;
+  });
+}
 
 function chunkKey(x: number, z: number): string {
   return `${x},${z}`;
@@ -105,6 +119,7 @@ export class ChunkRenderer {
   constructor(
     private readonly scene: Scene,
     private readonly world: World,
+    origin: Readonly<DirtyChunk>,
   ) {
     try {
       this.root.name = "voxel-world";
@@ -112,9 +127,11 @@ export class ChunkRenderer {
 
       const chunksX = Math.ceil(this.world.width / WORLD.chunkSize);
       const chunksZ = Math.ceil(this.world.depth / WORLD.chunkSize);
+      const initialChunks: DirtyChunk[] = [];
       for (let z = 0; z < chunksZ; z += 1) {
-        for (let x = 0; x < chunksX; x += 1) this.queueChunk(x, z);
+        for (let x = 0; x < chunksX; x += 1) initialChunks.push({ x, z });
       }
+      for (const chunk of prioritizeChunks(initialChunks, origin)) this.queueChunk(chunk.x, chunk.z);
       this.createDecorations();
     } catch (error) {
       this.dispose();

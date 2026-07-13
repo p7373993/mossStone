@@ -20,7 +20,7 @@ import { parseGameSave, type GameSaveV1 } from "./persistence/saveSchema";
 import type { MultiplayerAdapter, MultiplayerClient } from "./multiplayer/MultiplayerClient";
 import type { PlayerPose, SyncResponse, WorldAction, WorldEdit as SharedWorldEdit } from "./multiplayer/contracts";
 import { RemotePlayersRenderer } from "./multiplayer/RemotePlayersRenderer";
-import { ChunkRenderer } from "./rendering/ChunkRenderer";
+import { ChunkRenderer, type DirtyChunk } from "./rendering/ChunkRenderer";
 import { WorldEnvironment } from "./rendering/WorldEnvironment";
 import { CreatureSystem, type CreatureSnapshot } from "./systems/CreatureSystem";
 import {
@@ -50,6 +50,64 @@ const HUD_INTERVAL_SECONDS = 1 / 6;
 const HOTBAR_SIZE = 8;
 const DEFAULT_TIME_OF_DAY = 0.25;
 const ACCUMULATOR_EPSILON = 1e-10;
+
+export function chunkOriginForPosition(
+  position: Readonly<Pick<Vec3, "x" | "z">>,
+): DirtyChunk {
+  return {
+    x: Math.floor(position.x / WORLD.chunkSize),
+    z: Math.floor(position.z / WORLD.chunkSize),
+  };
+}
+
+type PointerLockRequestElement = {
+  requestPointerLock(options?: PointerLockOptions): unknown;
+};
+
+export type PointerLockAttempt = {
+  reportError(): void;
+};
+
+export function requestPointerLockSafely(
+  element: PointerLockRequestElement,
+  onError: () => void,
+): PointerLockAttempt {
+  let reported = false;
+  const attempt: PointerLockAttempt = {
+    reportError: () => {
+      if (reported) return;
+      reported = true;
+      try {
+        onError();
+      } catch {
+        // A UI error callback must not turn a handled pointer-lock failure into
+        // another unhandled rejection.
+      }
+    },
+  };
+
+  let result: unknown;
+  try {
+    result = element.requestPointerLock({ unadjustedMovement: false });
+  } catch {
+    attempt.reportError();
+    return attempt;
+  }
+
+  if ((typeof result === "object" && result !== null) || typeof result === "function") {
+    let then: unknown;
+    try {
+      then = (result as { then?: unknown }).then;
+    } catch {
+      attempt.reportError();
+      return attempt;
+    }
+    if (typeof then === "function") {
+      void Promise.resolve(result).then(undefined, () => attempt.reportError());
+    }
+  }
+  return attempt;
+}
 
 export type RuntimeListener = () => void;
 
@@ -957,6 +1015,7 @@ export class GameRuntime {
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
   private multiplayerAdapter: MultiplayerAdapter | null = null;
+  private pointerLockAttempt: PointerLockAttempt | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -1019,7 +1078,11 @@ export class GameRuntime {
       this.scene.add(this.creatureRoot);
       this.environment = new WorldEnvironment(this.scene, this.renderer);
       construction.add(() => this.environment.dispose());
-      this.chunks = new ChunkRenderer(this.scene, this.core.world);
+      this.chunks = new ChunkRenderer(
+        this.scene,
+        this.core.world,
+        chunkOriginForPosition(this.core.player.position),
+      );
       construction.add(() => this.chunks.dispose());
       this.remotePlayers = new RemotePlayersRenderer(this.scene);
       construction.add(() => this.remotePlayers.dispose());
@@ -1281,7 +1344,10 @@ export class GameRuntime {
     this.pause();
   };
   private readonly onResize = (): void => this.resize();
-  private readonly onPointerLockError = (): void => this.handleControlError();
+  private readonly onPointerLockError = (): void => {
+    if (this.pointerLockAttempt) this.pointerLockAttempt.reportError();
+    else this.handleControlError();
+  };
 
   private attachListeners(): void {
     if (this.domListeners.size > 0) return;
@@ -1405,11 +1471,10 @@ export class GameRuntime {
 
   private lockPointer(): void {
     if (this.inputMode !== "pointer-lock" || !this.controls) return;
-    try {
-      this.controls.lock();
-    } catch {
-      this.handleControlError();
-    }
+    this.pointerLockAttempt = requestPointerLockSafely(
+      this.canvas,
+      () => this.handleControlError(),
+    );
   }
 
   private handleControlError(): void {

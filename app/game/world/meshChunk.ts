@@ -1,5 +1,5 @@
 import { WORLD } from "../config";
-import { ATLAS_TILE_COUNT } from "../rendering/textureAtlas";
+import { atlasUvBounds } from "../rendering/textureAtlas";
 import { BLOCK } from "../types";
 import { blockDefinition } from "./blocks";
 import type { World } from "./World";
@@ -43,8 +43,7 @@ export function meshChunk(world: World, chunkX: number, chunkZ: number): MeshDat
         const block = world.getBlock(x, y, z);
         if (block === BLOCK.AIR) continue;
         const { tile } = blockDefinition(block);
-        const u0 = tile / ATLAS_TILE_COUNT;
-        const u1 = (tile + 1) / ATLAS_TILE_COUNT;
+        const { u0, u1, v0, v1 } = atlasUvBounds(tile);
 
         for (const face of FACES) {
           const [neighborX, neighborY, neighborZ] = face.neighbor;
@@ -56,7 +55,7 @@ export function meshChunk(world: World, chunkX: number, chunkZ: number): MeshDat
             normals.push(...face.normal);
             shades.push(face.shade);
           }
-          uvs.push(u0, 0, u1, 0, u1, 1, u0, 1);
+          uvs.push(u0, v0, u1, v0, u1, v1, u0, v1);
           indices.push(vertex, vertex + 1, vertex + 2, vertex, vertex + 2, vertex + 3);
         }
       }

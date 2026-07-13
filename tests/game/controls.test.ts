@@ -6,7 +6,12 @@ import {
   resolveGameShellHotkey,
 } from "../../app/components/GameShell";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
-import { isInteractiveKeyboardTarget } from "../../app/game/GameRuntime";
+import {
+  isInteractiveKeyboardTarget,
+  requestPointerLockSafely,
+} from "../../app/game/GameRuntime";
+
+const nextTask = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 test("Ready and modal views block global E and Escape game hotkeys", () => {
   for (const code of ["KeyE", "Escape"]) {
@@ -63,6 +68,77 @@ test("runtime gameplay keys still accept non-interactive world targets", () => {
     getAttribute: () => null,
     closest: () => null,
   }), false);
+});
+
+test("safe pointer lock handles synchronous throws and legacy void returns exactly once", () => {
+  let errors = 0;
+  let options: unknown;
+  const synchronous = requestPointerLockSafely({
+    requestPointerLock: () => {
+      throw new Error("denied synchronously");
+    },
+  }, () => {
+    errors += 1;
+  });
+
+  synchronous.reportError();
+  assert.equal(errors, 1);
+
+  const legacy = requestPointerLockSafely({
+    requestPointerLock: (received) => {
+      options = received;
+      return undefined;
+    },
+  }, () => {
+    errors += 1;
+  });
+  assert.deepEqual(options, { unadjustedMovement: false });
+  legacy.reportError();
+  legacy.reportError();
+  assert.equal(errors, 2);
+});
+
+test("safe pointer lock consumes Promise and generic thenable rejections without unhandled errors", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    let promiseErrors = 0;
+    let rejectPromise!: (reason?: unknown) => void;
+    const rejected = new Promise<void>((_resolve, reject) => {
+      rejectPromise = reject;
+    });
+    const promiseAttempt = requestPointerLockSafely({
+      requestPointerLock: () => rejected,
+    }, () => {
+      promiseErrors += 1;
+    });
+    rejectPromise(new Error("promise denial"));
+    await nextTask();
+    promiseAttempt.reportError();
+    assert.equal(promiseErrors, 1);
+
+    let thenableErrors = 0;
+    const thenableAttempt = requestPointerLockSafely({
+      requestPointerLock: () => ({
+        then: (_resolve: (value?: unknown) => void, reject: (reason?: unknown) => void) => {
+          reject(new Error("thenable denial"));
+          reject(new Error("duplicate denial"));
+        },
+      }),
+    }, () => {
+      thenableErrors += 1;
+    });
+    await nextTask();
+    thenableAttempt.reportError();
+    assert.equal(thenableErrors, 1);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
 
 test("autosave failures deduplicate into a non-modal Korean warning", () => {

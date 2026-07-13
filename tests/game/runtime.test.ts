@@ -7,8 +7,10 @@ import {
   beginRuntimeTeardown,
   createRuntimeCore,
   GameRuntime,
+  chunkOriginForPosition,
   notifyRuntimeListeners,
   persistHiddenRuntime,
+  requestPointerLockSafely,
   runGuardedRuntimeFrame,
   resolveRuntimeInputMode,
   RuntimeCleanupStack,
@@ -44,6 +46,51 @@ function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
     ...overrides,
   };
 }
+
+test("runtime chunk origins follow both seeded spawn and saved resume positions", () => {
+  const fresh = createRuntimeCore({ seed: 9 });
+  assert.deepEqual(chunkOriginForPosition(fresh.player.position), {
+    x: Math.floor(fresh.player.position.x / WORLD.chunkSize),
+    z: Math.floor(fresh.player.position.z / WORLD.chunkSize),
+  });
+
+  const resumed = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: {
+        ...savedGame().player,
+        position: { x: 63.75, y: 28, z: 17.1 },
+      },
+    }),
+  });
+  assert.deepEqual(chunkOriginForPosition(resumed.player.position), { x: 3, z: 1 });
+});
+
+test("runtime pointer-lock error reporting deduplicates one attempt and resets for the next", async () => {
+  let errors = 0;
+  let rejectFirst!: (reason?: unknown) => void;
+  const first = requestPointerLockSafely({
+    requestPointerLock: () => new Promise<void>((_resolve, reject) => {
+      rejectFirst = reject;
+    }),
+  }, () => {
+    errors += 1;
+  });
+
+  rejectFirst(new Error("first denial"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  first.reportError();
+  assert.equal(errors, 1);
+
+  const second = requestPointerLockSafely({
+    requestPointerLock: () => undefined,
+  }, () => {
+    errors += 1;
+  });
+  second.reportError();
+  second.reportError();
+  assert.equal(errors, 2);
+});
 
 function beginOptimisticBreak(
   core: ReturnType<typeof createRuntimeCore>,

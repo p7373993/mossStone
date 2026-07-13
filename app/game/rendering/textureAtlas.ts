@@ -9,6 +9,27 @@ import { mulberry32 } from "../world/terrain";
 export const ATLAS_TILE_SIZE = 32;
 export const ATLAS_TILE_COUNT = 9;
 
+export type AtlasUvBounds = Readonly<{
+  u0: number;
+  u1: number;
+  v0: number;
+  v1: number;
+}>;
+
+export function atlasUvBounds(tile: number): AtlasUvBounds {
+  if (!Number.isInteger(tile) || tile < 0 || tile >= ATLAS_TILE_COUNT) {
+    throw new RangeError(`Atlas tile must be an integer between 0 and ${ATLAS_TILE_COUNT - 1}.`);
+  }
+
+  const atlasPixels = ATLAS_TILE_SIZE * ATLAS_TILE_COUNT;
+  return {
+    u0: (tile * ATLAS_TILE_SIZE + 0.5) / atlasPixels,
+    u1: ((tile + 1) * ATLAS_TILE_SIZE - 0.5) / atlasPixels,
+    v0: 0.5 / ATLAS_TILE_SIZE,
+    v1: (ATLAS_TILE_SIZE - 0.5) / ATLAS_TILE_SIZE,
+  };
+}
+
 type TilePalette = {
   base: string;
   dots: readonly string[];
