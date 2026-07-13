@@ -52,9 +52,11 @@ export class World {
     return this.terrain?.blockAt(x, y, z) ?? BLOCK.AIR;
   }
 
-  setBlock(x: number, y: number, z: number, block: BlockId): void {
-    if (!this.inBounds(x, y, z)) return;
+  setBlock(x: number, y: number, z: number, block: BlockId): boolean {
+    if (!this.inBounds(x, y, z)) return false;
+    const changed = this.getBlock(x, y, z) !== block;
     this.edits.set(keyFor(x, y, z), block);
+    return changed;
   }
 
   surfaceY(x: number, z: number): number {
@@ -80,8 +82,12 @@ export class World {
     });
   }
 
-  applyEdits(edits: WorldEdit[]): void {
-    for (const { x, y, z, block } of edits) this.setBlock(x, y, z, block);
+  applyEdits(edits: readonly WorldEdit[]): Vec3[] {
+    const changed: Vec3[] = [];
+    for (const { x, y, z, block } of edits) {
+      if (this.setBlock(x, y, z, block)) changed.push({ x, y, z });
+    }
+    return changed;
   }
 
   private inBounds(x: number, y: number, z: number): boolean {

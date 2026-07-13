@@ -354,6 +354,10 @@ export class InteractionSystem {
     return chunks;
   }
 
+  markBlocksDirty(positions: readonly Vec3[]): void {
+    for (const position of positions) this.markDirty(position);
+  }
+
   private resetBreaking(): void {
     this.breakingKey = null;
     this.breakingElapsed = 0;

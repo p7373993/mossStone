@@ -17,6 +17,9 @@ import { PLAYER_SAFETY, WORLD } from "./config";
 import { itemLabel } from "./itemLabels";
 import { SaveStore, SaveStoreError } from "./persistence/SaveStore";
 import { parseGameSave, type GameSaveV1 } from "./persistence/saveSchema";
+import type { MultiplayerAdapter, MultiplayerClient } from "./multiplayer/MultiplayerClient";
+import type { PlayerPose, SyncResponse, WorldAction, WorldEdit as SharedWorldEdit } from "./multiplayer/contracts";
+import { RemotePlayersRenderer } from "./multiplayer/RemotePlayersRenderer";
 import { ChunkRenderer } from "./rendering/ChunkRenderer";
 import { WorldEnvironment } from "./rendering/WorldEnvironment";
 import { CreatureSystem, type CreatureSnapshot } from "./systems/CreatureSystem";
@@ -30,7 +33,14 @@ import {
 import { InventorySystem } from "./systems/InventorySystem";
 import { PlayerController } from "./systems/PlayerController";
 import { SurvivalSystem } from "./systems/SurvivalSystem";
-import type { ItemId, RuntimeSnapshot, Vec3 } from "./types";
+import {
+  BLOCK,
+  type InventorySlot,
+  type ItemId,
+  type RuntimeSnapshot,
+  type Vec3,
+  type WorldActionResolution,
+} from "./types";
 import { World } from "./world/World";
 
 const FIXED_STEP_SECONDS = 1 / 60;
@@ -306,6 +316,12 @@ type RuntimeDeathCause = "fall" | "void" | "exhaustion" | "danger";
 export type RuntimeCoreOptions = {
   seed: number;
   save?: GameSaveV1 | null;
+  onWorldAction?: (action: WorldAction) => void;
+};
+
+type PendingWorldAction = {
+  action: WorldAction;
+  inventory: InventorySlot[];
 };
 
 const DEFAULT_INPUT: InputState = Object.freeze({
@@ -329,6 +345,16 @@ function finiteVector(vector: Vec3): boolean {
 
 function boundedAxis(value: number): number {
   return Math.max(-1, Math.min(1, value));
+}
+
+function boundedWorldPosition(value: number, maximumExclusive: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(maximumExclusive - 1e-6, value));
+}
+
+function normalizedYaw(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return ((value + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
 }
 
 function normalizedSeed(seed: number): number {
@@ -387,9 +413,13 @@ export class RuntimeCore {
   private secondaryWasDown = false;
   private primaryWasDown = false;
   private breakPulse = 0;
+  private sharedRevision = 0;
+  private pendingWorldAction: PendingWorldAction | null = null;
+  private readonly onWorldAction: ((action: WorldAction) => void) | null;
 
   constructor(options: RuntimeCoreOptions) {
     const saved = validatedSave(options.save);
+    this.onWorldAction = options.onWorldAction ?? null;
     this.seed = normalizedSeed(saved?.seed ?? options.seed);
     this.world = new World(this.seed, saved?.edits ?? []);
     this.respawnPosition = startPosition(this.world);
@@ -470,6 +500,50 @@ export class RuntimeCore {
     });
   }
 
+  applySharedEdits(edits: readonly SharedWorldEdit[]): void {
+    const fresh = edits
+      .filter((edit) => edit.revision > this.sharedRevision)
+      .toSorted((left, right) => left.revision - right.revision);
+    if (fresh.length === 0) return;
+    this.sharedRevision = fresh[fresh.length - 1]!.revision;
+    const changed = this.world.applyEdits(fresh);
+    this.interaction.markBlocksDirty(changed);
+  }
+
+  setSharedTime(timeOfDay: number): void {
+    if (!Number.isFinite(timeOfDay)) return;
+    const normalized = ((timeOfDay % 1) + 1) % 1;
+    if (normalized === this.timeOfDay) return;
+    this.timeOfDay = normalized;
+    this.publish();
+  }
+
+  getPose(): PlayerPose {
+    return {
+      x: boundedWorldPosition(this.player.position.x, this.world.width),
+      y: boundedWorldPosition(this.player.position.y, this.world.height),
+      z: boundedWorldPosition(this.player.position.z, this.world.depth),
+      yaw: normalizedYaw(this.input.yaw),
+      pitch: Math.asin(Math.max(-1, Math.min(1, this.input.lookDirection.y))),
+    };
+  }
+
+  resolveWorldAction(result: WorldActionResolution): boolean {
+    const pending = this.pendingWorldAction;
+    if (!pending || pending.action.actionId !== result.actionId) return false;
+    this.pendingWorldAction = null;
+    if (result.accepted) return true;
+
+    for (let index = 0; index < this.inventory.slots.length; index += 1) {
+      const slot = pending.inventory[index];
+      this.inventory.slots[index] = slot ? { ...slot } : null;
+    }
+    this.world.setBlock(result.x, result.y, result.z, result.block);
+    this.interaction.markBlocksDirty([result]);
+    this.publish();
+    return true;
+  }
+
   setInput(input: Partial<InputState>): void {
     if (input.forward !== undefined && Number.isFinite(input.forward)) this.input.forward = boundedAxis(input.forward);
     if (input.right !== undefined && Number.isFinite(input.right)) this.input.right = boundedAxis(input.right);
@@ -497,11 +571,11 @@ export class RuntimeCore {
     return true;
   }
 
-  createSave(savedAt = Date.now()): GameSaveV1 {
+  createSave(savedAt = Date.now(), includeEdits = true): GameSaveV1 {
     return {
       schemaVersion: 1,
       seed: this.seed,
-      edits: this.world.exportEdits(),
+      edits: includeEdits ? this.world.exportEdits() : [],
       player: {
         position: cloneVector(this.player.position),
         velocity: cloneVector(this.player.velocity),
@@ -626,9 +700,19 @@ export class RuntimeCore {
       const nearest = resolveNearestPrimaryTarget(block, creature, decoration);
 
       if (nearest?.kind === "block") {
-        if (this.interaction.breakBlock(nearest.hit, dt, this.selectedSlot)) {
-          this.breakPulse += 1;
-          this.effects.push("break");
+        if (this.pendingWorldAction) {
+          this.interaction.cancelBreak();
+        } else {
+          const position = nearest.hit.block;
+          const expectedBlock = this.world.getBlock(position.x, position.y, position.z);
+          const inventory = this.onWorldAction ? this.inventory.snapshot() : null;
+          if (this.interaction.breakBlock(nearest.hit, dt, this.selectedSlot)) {
+            if (inventory) {
+              this.beginWorldAction("break", position, expectedBlock, BLOCK.AIR, inventory);
+            }
+            this.breakPulse += 1;
+            this.effects.push("break");
+          }
         }
       } else {
         this.interaction.cancelBreak();
@@ -649,10 +733,51 @@ export class RuntimeCore {
       }
       return;
     }
-    if (hit && this.interaction.placeBlock(hit, this.selectedSlot, this.player.position)) {
+    if (!hit || this.pendingWorldAction) return;
+    const position = {
+      x: hit.block.x + hit.normal.x,
+      y: hit.block.y + hit.normal.y,
+      z: hit.block.z + hit.normal.z,
+    };
+    const expectedBlock = this.world.getBlock(position.x, position.y, position.z);
+    const inventory = this.onWorldAction ? this.inventory.snapshot() : null;
+    if (this.interaction.placeBlock(hit, this.selectedSlot, this.player.position)) {
+      if (inventory) {
+        this.beginWorldAction(
+          "place",
+          position,
+          expectedBlock,
+          this.world.getBlock(position.x, position.y, position.z),
+          inventory,
+        );
+      }
       this.effects.push("place");
       this.publish();
     }
+  }
+
+  private beginWorldAction(
+    kind: WorldAction["kind"],
+    position: Vec3,
+    expectedBlock: WorldAction["expectedBlock"],
+    block: WorldAction["block"],
+    inventory: InventorySlot[],
+  ): void {
+    if (!this.onWorldAction || this.pendingWorldAction) return;
+    const action: WorldAction = {
+      actionId: globalThis.crypto.randomUUID(),
+      kind,
+      x: position.x,
+      y: position.y,
+      z: position.z,
+      expectedBlock,
+      block,
+    };
+    this.pendingWorldAction = {
+      action,
+      inventory: inventory.map((slot) => (slot ? { ...slot } : null)),
+    };
+    this.onWorldAction(action);
   }
 
   private handleDeath(cause: RuntimeDeathCause = "danger"): void {
@@ -695,6 +820,7 @@ export type GameRuntimeOptions = {
   seed: number;
   save: GameSaveV1 | null;
   onSaveError: (warning: RuntimeSaveWarning) => void;
+  multiplayerClient?: MultiplayerClient;
   inputMode?: RuntimeInputMode;
   onControlError?: (message: string) => void;
   onRuntimeError?: (message: string) => void;
@@ -715,6 +841,7 @@ export class GameRuntime {
   private readonly controls: PointerLockControls | null;
   private readonly chunks: ChunkRenderer;
   private readonly environment: WorldEnvironment;
+  private readonly remotePlayers: RemotePlayersRenderer;
   private readonly inputMode: RuntimeInputMode;
   private readonly audio = new AudioSystem();
   private readonly saveStore = new SaveStore();
@@ -752,6 +879,7 @@ export class GameRuntime {
   private started = false;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
+  private multiplayerAdapter: MultiplayerAdapter | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -768,7 +896,13 @@ export class GameRuntime {
     construction.add(() => this.creatureFlashMaterial.dispose());
 
     try {
-      this.core = createRuntimeCore({ seed: options.seed, save: options.save });
+      this.core = createRuntimeCore({
+        seed: options.seed,
+        save: options.save,
+        onWorldAction: options.multiplayerClient
+          ? (action) => options.multiplayerClient?.enqueueAction(action)
+          : undefined,
+      });
       this.latestSnapshot = this.core.getSnapshot();
       this.inputMode = resolveRuntimeInputMode(
         options.inputMode,
@@ -807,8 +941,19 @@ export class GameRuntime {
       construction.add(() => this.environment.dispose());
       this.chunks = new ChunkRenderer(this.scene, this.core.world);
       construction.add(() => this.chunks.dispose());
+      this.remotePlayers = new RemotePlayersRenderer(this.scene);
+      construction.add(() => this.remotePlayers.dispose());
       this.positionCamera();
       this.resize();
+      if (options.multiplayerClient) {
+        const adapter: MultiplayerAdapter = {
+          getPose: () => this.getPose(),
+          applySync: (response) => this.applyMultiplayerSync(response),
+        };
+        this.multiplayerAdapter = adapter;
+        construction.add(() => options.multiplayerClient?.detach(adapter));
+        options.multiplayerClient.start(adapter);
+      }
       construction.release();
     } catch (error) {
       construction.dispose();
@@ -857,6 +1002,10 @@ export class GameRuntime {
 
   getSnapshot(): RuntimeSnapshot {
     return this.latestSnapshot;
+  }
+
+  getPose(): PlayerPose {
+    return this.core.getPose();
   }
 
   setInput(input: Partial<InputState>): void {
@@ -918,6 +1067,7 @@ export class GameRuntime {
         this.chunks.rebuildNext();
         this.chunks.syncDecorations((key) => this.core.isDecorationHarvested(key));
         this.syncCreatures();
+        this.remotePlayers.render(now);
         for (const effect of this.core.consumeEffects()) this.audio.play(effect);
 
         if (current.phase === "dead" && this.controls?.isLocked) this.controls.unlock();
@@ -933,6 +1083,29 @@ export class GameRuntime {
       notify: () => this.options.onRuntimeError?.(RUNTIME_ERROR_MESSAGE),
     });
   };
+
+  private applyMultiplayerSync(response: SyncResponse): void {
+    if (this.disposed) return;
+    const multiplayer = this.options.multiplayerClient?.getSnapshot();
+    if (multiplayer?.room) {
+      const elapsedDays = (response.serverTimeMs - multiplayer.room.epochMs)
+        / (WORLD.daySeconds * 1_000);
+      this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
+    }
+    this.core.applySharedEdits(response.edits);
+    for (const actionId of response.acceptedActionIds) {
+      this.core.resolveWorldAction({ accepted: true, actionId });
+    }
+    for (const rejected of response.rejectedActions) {
+      this.core.resolveWorldAction({ accepted: false, ...rejected });
+    }
+    this.chunks.queueDirty(this.core.consumeDirtyChunks());
+    this.remotePlayers.update(
+      response.players,
+      multiplayer?.self?.id ?? null,
+      performance.now(),
+    );
+  }
 
   private readonly onControlsLock = (): void => {
     if (!this.disposed) void this.audio.resume();
@@ -1170,7 +1343,7 @@ export class GameRuntime {
   }
 
   private queueSave(): Promise<void> {
-    const save = this.core.createSave();
+    const save = this.core.createSave(Date.now(), this.options.multiplayerClient === undefined);
     const pending = this.saveChain.then(() => this.saveStore.save(save));
     this.saveChain = pending.catch((error: unknown) => {
       const warning: RuntimeSaveWarning = error instanceof SaveStoreError
@@ -1200,6 +1373,12 @@ export class GameRuntime {
       startSave: () => this.queueSave(),
       startAudioClose: () => this.audio.close(),
       releases: [
+        () => {
+          if (this.multiplayerAdapter) {
+            this.options.multiplayerClient?.detach(this.multiplayerAdapter);
+            this.multiplayerAdapter = null;
+          }
+        },
         () => this.detachListeners(),
         () => this.controls?.removeEventListener("lock", this.onControlsLock),
         () => this.controls?.removeEventListener("unlock", this.onControlsUnlock),
@@ -1211,6 +1390,7 @@ export class GameRuntime {
         () => this.listeners.clear(),
         () => this.chunks.dispose(),
         () => this.environment.dispose(),
+        () => this.remotePlayers.dispose(),
         () => this.scene.remove(this.creatureRoot),
         () => this.creatureVisuals.clear(),
         () => this.creatureRoot.clear(),

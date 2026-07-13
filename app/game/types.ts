@@ -5,3 +5,6 @@ export type ItemId = "grass" | "dirt" | "stone" | "log" | "leaves" | "amber" | "
 export type InventorySlot = { item: ItemId; count: number; durability?: number } | null;
 export type PlayerState = { position: Vec3; velocity: Vec3; health: number; hunger: number; selectedSlot: number; inventory: InventorySlot[] };
 export type RuntimeSnapshot = { phase: "menu" | "playing" | "paused" | "dead" | "error"; health: number; hunger: number; selectedSlot: number; hotbar: InventorySlot[]; inventory: InventorySlot[]; timeOfDay: number; message: string | null; breakProgress: number; breakPulse: number };
+export type WorldActionResolution =
+  | { accepted: true; actionId: string }
+  | { accepted: false; actionId: string; x: number; y: number; z: number; block: BlockId };

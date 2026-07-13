@@ -368,6 +368,65 @@ test("stop ignores an in-flight join completion", async () => {
   assert.equal(clock.timers.size, 0);
 });
 
+test("detach removes only the matching adapter while lease polling stays active", async () => {
+  const clock = new FakeClock();
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      return requests.length === 1 ? jsonResponse(joinResponse()) : jsonResponse(syncResponse());
+    },
+  });
+  const adapter = {
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: () => undefined,
+  };
+  await client.join();
+  client.start(adapter);
+
+  client.detach(adapter);
+
+  assert.equal(client.getSnapshot().status.state, "online");
+  assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
+  await clock.runNext();
+  const body = JSON.parse(String(requests[1]?.init?.body)) as Record<string, unknown>;
+  assert.equal("pose" in body, false);
+  assert.equal(client.getSnapshot().status.state, "online");
+  assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
+});
+
+test("detaching a stale adapter preserves its active replacement", async () => {
+  const clock = new FakeClock();
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      return requests.length === 1 ? jsonResponse(joinResponse()) : jsonResponse(syncResponse());
+    },
+  });
+  const first = {
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: () => undefined,
+  };
+  const replacement = {
+    getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0.5, pitch: -0.25 }),
+    applySync: () => undefined,
+  };
+  await client.join();
+  client.start(first);
+  client.start(replacement);
+
+  client.detach(first);
+  await clock.runNext();
+
+  const body = JSON.parse(String(requests[1]?.init?.body)) as { pose?: unknown };
+  assert.deepEqual(body.pose, replacement.getPose());
+});
+
 test("sync sends only the canonical protocol fields and contains timer callback failures", async () => {
   const clock = new FakeClock();
   const tokenStore = new FakeTokenStore();

@@ -15,7 +15,8 @@ import {
 } from "../../app/game/GameRuntime";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
-import type { InventorySlot } from "../../app/game/types";
+import type { WorldAction } from "../../app/game/multiplayer/contracts";
+import { BLOCK, type InventorySlot } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
 import {
   chooseSharedRuntimeRetryLaunch,
@@ -97,6 +98,143 @@ test("runtime retry normalizes an active local save to the shared room", () => {
     seed: 37,
     save: prepareSharedSave(local, 37, 0.25),
   });
+});
+
+test("shared edits apply once per new revision and deduplicate affected chunks", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const edits = [
+    {
+      x: 15,
+      y: 40,
+      z: 1,
+      block: BLOCK.STONE,
+      revision: 1,
+      updatedBy: "remote-one",
+      updatedAtMs: 100,
+    },
+    {
+      x: 16,
+      y: 40,
+      z: 1,
+      block: BLOCK.DIRT,
+      revision: 2,
+      updatedBy: "remote-two",
+      updatedAtMs: 101,
+    },
+  ] as const;
+
+  core.applySharedEdits(edits);
+
+  assert.equal(core.world.getBlock(15, 40, 1), BLOCK.STONE);
+  assert.equal(core.world.getBlock(16, 40, 1), BLOCK.DIRT);
+  assert.deepEqual(
+    core.consumeDirtyChunks().sort((left, right) => left.x - right.x || left.z - right.z),
+    [{ x: 0, z: 0 }, { x: 1, z: 0 }],
+  );
+
+  core.applySharedEdits([{
+    ...edits[0],
+    x: 2,
+    block: BLOCK.LOG,
+  }]);
+  assert.notEqual(core.world.getBlock(2, 40, 1), BLOCK.LOG);
+  assert.deepEqual(core.consumeDirtyChunks(), []);
+});
+
+test("shared time updates paused snapshots and multiplayer saves omit local edits", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  core.world.setBlock(1, 40, 1, BLOCK.STONE);
+  core.pause();
+
+  core.setSharedTime(0.875);
+
+  assert.equal(core.getSnapshot().phase, "paused");
+  assert.equal(core.getSnapshot().timeOfDay, 0.875);
+  assert.ok(core.createSave(1).edits.length > 0);
+  assert.deepEqual(core.createSave(2, false).edits, []);
+});
+
+test("runtime exposes a finite multiplayer pose including yaw and pitch", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  core.setInput({
+    yaw: Math.PI / 3,
+    lookDirection: { x: 0, y: 0.5, z: -Math.sqrt(0.75) },
+  });
+
+  const pose = core.getPose();
+
+  assert.deepEqual(
+    { x: pose.x, y: pose.y, z: pose.z },
+    core.player.position,
+  );
+  assert.ok(Math.abs(pose.yaw - Math.PI / 3) < 1e-12);
+  assert.ok(Math.abs(pose.pitch - Math.asin(0.5)) < 1e-12);
+  assert.ok(Object.values(pose).every(Number.isFinite));
+});
+
+test("rejected optimistic break restores its canonical block and full inventory", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "stone_pick", count: 1, durability: 2 };
+  inventory[5] = { item: "amber", count: 3 };
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  for (let index = 0; index < inventory.length; index += 1) {
+    const slot = inventory[index];
+    core.inventory.slots[index] = slot ? { ...slot } : null;
+  }
+  const eye = core.player.eyePosition;
+  const target = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) - 2 };
+  const blockedTarget = { ...target, z: target.z - 1 };
+  core.world.setBlock(target.x, target.y, target.z, BLOCK.STONE);
+  core.world.setBlock(blockedTarget.x, blockedTarget.y, blockedTarget.z, BLOCK.DIRT);
+  const before = core.createSave(1).player.inventory;
+  core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+
+  for (let frame = 0; frame < 24; frame += 1) core.step(1 / 60);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0]?.kind, "break");
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+  assert.notDeepEqual(core.createSave(2).player.inventory, before);
+
+  for (let frame = 0; frame < 90; frame += 1) core.step(1 / 60);
+  assert.equal(actions.length, 1);
+  assert.equal(core.world.getBlock(blockedTarget.x, blockedTarget.y, blockedTarget.z), BLOCK.DIRT);
+
+  core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    x: target.x,
+    y: target.y,
+    z: target.z,
+    block: BLOCK.DIRT,
+  });
+
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.deepEqual(core.createSave(3).player.inventory, before);
+});
+
+test("accepted optimistic action keeps the local mutation and reward", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  const eye = core.player.eyePosition;
+  const target = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) - 2 };
+  core.world.setBlock(target.x, target.y, target.z, BLOCK.DIRT);
+  core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+
+  for (let frame = 0; frame < 34; frame += 1) core.step(1 / 60);
+  const rewarded = core.createSave(1).player.inventory;
+  assert.equal(actions.length, 1);
+
+  core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId });
+
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+  assert.deepEqual(core.createSave(2).player.inventory, rewarded);
 });
 
 test("runtime advances fixed simulation time and publishes bounded HUD snapshots", () => {

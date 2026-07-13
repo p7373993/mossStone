@@ -202,6 +202,22 @@ test("breaking waits for hardness, applies pick and axe speeds, awards items, an
   assert.equal(axeInventory.count("log"), 1);
 });
 
+test("batch dirty marking deduplicates shared edits across chunk boundaries", () => {
+  const world = World.empty(32, 4, 4);
+  const interaction = new InteractionSystem(world, new InventorySystem());
+
+  interaction.markBlocksDirty([
+    { x: 15, y: 1, z: 1 },
+    { x: 15, y: 2, z: 1 },
+    { x: 16, y: 1, z: 1 },
+  ]);
+
+  assert.deepEqual(
+    interaction.consumeDirtyChunks().sort((left, right) => left.x - right.x || left.z - right.z),
+    [{ x: 0, z: 0 }, { x: 1, z: 0 }],
+  );
+});
+
 test("breaking accumulates progress across calls", () => {
   const world = World.empty(4, 4, 4);
   world.setBlock(1, 1, 1, BLOCK.STONE);

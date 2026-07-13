@@ -376,6 +376,7 @@ export function GameShell() {
       runtime = new RuntimeConstructor(canvas, {
         seed: launch.seed,
         save: launch.save,
+        multiplayerClient,
         onControlError: () => {
           if (!mountedRef.current) return;
           setGameError({

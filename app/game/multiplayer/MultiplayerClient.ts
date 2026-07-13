@@ -368,6 +368,10 @@ export class MultiplayerClient {
     this.scheduleSync(MULTIPLAYER.syncMs, this.generation);
   }
 
+  detach(adapter: MultiplayerAdapter): void {
+    if (this.adapter === adapter) this.adapter = null;
+  }
+
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
