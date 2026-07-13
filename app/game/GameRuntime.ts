@@ -893,6 +893,7 @@ export class RuntimeCore {
   }
 
   private handleDeath(cause: RuntimeDeathCause = "danger"): void {
+    this.deferredDrops.length = 0;
     const abandonedActionId = this.cancelPendingWorldAction();
     if (abandonedActionId) this.onWorldActionAbandoned?.(abandonedActionId);
     this.inventory.dropOnDeath();

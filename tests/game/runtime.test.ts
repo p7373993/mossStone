@@ -728,6 +728,92 @@ test("an immediate creature drop rejected by a full inventory is not retried lat
   assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
 });
 
+test("lethal damage discards a deferred drop while rolling back a full-inventory placement", () => {
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+    onWorldActionAbandoned: (actionId: string) => abandoned.push(actionId),
+  });
+  core.inventory.slots[0] = { item: "stone", count: 2 };
+  for (let index = 1; index < core.inventory.slots.length; index += 1) {
+    core.inventory.slots[index] = { item: "log", count: index === 23 ? 1 : 64 };
+  }
+  const placement = beginOptimisticPlacement(core, actions);
+  assert.ok(core.inventory.slots.every((slot) => slot !== null));
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return {
+      playerDamage: core.survival.health,
+      drops: [{ item: "amber", position: { ...core.player.position } }],
+    };
+  };
+  core.setInput({ secondary: false });
+
+  core.step(1 / 60);
+
+  assert.equal(core.getSnapshot().phase, "dead");
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.world.getBlock(placement.x, placement.y, placement.z), BLOCK.AIR);
+  assert.equal(core.inventory.count("stone"), 1);
+  assert.equal(core.inventory.slots[23], null);
+  assert.equal(core.inventory.count("amber"), 0);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId }), false);
+
+  core.resume();
+  core.step(1 / 60);
+
+  assert.equal(core.inventory.count("amber"), 0);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
+});
+
+test("lethal damage discards a deferred drop while rolling back a full-inventory break", () => {
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+    onWorldActionAbandoned: (actionId: string) => abandoned.push(actionId),
+  });
+  core.inventory.slots[0] = { item: "dirt", count: 63 };
+  for (let index = 1; index < core.inventory.slots.length; index += 1) {
+    core.inventory.slots[index] = { item: "log", count: index === 23 ? 1 : 64 };
+  }
+  const target = beginOptimisticBreak(core, actions);
+  assert.ok(core.inventory.slots.every((slot) => slot !== null));
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return {
+      playerDamage: core.survival.health,
+      drops: [{ item: "amber", position: { ...core.player.position } }],
+    };
+  };
+  core.setInput({ primary: false });
+
+  core.step(1 / 60);
+
+  assert.equal(core.getSnapshot().phase, "dead");
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.equal(core.inventory.count("dirt"), 31);
+  assert.equal(core.inventory.slots[23], null);
+  assert.equal(core.inventory.count("amber"), 0);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId }), false);
+
+  core.resume();
+  core.step(1 / 60);
+
+  assert.equal(core.inventory.count("amber"), 0);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
+});
+
 test("death abandons and rolls back a pending action before normal inventory drops", () => {
   const actions: WorldAction[] = [];
   const abandoned: string[] = [];
