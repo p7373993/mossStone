@@ -35,6 +35,7 @@ import { PlayerController } from "./systems/PlayerController";
 import { SurvivalSystem } from "./systems/SurvivalSystem";
 import {
   BLOCK,
+  type BlockId,
   type InventorySlot,
   type ItemId,
   type RuntimeSnapshot,
@@ -317,6 +318,7 @@ export type RuntimeCoreOptions = {
   seed: number;
   save?: GameSaveV1 | null;
   onWorldAction?: (action: WorldAction) => void;
+  onWorldActionAbandoned?: (actionId: string) => void;
 };
 
 type PendingWorldAction = {
@@ -415,11 +417,14 @@ export class RuntimeCore {
   private breakPulse = 0;
   private sharedRevision = 0;
   private pendingWorldAction: PendingWorldAction | null = null;
+  private readonly deferredDrops: ItemId[] = [];
   private readonly onWorldAction: ((action: WorldAction) => void) | null;
+  private readonly onWorldActionAbandoned: ((actionId: string) => void) | null;
 
   constructor(options: RuntimeCoreOptions) {
     const saved = validatedSave(options.save);
     this.onWorldAction = options.onWorldAction ?? null;
+    this.onWorldActionAbandoned = options.onWorldActionAbandoned ?? null;
     this.seed = normalizedSeed(saved?.seed ?? options.seed);
     this.world = new World(this.seed, saved?.edits ?? []);
     this.respawnPosition = startPosition(this.world);
@@ -532,16 +537,32 @@ export class RuntimeCore {
     const pending = this.pendingWorldAction;
     if (!pending || pending.action.actionId !== result.actionId) return false;
     this.pendingWorldAction = null;
-    if (result.accepted) return true;
-
-    for (let index = 0; index < this.inventory.slots.length; index += 1) {
-      const slot = pending.inventory[index];
-      this.inventory.slots[index] = slot ? { ...slot } : null;
+    if (result.accepted) {
+      if (this.flushDeferredDrops()) this.publish();
+      return true;
     }
-    this.world.setBlock(result.x, result.y, result.z, result.block);
-    this.interaction.markBlocksDirty([result]);
+
+    this.restorePendingWorldAction(pending, result.x, result.y, result.z, result.block);
+    this.flushDeferredDrops();
     this.publish();
     return true;
+  }
+
+  cancelPendingWorldAction(): string | null {
+    const pending = this.pendingWorldAction;
+    if (!pending) return null;
+    this.pendingWorldAction = null;
+    const { action } = pending;
+    this.restorePendingWorldAction(
+      pending,
+      action.x,
+      action.y,
+      action.z,
+      action.expectedBlock,
+    );
+    this.flushDeferredDrops();
+    this.publish();
+    return action.actionId;
   }
 
   setInput(input: Partial<InputState>): void {
@@ -564,7 +585,11 @@ export class RuntimeCore {
   }
 
   craft(item: ItemId): boolean {
-    if ((this.phase !== "playing" && this.phase !== "paused") || !this.inventory.craft(item)) return false;
+    if (
+      this.pendingWorldAction ||
+      (this.phase !== "playing" && this.phase !== "paused") ||
+      !this.inventory.craft(item)
+    ) return false;
     this.effects.push("craft");
     this.setMessage(`${itemLabel(item)} 제작 완료`);
     this.publish();
@@ -647,7 +672,11 @@ export class RuntimeCore {
       survivalEvent = creatureEvent ?? survivalEvent;
     }
     for (const drop of creatureResult.drops) {
-      if (this.inventory.add(drop.item)) this.effects.push("pickup");
+      if (this.pendingWorldAction) {
+        this.deferredDrops.push(drop.item);
+      } else if (this.inventory.add(drop.item)) {
+        this.effects.push("pickup");
+      }
     }
 
     this.handleInteraction(dt);
@@ -679,7 +708,7 @@ export class RuntimeCore {
     if (!this.input.primary && !secondaryPressed) return;
 
     const selected = this.inventory.slots[this.selectedSlot];
-    if (!this.input.primary && selected?.item === "redberry") {
+    if (!this.pendingWorldAction && !this.input.primary && selected?.item === "redberry") {
       if (this.survival.eat("redberry") === "ate" && this.inventory.remove("redberry", 1)) {
         this.effects.push("eat");
         this.publish();
@@ -720,13 +749,14 @@ export class RuntimeCore {
 
       if (primaryPressed && nearest?.kind === "creature") {
         if (this.creatures.attack(nearest.id, 1)) this.effects.push("attack");
-      } else if (primaryPressed && nearest?.kind === "decoration") {
+      } else if (!this.pendingWorldAction && primaryPressed && nearest?.kind === "decoration") {
         if (this.interaction.harvestDecoration(nearest)) this.effects.push("pickup");
       }
     }
 
     if (!secondaryPressed) return;
     if (selected?.item === "redberry") {
+      if (this.pendingWorldAction) return;
       if (this.survival.eat("redberry") === "ate" && this.inventory.remove("redberry", 1)) {
         this.effects.push("eat");
         this.publish();
@@ -781,6 +811,8 @@ export class RuntimeCore {
   }
 
   private handleDeath(cause: RuntimeDeathCause = "danger"): void {
+    const abandonedActionId = this.cancelPendingWorldAction();
+    if (abandonedActionId) this.onWorldActionAbandoned?.(abandonedActionId);
     this.inventory.dropOnDeath();
     this.survival.reset();
     this.player.position = cloneVector(this.respawnPosition);
@@ -800,6 +832,31 @@ export class RuntimeCore {
           : "글룸에게 쓰러졌습니다. 물자의 절반을 잃었습니다.";
     this.setMessage(message, Number.POSITIVE_INFINITY);
     this.publish();
+  }
+
+  private restorePendingWorldAction(
+    pending: PendingWorldAction,
+    x: number,
+    y: number,
+    z: number,
+    block: BlockId,
+  ): void {
+    for (let index = 0; index < this.inventory.slots.length; index += 1) {
+      const slot = pending.inventory[index];
+      this.inventory.slots[index] = slot ? { ...slot } : null;
+    }
+    this.world.setBlock(x, y, z, block);
+    this.interaction.markBlocksDirty([{ x, y, z }]);
+  }
+
+  private flushDeferredDrops(): boolean {
+    let changed = false;
+    for (const item of this.deferredDrops.splice(0)) {
+      if (!this.inventory.add(item)) continue;
+      changed = true;
+      this.effects.push("pickup");
+    }
+    return changed;
   }
 
   private setMessage(message: string, seconds = 2.5): void {
@@ -901,6 +958,9 @@ export class GameRuntime {
         save: options.save,
         onWorldAction: options.multiplayerClient
           ? (action) => options.multiplayerClient?.enqueueAction(action)
+          : undefined,
+        onWorldActionAbandoned: options.multiplayerClient
+          ? (actionId) => options.multiplayerClient?.abandonAction(actionId)
           : undefined,
       });
       this.latestSnapshot = this.core.getSnapshot();
@@ -1084,8 +1144,9 @@ export class GameRuntime {
     });
   };
 
-  private applyMultiplayerSync(response: SyncResponse): void {
-    if (this.disposed) return;
+  private applyMultiplayerSync(response: SyncResponse): readonly string[] {
+    if (this.disposed) return [];
+    const handledActionIds: string[] = [];
     const multiplayer = this.options.multiplayerClient?.getSnapshot();
     if (multiplayer?.room) {
       const elapsedDays = (response.serverTimeMs - multiplayer.room.epochMs)
@@ -1093,18 +1154,24 @@ export class GameRuntime {
       this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
     }
     this.core.applySharedEdits(response.edits);
-    for (const actionId of response.acceptedActionIds) {
-      this.core.resolveWorldAction({ accepted: true, actionId });
-    }
-    for (const rejected of response.rejectedActions) {
-      this.core.resolveWorldAction({ accepted: false, ...rejected });
-    }
     this.chunks.queueDirty(this.core.consumeDirtyChunks());
     this.remotePlayers.update(
       response.players,
       multiplayer?.self?.id ?? null,
       performance.now(),
     );
+    for (const actionId of response.acceptedActionIds) {
+      if (this.core.resolveWorldAction({ accepted: true, actionId })) {
+        handledActionIds.push(actionId);
+      }
+    }
+    for (const rejected of response.rejectedActions) {
+      if (this.core.resolveWorldAction({ accepted: false, ...rejected })) {
+        handledActionIds.push(rejected.actionId);
+      }
+    }
+    this.chunks.queueDirty(this.core.consumeDirtyChunks());
+    return handledActionIds;
   }
 
   private readonly onControlsLock = (): void => {
@@ -1368,17 +1435,17 @@ export class GameRuntime {
   private async performDispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    const abandonedActionId = this.core.cancelPendingWorldAction();
+    if (abandonedActionId) this.options.multiplayerClient?.abandonAction(abandonedActionId);
+    if (this.multiplayerAdapter) {
+      this.options.multiplayerClient?.detach(this.multiplayerAdapter);
+      this.multiplayerAdapter = null;
+    }
     this.stopRuntimeLoop();
     await beginRuntimeTeardown({
       startSave: () => this.queueSave(),
       startAudioClose: () => this.audio.close(),
       releases: [
-        () => {
-          if (this.multiplayerAdapter) {
-            this.options.multiplayerClient?.detach(this.multiplayerAdapter);
-            this.multiplayerAdapter = null;
-          }
-        },
         () => this.detachListeners(),
         () => this.controls?.removeEventListener("lock", this.onControlsLock),
         () => this.controls?.removeEventListener("unlock", this.onControlsUnlock),

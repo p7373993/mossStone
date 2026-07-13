@@ -155,7 +155,7 @@ test("a full room publishes full and retries join after five seconds", async () 
   assert.deepEqual(client.getSnapshot().status, { state: "full", active: 10, maxPlayers: 10 });
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => undefined,
+    applySync: () => [],
   });
   assert.deepEqual(clock.delays(), [MULTIPLAYER.retryMs]);
 });
@@ -322,7 +322,7 @@ test("throwing clearTimeout never escapes start or stop", async () => {
 
   assert.doesNotThrow(() => client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => undefined,
+    applySync: () => [],
   }));
   assert.equal(client.getSnapshot().status.state, "reconnecting");
   assert.doesNotThrow(() => client.stop());
@@ -381,7 +381,7 @@ test("detach removes only the matching adapter while lease polling stays active"
   });
   const adapter = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => undefined,
+    applySync: () => [],
   };
   await client.join();
   client.start(adapter);
@@ -410,11 +410,11 @@ test("detaching a stale adapter preserves its active replacement", async () => {
   });
   const first = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => undefined,
+    applySync: () => [],
   };
   const replacement = {
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0.5, pitch: -0.25 }),
-    applySync: () => undefined,
+    applySync: () => [],
   };
   await client.join();
   client.start(first);
@@ -425,6 +425,139 @@ test("detaching a stale adapter preserves its active replacement", async () => {
 
   const body = JSON.parse(String(requests[1]?.init?.body)) as { pose?: unknown };
   assert.deepEqual(body.pose, replacement.getPose());
+});
+
+test("completed action results received while detached replay until a new adapter acknowledges them", async () => {
+  const clock = new FakeClock();
+  const accepted: WorldAction = {
+    actionId: "00000000-0000-4000-8000-000000000011",
+    kind: "break",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 1,
+    block: 0,
+  };
+  const rejected: WorldAction = {
+    ...accepted,
+    actionId: "00000000-0000-4000-8000-000000000012",
+    x: 6,
+  };
+  let requests = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(requests++ === 0
+      ? joinResponse()
+      : syncResponse({
+          acceptedActionIds: [accepted.actionId],
+          rejectedActions: [{
+            actionId: rejected.actionId,
+            x: rejected.x,
+            y: rejected.y,
+            z: rejected.z,
+            block: 2,
+          }],
+        })),
+  });
+  const detached = {
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: () => [] as string[],
+  };
+  await client.join();
+  client.start(detached);
+  client.enqueueAction(accepted);
+  client.enqueueAction(rejected);
+  client.detach(detached);
+
+  await clock.runNext();
+
+  const replayed: SyncResponse[] = [];
+  client.start({
+    getPose: detached.getPose,
+    applySync: (response) => {
+      replayed.push(response);
+      return response.acceptedActionIds;
+    },
+  });
+  assert.deepEqual(replayed.at(-1)?.acceptedActionIds, [accepted.actionId]);
+  assert.deepEqual(replayed.at(-1)?.rejectedActions.map(({ actionId }) => actionId), [rejected.actionId]);
+
+  const afterPartialAck: SyncResponse[] = [];
+  client.start({
+    getPose: detached.getPose,
+    applySync: (response) => {
+      afterPartialAck.push(response);
+      return response.rejectedActions.map(({ actionId }) => actionId);
+    },
+  });
+  assert.deepEqual(afterPartialAck.at(-1)?.acceptedActionIds, []);
+  assert.deepEqual(
+    afterPartialAck.at(-1)?.rejectedActions.map(({ actionId }) => actionId),
+    [rejected.actionId],
+  );
+
+  const afterAck: SyncResponse[] = [];
+  client.start({
+    getPose: detached.getPose,
+    applySync: (response) => {
+      afterAck.push(response);
+      return [];
+    },
+  });
+  assert.deepEqual(afterAck.at(-1)?.acceptedActionIds, []);
+  assert.deepEqual(afterAck.at(-1)?.rejectedActions, []);
+});
+
+test("abandonAction removes queued work and ignores a later in-flight completion", async () => {
+  const clock = new FakeClock();
+  const action: WorldAction = {
+    actionId: "00000000-0000-4000-8000-000000000013",
+    kind: "place",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 0,
+    block: 3,
+  };
+  const requests: Array<{ init?: RequestInit }> = [];
+  let resolveSync!: (response: Response) => void;
+  const pendingSyncResponse = new Promise<Response>((resolve) => {
+    resolveSync = resolve;
+  });
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (_input, init) => {
+      requests.push({ init });
+      if (requests.length === 1) return jsonResponse(joinResponse());
+      if (requests.length === 2) return pendingSyncResponse;
+      return jsonResponse(syncResponse());
+    },
+  });
+  await client.join();
+  client.enqueueAction(action);
+
+  const inFlightSync = clock.runNext();
+  await Promise.resolve();
+  client.abandonAction(action.actionId);
+  resolveSync(jsonResponse(syncResponse({ acceptedActionIds: [action.actionId] })));
+  await inFlightSync;
+
+  const body = JSON.parse(String(requests[1]?.init?.body)) as { actions?: unknown };
+  assert.deepEqual(body.actions, [action]);
+  await clock.runNext();
+  const nextBody = JSON.parse(String(requests[2]?.init?.body)) as { actions?: unknown };
+  assert.equal(nextBody.actions, undefined);
+  const replayed: string[] = [];
+  client.start({
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      replayed.push(...response.acceptedActionIds);
+      return response.acceptedActionIds;
+    },
+  });
+  assert.deepEqual(replayed, []);
 });
 
 test("sync sends only the canonical protocol fields and contains timer callback failures", async () => {
@@ -456,7 +589,7 @@ test("sync sends only the canonical protocol fields and contains timer callback 
   await client.join();
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0, roomId: "caller-room" }) as never,
-    applySync: () => undefined,
+    applySync: () => [],
   });
   client.enqueueAction(action);
 
@@ -501,6 +634,7 @@ test("an adapter stop during sync prevents late publication and scheduling", asy
     applySync: () => {
       applications += 1;
       if (applications === 2) client.stop();
+      return [];
     },
   });
 

@@ -6,6 +6,7 @@ import {
   applyRuntimePauseTransition,
   beginRuntimeTeardown,
   createRuntimeCore,
+  GameRuntime,
   notifyRuntimeListeners,
   persistHiddenRuntime,
   runGuardedRuntimeFrame,
@@ -15,7 +16,7 @@ import {
 } from "../../app/game/GameRuntime";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
-import type { WorldAction } from "../../app/game/multiplayer/contracts";
+import type { SyncResponse, WorldAction } from "../../app/game/multiplayer/contracts";
 import { BLOCK, type InventorySlot } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
 import {
@@ -42,6 +43,38 @@ function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
     savedAt: 1,
     ...overrides,
   };
+}
+
+function beginOptimisticBreak(
+  core: ReturnType<typeof createRuntimeCore>,
+  actions: WorldAction[],
+): { x: number; y: number; z: number } {
+  const eye = core.player.eyePosition;
+  const target = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) - 2 };
+  core.world.setBlock(target.x, target.y, target.z, BLOCK.DIRT);
+  core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+
+  for (let frame = 0; frame < 34; frame += 1) core.step(1 / 60);
+
+  assert.equal(actions.length, 1);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+  return target;
+}
+
+function beginOptimisticPlacement(
+  core: ReturnType<typeof createRuntimeCore>,
+  actions: WorldAction[],
+): { x: number; y: number; z: number } {
+  const eye = core.player.eyePosition;
+  const target = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) - 2 };
+  const placement = { ...target, z: target.z + 1 };
+  core.world.setBlock(target.x, target.y, target.z, BLOCK.DIRT);
+  core.world.setBlock(placement.x, placement.y, placement.z, BLOCK.AIR);
+  core.setInput({ secondary: true, lookDirection: { x: 0, y: 0, z: -1 } });
+  core.step(1 / 60);
+
+  assert.equal(actions.length, 1);
+  return placement;
 }
 
 test("continuing in the shared room keeps personal state but replaces local world state", () => {
@@ -172,6 +205,46 @@ test("runtime exposes a finite multiplayer pose including yaw and pitch", () => 
   assert.ok(Object.values(pose).every(Number.isFinite));
 });
 
+test("runtime adapter acknowledges only action results handled by its current core", () => {
+  const resolved: string[] = [];
+  const runtime = {
+    disposed: false,
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: "self" } }),
+      },
+    },
+    core: {
+      applySharedEdits: () => undefined,
+      consumeDirtyChunks: () => [],
+      resolveWorldAction: ({ actionId }: { actionId: string }) => {
+        resolved.push(actionId);
+        return actionId === "handled";
+      },
+    },
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: { update: () => undefined },
+  };
+  const response: SyncResponse = {
+    protocol: 1,
+    serverTimeMs: 1,
+    leaseUntilMs: 2,
+    players: [],
+    edits: [],
+    revision: 0,
+    acceptedActionIds: ["handled", "not-pending"],
+    rejectedActions: [],
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(this: typeof runtime, response: SyncResponse): readonly string[];
+  }).applyMultiplayerSync;
+
+  const handled = applyMultiplayerSync.call(runtime, response);
+
+  assert.deepEqual(resolved, ["handled", "not-pending"]);
+  assert.deepEqual(handled, ["handled"]);
+});
+
 test("rejected optimistic break restores its canonical block and full inventory", () => {
   const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
   inventory[0] = { item: "stone_pick", count: 1, durability: 2 };
@@ -235,6 +308,202 @@ test("accepted optimistic action keeps the local mutation and reward", () => {
 
   assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
   assert.deepEqual(core.createSave(2).player.inventory, rewarded);
+});
+
+test("pending optimistic action blocks crafting so rejection cannot erase a later craft", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "log", count: 4 };
+  beginOptimisticBreak(core, actions);
+
+  assert.equal(core.craft("workbench"), false);
+  assert.equal(core.inventory.count("log"), 4);
+  assert.equal(core.inventory.count("workbench"), 0);
+});
+
+test("pending optimistic action blocks eating so rejection cannot erase survival changes", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "redberry", count: 1 };
+  core.survival.hunger = 5;
+  beginOptimisticBreak(core, actions);
+  core.setInput({ primary: false, secondary: true });
+
+  core.step(1 / 60);
+
+  assert.equal(core.survival.hunger, 5);
+  assert.equal(core.inventory.count("redberry"), 1);
+});
+
+test("pending optimistic action blocks decoration harvesting", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  beginOptimisticBreak(core, actions);
+  core.setInput({ primary: false });
+  core.step(1 / 60);
+
+  let harvests = 0;
+  core.creatures.snapshot = () => [];
+  core.interaction.decorationCandidate = () => ({
+    kind: "decoration",
+    key: "pending-redberry",
+    distance: 0.1,
+  });
+  core.interaction.harvestDecoration = () => {
+    harvests += 1;
+    core.inventory.add("redberry", 2);
+    return true;
+  };
+  core.setInput({ primary: true });
+
+  core.step(1 / 60);
+
+  assert.equal(harvests, 0);
+  assert.equal(core.inventory.count("redberry"), 0);
+});
+
+test("creature drops wait for an optimistic rejection rollback and then survive it", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  const target = beginOptimisticBreak(core, actions);
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return { playerDamage: 0, drops: [{ item: "amber", position: { ...core.player.position } }] };
+  };
+  core.setInput({ primary: false });
+
+  core.step(1 / 60);
+  assert.equal(core.inventory.count("amber"), 0);
+
+  core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    ...target,
+    block: BLOCK.DIRT,
+  });
+
+  assert.equal(core.inventory.count("amber"), 1);
+  assert.equal(core.inventory.count("dirt"), 0);
+});
+
+test("creature drops flush after an optimistic action is accepted", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  beginOptimisticBreak(core, actions);
+  core.creatures.tick = () => ({
+    playerDamage: 0,
+    drops: [{ item: "amber", position: { ...core.player.position } }],
+  });
+  core.setInput({ primary: false });
+
+  core.step(1 / 60);
+  assert.equal(core.inventory.count("amber"), 0);
+
+  core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId });
+
+  assert.equal(core.inventory.count("amber"), 1);
+  assert.equal(core.inventory.count("dirt"), 1);
+});
+
+test("death abandons and rolls back a pending action before normal inventory drops", () => {
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+    onWorldActionAbandoned: (actionId: string) => abandoned.push(actionId),
+  });
+  core.inventory.slots[0] = { item: "log", count: 4 };
+  const target = beginOptimisticBreak(core, actions);
+  core.player.position.y = PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon;
+
+  core.step(1 / 60);
+
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.equal(core.inventory.count("log"), 2);
+  assert.equal(core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    ...target,
+    block: BLOCK.DIRT,
+  }), false);
+  assert.equal(core.inventory.count("log"), 2);
+});
+
+test("runtime disposal cancellation returns the abandoned id and saves rolled-back state", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "log", count: 4 };
+  const target = beginOptimisticBreak(core, actions);
+
+  const abandonedActionId = core.cancelPendingWorldAction();
+  const save = core.createSave(1, false);
+
+  assert.equal(abandonedActionId, actions[0]!.actionId);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.deepEqual(save.player.inventory[0], { item: "log", count: 4 });
+  assert.equal(core.inventory.count("dirt"), 0);
+});
+
+test("accepted optimistic placement keeps the consumed item and placed block", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "stone", count: 2 };
+  const placement = beginOptimisticPlacement(core, actions);
+
+  assert.equal(actions[0]!.kind, "place");
+  assert.equal(actions[0]!.expectedBlock, BLOCK.AIR);
+  assert.equal(actions[0]!.block, BLOCK.STONE);
+  assert.equal(core.inventory.count("stone"), 1);
+  assert.equal(core.world.getBlock(placement.x, placement.y, placement.z), BLOCK.STONE);
+
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId }), true);
+  assert.equal(core.inventory.count("stone"), 1);
+  assert.equal(core.world.getBlock(placement.x, placement.y, placement.z), BLOCK.STONE);
+});
+
+test("rejected optimistic placement restores the consumed item and canonical block", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "stone", count: 2 };
+  const placement = beginOptimisticPlacement(core, actions);
+
+  assert.equal(core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    ...placement,
+    block: BLOCK.LOG,
+  }), true);
+
+  assert.equal(core.inventory.count("stone"), 2);
+  assert.equal(core.world.getBlock(placement.x, placement.y, placement.z), BLOCK.LOG);
 });
 
 test("runtime advances fixed simulation time and publishes bounded HUD snapshots", () => {

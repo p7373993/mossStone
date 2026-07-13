@@ -33,7 +33,7 @@ export type MultiplayerTokenStore = {
 
 export type MultiplayerAdapter = {
   getPose(): PlayerPose;
-  applySync(response: SyncResponse): void;
+  applySync(response: SyncResponse): readonly string[];
 };
 
 export type MultiplayerSnapshot = Readonly<{
@@ -315,6 +315,10 @@ export class MultiplayerClient {
   private readonly listeners = new Set<() => void>();
   private readonly editsByPosition = new Map<string, WorldEdit>();
   private readonly actions: WorldAction[] = [];
+  private readonly acceptedActionIds = new Set<string>();
+  private readonly rejectedActions = new Map<string, RejectedAction>();
+  private readonly inFlightActionIds = new Set<string>();
+  private readonly abandonedActionIds = new Set<string>();
   private snapshot: MultiplayerSnapshot = INITIAL_SNAPSHOT;
   private timer: unknown = null;
   private adapter: MultiplayerAdapter | null = null;
@@ -378,12 +382,26 @@ export class MultiplayerClient {
     this.generation += 1;
     this.adapter = null;
     this.actions.length = 0;
+    this.acceptedActionIds.clear();
+    this.rejectedActions.clear();
+    this.inFlightActionIds.clear();
+    this.abandonedActionIds.clear();
     this.clearTimer();
   }
 
   enqueueAction(action: WorldAction): void {
     if (this.actions.some((candidate) => candidate.actionId === action.actionId)) return;
     this.actions.push(sanitizeAction(action));
+  }
+
+  abandonAction(actionId: string): void {
+    if (typeof actionId !== "string" || actionId.length === 0) return;
+    const pending = this.actions.filter((action) => action.actionId !== actionId);
+    this.actions.length = 0;
+    this.actions.push(...pending);
+    this.acceptedActionIds.delete(actionId);
+    this.rejectedActions.delete(actionId);
+    if (this.inFlightActionIds.has(actionId)) this.abandonedActionIds.add(actionId);
   }
 
   private activate(): void {
@@ -498,8 +516,13 @@ export class MultiplayerClient {
       return;
     }
 
+    const submittedActionIds: string[] = [];
     try {
       const queuedActions = this.actions.slice(0, MULTIPLAYER.maxActions).map(sanitizeAction);
+      for (const action of queuedActions) {
+        submittedActionIds.push(action.actionId);
+        this.inFlightActionIds.add(action.actionId);
+      }
       const pose = this.adapter ? sanitizePose(this.adapter.getPose()) : undefined;
       const response = await this.fetchImpl("/api/multiplayer/sync", {
         method: "POST",
@@ -520,17 +543,10 @@ export class MultiplayerClient {
       const synced = parseSyncResponse(await response.json());
       if (!this.isCurrent(generation)) return;
 
-      this.adapter?.applySync(synced);
+      this.recordActionResolutions(synced);
+      this.removeCompletedActions(synced);
+      if (this.adapter) this.applySync(this.adapter, synced);
       if (!this.isCurrent(generation)) return;
-      const completed = new Set([
-        ...synced.acceptedActionIds,
-        ...synced.rejectedActions.map((action) => action.actionId),
-      ]);
-      if (completed.size > 0) {
-        const pending = this.actions.filter((action) => !completed.has(action.actionId));
-        this.actions.length = 0;
-        this.actions.push(...pending);
-      }
       this.mergeEdits(synced.edits);
       const room = this.snapshot.room;
       const timeOfDay = this.captureSharedTime(room, synced.serverTimeMs);
@@ -553,22 +569,74 @@ export class MultiplayerClient {
       if (!this.isCurrent(generation)) return;
       this.publishReconnecting();
       this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+    } finally {
+      for (const actionId of submittedActionIds) {
+        this.inFlightActionIds.delete(actionId);
+        this.abandonedActionIds.delete(actionId);
+      }
     }
   }
 
   private applyCurrentSnapshot(adapter: MultiplayerAdapter): void {
     const { serverTimeMs, leaseUntilMs } = this.snapshot;
     if (serverTimeMs === null || leaseUntilMs === null) return;
-    adapter.applySync({
+    this.applySync(adapter, {
       protocol: MULTIPLAYER.protocol,
       serverTimeMs,
       leaseUntilMs,
       players: this.snapshot.players,
       edits: this.snapshot.edits,
       revision: this.snapshot.revision,
-      acceptedActionIds: [],
-      rejectedActions: [],
+      acceptedActionIds: this.pendingAcceptedActionIds(),
+      rejectedActions: this.pendingRejectedActions(),
     });
+  }
+
+  private applySync(adapter: MultiplayerAdapter, response: SyncResponse): void {
+    const delivered = {
+      ...response,
+      acceptedActionIds: this.pendingAcceptedActionIds(),
+      rejectedActions: this.pendingRejectedActions(),
+    };
+    const handledActionIds = adapter.applySync(delivered);
+    if (!Array.isArray(handledActionIds)) return;
+    for (const actionId of handledActionIds) {
+      if (typeof actionId !== "string") continue;
+      this.acceptedActionIds.delete(actionId);
+      this.rejectedActions.delete(actionId);
+    }
+  }
+
+  private recordActionResolutions(response: SyncResponse): void {
+    for (const actionId of response.acceptedActionIds) {
+      if (this.abandonedActionIds.delete(actionId)) continue;
+      this.rejectedActions.delete(actionId);
+      this.acceptedActionIds.add(actionId);
+    }
+    for (const rejected of response.rejectedActions) {
+      if (this.abandonedActionIds.delete(rejected.actionId)) continue;
+      this.acceptedActionIds.delete(rejected.actionId);
+      this.rejectedActions.set(rejected.actionId, rejected);
+    }
+  }
+
+  private removeCompletedActions(response: SyncResponse): void {
+    const completed = new Set([
+      ...response.acceptedActionIds,
+      ...response.rejectedActions.map((action) => action.actionId),
+    ]);
+    if (completed.size === 0) return;
+    const pending = this.actions.filter((action) => !completed.has(action.actionId));
+    this.actions.length = 0;
+    this.actions.push(...pending);
+  }
+
+  private pendingAcceptedActionIds(): string[] {
+    return [...this.acceptedActionIds];
+  }
+
+  private pendingRejectedActions(): RejectedAction[] {
+    return [...this.rejectedActions.values()];
   }
 
   private captureSharedTime(room: SharedRoom, serverTimeMs: number): number {
