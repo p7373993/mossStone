@@ -17,10 +17,13 @@ type InventoryPanelProps = {
   onMoveSlot: (index: number) => void;
 };
 
-function itemLabel(slot: InventorySlot, index: number): string {
-  if (!slot) return `${index + 1}번 칸, 비어 있음`;
+function itemLabel(slot: InventorySlot, index: number, selectedSlot: number): string {
+  const exchange = selectedSlot === index
+    ? "현재 선택된 핫바 칸, 교환 기준"
+    : `${selectedSlot + 1}번 핫바 칸과 교환`;
+  if (!slot) return `${index + 1}번 칸, 비어 있음, ${exchange}`;
   const durability = slot.durability === undefined ? "" : `, 내구도 ${Math.ceil(slot.durability)}`;
-  return `${index + 1}번 칸, ${ITEM_LABELS[slot.item]} ${slot.count}개${durability}`;
+  return `${index + 1}번 칸, ${ITEM_LABELS[slot.item]} ${slot.count}개${durability}, ${exchange}`;
 }
 
 function recipeIngredients(recipe: RecipeId): string {
@@ -70,8 +73,9 @@ export function InventoryPanel({
               <button
                 type="button"
                 className="inventory-slot"
-                aria-label={itemLabel(slot, index)}
-                aria-pressed={selectedSlot === index}
+                aria-label={itemLabel(slot, index, selectedSlot)}
+                aria-current={selectedSlot === index ? "true" : undefined}
+                data-selected={selectedSlot === index}
                 onClick={() => onMoveSlot(index)}
               >
                 <span className="inventory-slot__number" aria-hidden="true">{index + 1}</span>

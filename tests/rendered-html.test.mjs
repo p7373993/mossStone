@@ -120,7 +120,12 @@ test("inventory and crafting UI expose all slot moves, station state, recipe cou
   ]);
 
   assert.match(panel, /<button[\s\S]{0,180}className="inventory-slot"/);
-  assert.match(panel, /aria-pressed=\{selectedSlot === index\}/);
+  assert.doesNotMatch(panel, /aria-pressed=\{selectedSlot === index\}/);
+  assert.match(panel, /aria-current=\{selectedSlot === index \? "true" : undefined\}/);
+  assert.match(panel, /data-selected=\{selectedSlot === index\}/);
+  assert.match(panel, /aria-label=\{itemLabel\(slot, index, selectedSlot\)\}/);
+  assert.match(panel, /현재 선택된 핫바 칸/);
+  assert.match(panel, /\$\{selectedSlot \+ 1\}번 핫바 칸과 교환/);
   assert.match(panel, /onClick=\{\(\) => onMoveSlot\(index\)\}/);
   assert.match(panel, /\{RECIPE_IDS\.length\} RECIPES/);
   assert.doesNotMatch(panel, /5 RECIPES/);
@@ -134,6 +139,8 @@ test("inventory and crafting UI expose all slot moves, station state, recipe cou
   assert.match(shell, /workbenchNearby=\{snapshot\.workbenchNearby\}/);
   assert.match(shell, /onMoveSlot=\{\(index\) => runtimeRef\.current\?\.moveInventorySlot\(index\)\}/);
   assert.match(css, /\.item-durability/);
+  assert.match(css, /\.inventory-slot\[data-selected="true"\]/);
+  assert.doesNotMatch(css, /\.inventory-slot\[aria-pressed="true"\]/);
   for (const item of ["planks", "stick", "wood_pick", "stone_pick", "stone_axe", "amber_lamp"]) {
     assert.match(css, new RegExp(`\\.item-swatch\\[data-item="${item}"\\]\\s*\\{`));
   }
