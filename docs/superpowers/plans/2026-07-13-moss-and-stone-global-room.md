@@ -294,14 +294,21 @@ git commit -m "feat: synchronize world edits and remote explorers"
 - Modify: `app/game/itemLabels.ts`
 - Modify: `app/game/systems/InventorySystem.ts`
 - Modify: `app/game/systems/InteractionSystem.ts`
+- Modify: `app/game/world/blocks.ts`
 - Modify: `app/game/GameRuntime.ts`
 - Modify: `app/game/persistence/saveSchema.ts`
 - Modify: `app/components/InventoryPanel.tsx`
 - Modify: `app/components/GameShell.tsx`
+- Modify: `app/components/GameHud.tsx`
 - Modify: `app/globals.css`
+- Modify: `tests/game/survival.test.ts`
 - Modify: `tests/game/player.test.ts`
 - Modify: `tests/game/runtime.test.ts`
 - Modify: `tests/game/save.test.ts`
+- Modify: `tests/game/contracts.test.ts`
+- Modify: `tests/game/multiplayer-contracts.test.ts`
+- Modify: `tests/game/world.test.ts`
+- Modify: `tests/rendered-html.test.mjs`
 
 **Interfaces:**
 - Produces: `Recipe` metadata with `ingredients`, `outputCount`, `station`.
@@ -310,11 +317,11 @@ git commit -m "feat: synchronize world edits and remote explorers"
 
 - [ ] **Step 1: Write failing progression tests**
 
-Cover exact recipe outputs, station gating, inventory rollback when output does not fit, slot swap preserving count/durability, stone drop requiring a pick, amber requiring a stone pick, lamp placement/break, and harvested berry keys surviving save validation/roundtrip.
+Cover exact recipe outputs, station gating, inventory rollback when output does not fit, slot swap preserving count/durability, pending-action slot-move gating, stone drop requiring a pick, amber requiring a stone pick, lamp placement/break, shared workbench edits publishing proximity changes, and harvested berry keys surviving save validation/roundtrip.
 
 - [ ] **Step 2: Run focused tests and verify RED**
 
-Run: `node_modules\.bin\tsx.CMD --test tests/game/player.test.ts tests/game/runtime.test.ts tests/game/save.test.ts`
+Run: `node_modules\.bin\tsx.CMD --test tests/game/survival.test.ts tests/game/player.test.ts tests/game/runtime.test.ts tests/game/save.test.ts tests/game/contracts.test.ts tests/game/multiplayer-contracts.test.ts tests/game/world.test.ts`
 
 Expected: FAIL on missing `planks`, `stick`, recipe metadata, swap, lamp block and harvested save field.
 
@@ -340,6 +347,8 @@ Add `BLOCK.AMBER_LAMP = 9`, make it solid/placeable/drop itself, and add it to b
 
 Render all 24 inventory slots as buttons. Clicking slot `index` calls `moveInventorySlot(index)`, which swaps it with the currently selected hotbar slot unless they are equal. Preserve cloned slot data exactly.
 
+Reject `moveInventorySlot(index)` while an optimistic multiplayer world action is pending so a later rejection cannot overwrite a user slot move.
+
 - [ ] **Step 5: Persist harvested berries and improve swatches**
 
 Add optional `harvestedDecorations: string[]` to schema version 1 validation and saves, restore it into InteractionSystem, and reject non-string/oversized invalid arrays. Add distinct CSS swatches for planks, stick, wood pick, stone pick, stone axe and lamp, including a durability bar for tools.
@@ -351,6 +360,7 @@ Run:
 ```powershell
 node_modules\.bin\tsx.CMD --test tests/game/player.test.ts tests/game/runtime.test.ts tests/game/save.test.ts
 node_modules\.bin\tsx.CMD --test 'tests/game/*.test.ts'
+& 'C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' --test tests\rendered-html.test.mjs
 ```
 
 Expected: PASS.
@@ -358,7 +368,7 @@ Expected: PASS.
 - [ ] **Step 7: Commit**
 
 ```powershell
-git add app/game app/components/InventoryPanel.tsx app/components/GameShell.tsx app/globals.css tests/game/player.test.ts tests/game/runtime.test.ts tests/game/save.test.ts
+git add app/game app/components/InventoryPanel.tsx app/components/GameShell.tsx app/components/GameHud.tsx app/globals.css tests/game tests/rendered-html.test.mjs
 git commit -m "feat: repair crafting and resource progression"
 ```
 
