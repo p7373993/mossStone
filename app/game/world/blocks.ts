@@ -20,6 +20,7 @@ export const BLOCKS: Readonly<Record<BlockId, BlockDefinition>> = Object.freeze(
   [BLOCK.AMBER_ORE]: defineBlock(BLOCK.AMBER_ORE, 5, true),
   [BLOCK.SAND]: defineBlock(BLOCK.SAND, 6, true),
   [BLOCK.WORKBENCH]: defineBlock(BLOCK.WORKBENCH, 7, true),
+  [BLOCK.AMBER_LAMP]: defineBlock(BLOCK.AMBER_LAMP, 8, true),
 });
 
 export function blockDefinition(block: BlockId): BlockDefinition {

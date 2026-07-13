@@ -7,6 +7,8 @@ const INVENTORY_SIZE = 24;
 const HOTBAR_SIZE = 8;
 const MAX_STACK_SIZE = 64;
 const MAX_TOOL_DURABILITY = 100;
+const MAX_HARVESTED_DECORATIONS = 4_096;
+const MAX_DECORATION_KEY_LENGTH = 128;
 
 const BLOCK_IDS: ReadonlySet<number> = new Set(Object.values(BLOCK));
 const ITEM_IDS: ReadonlySet<ItemId> = new Set([
@@ -14,6 +16,8 @@ const ITEM_IDS: ReadonlySet<ItemId> = new Set([
   "dirt",
   "stone",
   "log",
+  "planks",
+  "stick",
   "leaves",
   "amber",
   "sand",
@@ -35,6 +39,7 @@ export type GameSaveV1 = {
   player: PlayerState;
   timeOfDay: number;
   savedAt: number;
+  harvestedDecorations?: string[];
 };
 
 function invalid(path: string, expectation: string): never {
@@ -165,6 +170,24 @@ function parsePlayer(value: unknown): PlayerState {
   };
 }
 
+function parseHarvestedDecorations(value: unknown): string[] {
+  const path = "save.harvestedDecorations";
+  if (!Array.isArray(value) || value.length > MAX_HARVESTED_DECORATIONS) {
+    invalid(path, `an array of at most ${MAX_HARVESTED_DECORATIONS} strings`);
+  }
+
+  const keys: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) invalid(`${path}[${index}]`, "a defined string");
+    const key = value[index];
+    if (typeof key !== "string" || key.length === 0 || key.length > MAX_DECORATION_KEY_LENGTH) {
+      invalid(`${path}[${index}]`, `a string from 1 to ${MAX_DECORATION_KEY_LENGTH} characters`);
+    }
+    keys.push(key);
+  }
+  return keys;
+}
+
 export function parseGameSave(input: unknown): GameSaveV1 {
   const candidate = record(input, "save", [
     "schemaVersion",
@@ -173,7 +196,7 @@ export function parseGameSave(input: unknown): GameSaveV1 {
     "player",
     "timeOfDay",
     "savedAt",
-  ]);
+  ], ["harvestedDecorations"]);
   if (candidate.schemaVersion !== 1) invalid("save.schemaVersion", "1");
   if (!Array.isArray(candidate.edits)) invalid("save.edits", "an array");
   const edits: WorldEdit[] = [];
@@ -182,6 +205,10 @@ export function parseGameSave(input: unknown): GameSaveV1 {
     edits.push(parseWorldEdit(candidate.edits[index], index));
   }
 
+  const harvestedDecorations = Object.hasOwn(candidate, "harvestedDecorations")
+    ? parseHarvestedDecorations(candidate.harvestedDecorations)
+    : undefined;
+
   return {
     schemaVersion: 1,
     seed: safeInteger(candidate.seed, "save.seed"),
@@ -189,5 +216,6 @@ export function parseGameSave(input: unknown): GameSaveV1 {
     player: parsePlayer(candidate.player),
     timeOfDay: finiteNumber(candidate.timeOfDay, "save.timeOfDay", 0, 1),
     savedAt: safeInteger(candidate.savedAt, "save.savedAt", 0),
+    ...(harvestedDecorations === undefined ? {} : { harvestedDecorations }),
   };
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WORLD } from "../../app/game/config";
+import { ATLAS_TILE_COUNT } from "../../app/game/rendering/textureAtlas";
 import { BLOCK } from "../../app/game/types";
 import { BLOCKS } from "../../app/game/world/blocks";
 import { World } from "../../app/game/world/World";
@@ -105,6 +106,28 @@ test("terrain uses grass or sand over three subsurface layers and seeded stone",
 test("block registry and every exported definition are frozen", () => {
   assert.equal(Object.isFrozen(BLOCKS), true);
   for (const definition of Object.values(BLOCKS)) assert.equal(Object.isFrozen(definition), true);
+});
+
+test("amber lamp is block 9 with a solid ninth atlas tile definition", () => {
+  assert.equal(BLOCK.AMBER_LAMP, 9);
+  assert.equal(ATLAS_TILE_COUNT, 9);
+  assert.deepEqual(BLOCKS[BLOCK.AMBER_LAMP], {
+    id: BLOCK.AMBER_LAMP,
+    tile: 8,
+    solid: true,
+  });
+});
+
+test("an amber lamp mesh keeps ninth-tile UVs inside the atlas", () => {
+  const world = World.empty(1, 1, 1);
+  world.setBlock(0, 0, 0, BLOCK.AMBER_LAMP);
+  const mesh = meshChunk(world, 0, 0);
+  const uValues = Array.from(mesh.uvs).filter((_, index) => index % 2 === 0);
+
+  assert.equal(mesh.indices.length / 6, 6);
+  assert.ok(mesh.uvs.every((uv) => uv >= 0 && uv <= 1));
+  assert.ok(Math.abs(Math.min(...uValues) - 8 / 9) < 1e-6);
+  assert.ok(Math.abs(Math.max(...uValues) - 1) < 1e-6);
 });
 
 test("chunk meshing removes the shared face between adjacent blocks", () => {

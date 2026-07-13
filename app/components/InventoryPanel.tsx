@@ -10,8 +10,11 @@ const RECIPE_IDS = Object.keys(RECIPES) as RecipeId[];
 
 type InventoryPanelProps = {
   inventory: InventorySlot[];
+  selectedSlot: number;
+  workbenchNearby: boolean;
   onContinue: () => void;
   onCraft: (item: RecipeId) => void;
+  onMoveSlot: (index: number) => void;
 };
 
 function itemLabel(slot: InventorySlot, index: number): string {
@@ -21,21 +24,33 @@ function itemLabel(slot: InventorySlot, index: number): string {
 }
 
 function recipeIngredients(recipe: RecipeId): string {
-  return (Object.entries(RECIPES[recipe]) as Array<[ItemId, number]>)
+  return (Object.entries(RECIPES[recipe].ingredients) as Array<[ItemId, number]>)
     .map(([item, count]) => `${ITEM_LABELS[item]} ${count}`)
     .join(" · ");
 }
 
-function canCraft(inventory: InventorySlot[], recipe: RecipeId): boolean {
+function canCraft(inventory: InventorySlot[], recipe: RecipeId, workbenchNearby: boolean): boolean {
   const simulator = new InventorySystem();
   for (let index = 0; index < simulator.slots.length; index += 1) {
     const slot = inventory[index];
     simulator.slots[index] = slot ? { ...slot } : null;
   }
-  return simulator.craft(recipe);
+  return simulator.craft(recipe, workbenchNearby);
 }
 
-export function InventoryPanel({ inventory, onContinue, onCraft }: InventoryPanelProps) {
+function stationLabel(recipe: RecipeId, workbenchNearby: boolean): string {
+  if (RECIPES[recipe].station === "hand") return "손 제작";
+  return workbenchNearby ? "작업대 제작 가능" : "작업대 필요";
+}
+
+export function InventoryPanel({
+  inventory,
+  selectedSlot,
+  workbenchNearby,
+  onContinue,
+  onCraft,
+  onMoveSlot,
+}: InventoryPanelProps) {
   return (
     <section className="inventory-panel" role="dialog" aria-modal="true" aria-labelledby="inventory-title">
       <header className="inventory-panel__header">
@@ -51,26 +66,38 @@ export function InventoryPanel({ inventory, onContinue, onCraft }: InventoryPane
       <div className="inventory-panel__body">
         <ol className="inventory-grid" aria-label="인벤토리 슬롯">
           {inventory.slice(0, 24).map((slot, index) => (
-            <li key={index} className="inventory-slot" aria-label={itemLabel(slot, index)}>
-              <span className="inventory-slot__number" aria-hidden="true">{index + 1}</span>
-              <span className="item-swatch" data-item={slot?.item ?? "empty"} aria-hidden="true" />
-              {slot ? (
-                <span className="inventory-slot__count" aria-hidden="true">
-                  {slot.durability === undefined ? slot.count : Math.ceil(slot.durability)}
-                </span>
-              ) : null}
+            <li key={index}>
+              <button
+                type="button"
+                className="inventory-slot"
+                aria-label={itemLabel(slot, index)}
+                aria-pressed={selectedSlot === index}
+                onClick={() => onMoveSlot(index)}
+              >
+                <span className="inventory-slot__number" aria-hidden="true">{index + 1}</span>
+                <span className="item-swatch" data-item={slot?.item ?? "empty"} aria-hidden="true" />
+                {slot && slot.count > 1 ? (
+                  <span className="inventory-slot__count" aria-hidden="true">{slot.count}</span>
+                ) : null}
+                {slot?.durability !== undefined ? (
+                  <span className="item-durability" aria-hidden="true">
+                    <span style={{ width: `${Math.max(0, Math.min(100, slot.durability))}%` }} />
+                  </span>
+                ) : null}
+              </button>
             </li>
           ))}
         </ol>
 
         <section className="crafting-panel" aria-labelledby="crafting-title">
           <div className="crafting-panel__heading">
-            <span className="panel-kicker">5 RECIPES</span>
+            <span className="panel-kicker">{RECIPE_IDS.length} RECIPES</span>
             <h3 id="crafting-title">제작</h3>
           </div>
           <div className="recipe-list">
             {RECIPE_IDS.map((recipe) => {
-              const available = canCraft(inventory, recipe);
+              const definition = RECIPES[recipe];
+              const available = canCraft(inventory, recipe, workbenchNearby);
               return (
                 <button
                   key={recipe}
@@ -80,7 +107,10 @@ export function InventoryPanel({ inventory, onContinue, onCraft }: InventoryPane
                   onClick={() => onCraft(recipe)}
                 >
                   <span>{ITEM_LABELS[recipe]}</span>
-                  <small>{recipeIngredients(recipe)}</small>
+                  <small>{recipeIngredients(recipe)} → {definition.outputCount}개</small>
+                  <small className="recipe-button__station" data-ready={definition.station === "hand" || workbenchNearby}>
+                    {stationLabel(recipe, workbenchNearby)}
+                  </small>
                 </button>
               );
             })}

@@ -436,7 +436,11 @@ export class RuntimeCore {
     this.survival = new SurvivalSystem(saved
       ? { health: saved.player.health, hunger: saved.player.hunger }
       : undefined);
-    this.interaction = new InteractionSystem(this.world, this.inventory);
+    this.interaction = new InteractionSystem(
+      this.world,
+      this.inventory,
+      saved?.harvestedDecorations ?? [],
+    );
     this.creatures = new CreatureSystem(this.seed);
 
     if (saved) {
@@ -498,6 +502,7 @@ export class RuntimeCore {
       selectedSlot: this.selectedSlot,
       hotbar: inventory.slice(0, HOTBAR_SIZE),
       inventory,
+      workbenchNearby: this.interaction.hasWorkbenchNearby(this.player.position),
       timeOfDay: this.timeOfDay,
       message: this.message,
       breakProgress: this.interaction.breakProgress,
@@ -510,9 +515,11 @@ export class RuntimeCore {
       .filter((edit) => edit.revision > this.sharedRevision)
       .toSorted((left, right) => left.revision - right.revision);
     if (fresh.length === 0) return;
+    const workbenchNearby = this.interaction.hasWorkbenchNearby(this.player.position);
     this.sharedRevision = fresh[fresh.length - 1]!.revision;
     const changed = this.world.applyEdits(fresh);
     this.interaction.markBlocksDirty(changed);
+    if (workbenchNearby !== this.interaction.hasWorkbenchNearby(this.player.position)) this.publish();
   }
 
   setSharedTime(timeOfDay: number): void {
@@ -584,11 +591,23 @@ export class RuntimeCore {
     this.publish();
   }
 
+  moveInventorySlot(index: number): boolean {
+    if (
+      this.pendingWorldAction ||
+      (this.phase !== "playing" && this.phase !== "paused") ||
+      !this.inventory.swapSlots(this.selectedSlot, index)
+    ) {
+      return false;
+    }
+    this.publish();
+    return true;
+  }
+
   craft(item: ItemId): boolean {
     if (
       this.pendingWorldAction ||
       (this.phase !== "playing" && this.phase !== "paused") ||
-      !this.inventory.craft(item)
+      !this.inventory.craft(item, this.interaction.hasWorkbenchNearby(this.player.position))
     ) return false;
     this.effects.push("craft");
     this.setMessage(`${itemLabel(item)} 제작 완료`);
@@ -611,6 +630,7 @@ export class RuntimeCore {
       },
       timeOfDay: this.timeOfDay,
       savedAt,
+      harvestedDecorations: [...this.interaction.harvestedDecorations].toSorted(),
     };
   }
 
@@ -1081,6 +1101,10 @@ export class GameRuntime {
 
   selectSlot(index: number): void {
     if (!this.disposed) this.core.selectSlot(index);
+  }
+
+  moveInventorySlot(index: number): boolean {
+    return !this.disposed && this.core.moveInventorySlot(index);
   }
 
   craft(item: ItemId): boolean {

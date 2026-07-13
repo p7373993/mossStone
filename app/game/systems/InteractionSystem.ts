@@ -18,6 +18,7 @@ const BLOCK_HARDNESS: Readonly<Record<BlockId, number>> = Object.freeze({
   [BLOCK.AMBER_ORE]: 2,
   [BLOCK.SAND]: 0.4,
   [BLOCK.WORKBENCH]: 1.2,
+  [BLOCK.AMBER_LAMP]: 0.8,
 });
 
 const BLOCK_ITEMS: Readonly<Record<BlockId, ItemId | null>> = Object.freeze({
@@ -30,6 +31,7 @@ const BLOCK_ITEMS: Readonly<Record<BlockId, ItemId | null>> = Object.freeze({
   [BLOCK.AMBER_ORE]: "amber",
   [BLOCK.SAND]: "sand",
   [BLOCK.WORKBENCH]: "workbench",
+  [BLOCK.AMBER_LAMP]: "amber_lamp",
 });
 
 const PLACEABLE_BLOCKS: Readonly<Partial<Record<ItemId, BlockId>>> = Object.freeze({
@@ -40,6 +42,7 @@ const PLACEABLE_BLOCKS: Readonly<Partial<Record<ItemId, BlockId>>> = Object.free
   leaves: BLOCK.LEAVES,
   sand: BLOCK.SAND,
   workbench: BLOCK.WORKBENCH,
+  amber_lamp: BLOCK.AMBER_LAMP,
 });
 
 export type VoxelHit = {
@@ -117,6 +120,12 @@ function toolSpeed(item: ItemId | undefined, block: BlockId): number {
   if ((block === BLOCK.STONE || block === BLOCK.AMBER_ORE) && item === "stone_pick") return 4;
   if ((block === BLOCK.LOG || block === BLOCK.LEAVES || block === BLOCK.WORKBENCH) && item === "stone_axe") return 4;
   return 1;
+}
+
+function canDropBlock(block: BlockId, tool: ItemId | undefined): boolean {
+  if (block === BLOCK.STONE) return tool === "wood_pick" || tool === "stone_pick";
+  if (block === BLOCK.AMBER_ORE) return tool === "stone_pick";
+  return true;
 }
 
 export function raycastVoxel(
@@ -214,8 +223,10 @@ export class InteractionSystem {
   constructor(
     private readonly world: World,
     private readonly inventory: InventorySystem,
+    harvestedDecorations: Iterable<string> = [],
   ) {
     this.decorations = world.decorations();
+    for (const key of harvestedDecorations) this.harvestedDecorations.add(key);
   }
 
   get breakProgress(): number {
@@ -242,8 +253,8 @@ export class InteractionSystem {
     this.breakingElapsed += dt * toolSpeed(selected?.item, block);
     if (this.breakingElapsed + EPSILON < BLOCK_HARDNESS[block]) return false;
 
-    const item = BLOCK_ITEMS[block];
-    if (!item || !this.inventory.add(item)) return false;
+    const item = canDropBlock(block, selected?.item) ? BLOCK_ITEMS[block] : null;
+    if (item && !this.inventory.add(item)) return false;
     this.world.setBlock(position.x, position.y, position.z, BLOCK.AIR);
     if (selected && (selected.item === "wood_pick" || selected.item === "stone_pick" || selected.item === "stone_axe")) {
       this.inventory.damageTool(selectedSlot);
@@ -343,6 +354,23 @@ export class InteractionSystem {
 
   isDecorationHarvested(key: string): boolean {
     return this.harvestedDecorations.has(key);
+  }
+
+  hasWorkbenchNearby(playerFeet: Vec3): boolean {
+    if (!finiteVector(playerFeet)) return false;
+    const origin = {
+      x: Math.floor(playerFeet.x),
+      y: Math.floor(playerFeet.y),
+      z: Math.floor(playerFeet.z),
+    };
+    for (let x = origin.x - 3; x <= origin.x + 3; x += 1) {
+      for (let y = origin.y - 3; y <= origin.y + 3; y += 1) {
+        for (let z = origin.z - 3; z <= origin.z + 3; z += 1) {
+          if (this.world.getBlock(x, y, z) === BLOCK.WORKBENCH) return true;
+        }
+      }
+    }
+    return false;
   }
 
   consumeDirtyChunks(): Array<{ x: number; z: number }> {

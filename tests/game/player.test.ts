@@ -202,6 +202,36 @@ test("breaking waits for hardness, applies pick and axe speeds, awards items, an
   assert.equal(axeInventory.count("log"), 1);
 });
 
+test("stone and amber break with wrong tools but only award gated resources", () => {
+  const bareWorld = World.empty(8, 8, 8);
+  bareWorld.setBlock(1, 1, 1, BLOCK.STONE);
+  const bareInventory = new InventorySystem();
+  const bare = new InteractionSystem(bareWorld, bareInventory);
+  assert.equal(bare.breakBlock({ x: 1, y: 1, z: 1 }, 1.5, 0), true);
+  assert.equal(bareWorld.getBlock(1, 1, 1), BLOCK.AIR);
+  assert.equal(bareInventory.count("stone"), 0);
+
+  const woodWorld = World.empty(8, 8, 8);
+  woodWorld.setBlock(2, 1, 1, BLOCK.STONE);
+  woodWorld.setBlock(3, 1, 1, BLOCK.AMBER_ORE);
+  const woodInventory = new InventorySystem();
+  woodInventory.add("wood_pick", 1, 5);
+  const wood = new InteractionSystem(woodWorld, woodInventory);
+  assert.equal(wood.breakBlock({ x: 2, y: 1, z: 1 }, 0.75, 0), true);
+  assert.equal(woodInventory.count("stone"), 1);
+  assert.equal(wood.breakBlock({ x: 3, y: 1, z: 1 }, 1, 0), true);
+  assert.equal(woodWorld.getBlock(3, 1, 1), BLOCK.AIR);
+  assert.equal(woodInventory.count("amber"), 0);
+
+  const stoneWorld = World.empty(8, 8, 8);
+  stoneWorld.setBlock(4, 1, 1, BLOCK.AMBER_ORE);
+  const stoneInventory = new InventorySystem();
+  stoneInventory.add("stone_pick", 1, 5);
+  const stone = new InteractionSystem(stoneWorld, stoneInventory);
+  assert.equal(stone.breakBlock({ x: 4, y: 1, z: 1 }, 0.5, 0), true);
+  assert.equal(stoneInventory.count("amber"), 1);
+});
+
 test("batch dirty marking deduplicates shared edits across chunk boundaries", () => {
   const world = World.empty(32, 4, 4);
   const interaction = new InteractionSystem(world, new InventorySystem());
@@ -318,6 +348,26 @@ test("placement consumes the selected block and rejects a cell intersecting the 
   assert.equal(inventory.count("stone"), 1);
 });
 
+test("amber lamps are placeable solid blocks and can be recovered", () => {
+  const world = World.empty(8, 8, 8);
+  world.setBlock(2, 0, 2, BLOCK.DIRT);
+  const inventory = new InventorySystem();
+  inventory.add("amber_lamp", 1);
+  const interaction = new InteractionSystem(world, inventory);
+
+  assert.equal(interaction.placeBlock({
+    block: { x: 2, y: 0, z: 2 },
+    normal: { x: 0, y: 1, z: 0 },
+    distance: 1,
+  }, 0, { x: 5, y: 1, z: 5 }), true);
+  assert.equal(world.getBlock(2, 1, 2), BLOCK.AMBER_LAMP);
+  assert.equal(inventory.count("amber_lamp"), 0);
+
+  assert.equal(interaction.breakBlock({ x: 2, y: 1, z: 2 }, 100, 0), true);
+  assert.equal(world.getBlock(2, 1, 2), BLOCK.AIR);
+  assert.equal(inventory.count("amber_lamp"), 1);
+});
+
 test("redberry decoration harvesting selects within reach and cannot duplicate food", () => {
   const world = new World(4137);
   const decoration = world.decorations()[0];
@@ -335,6 +385,21 @@ test("redberry decoration harvesting selects within reach and cannot duplicate f
   assert.equal(interaction.isDecorationHarvested(decoration.key), true);
   assert.equal(interaction.harvestDecoration(candidate), false);
   assert.equal(inventory.count("redberry"), 2);
+});
+
+test("interaction restores harvested decoration keys without sharing caller state", () => {
+  const world = new World(4137);
+  const key = world.decorations()[0]?.key;
+  assert.ok(key);
+  const restored = [key];
+  const interaction = new InteractionSystem(world, new InventorySystem(), restored);
+
+  restored.length = 0;
+  assert.equal(interaction.isDecorationHarvested(key), true);
+  assert.equal(interaction.decorationCandidate(
+    { x: world.decorations()[0]!.position.x, y: world.decorations()[0]!.position.y, z: world.decorations()[0]!.position.z - 2 },
+    { x: 0, y: 0, z: 1 },
+  ), null);
 });
 
 test("redberry decoration harvesting rejects a decoration beyond the six-block reach", () => {

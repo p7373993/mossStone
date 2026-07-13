@@ -28,7 +28,7 @@ function validSave() {
 }
 
 test("accepts schema v1 and returns a deep clone", () => {
-  const input = validSave();
+  const input = { ...validSave(), harvestedDecorations: ["redberry:1:2:3"] };
   const parsed = parseGameSave(input);
 
   assert.deepEqual(parsed, input);
@@ -38,16 +38,37 @@ test("accepts schema v1 and returns a deep clone", () => {
   assert.notEqual(parsed.player.position, input.player.position);
   assert.notEqual(parsed.player.inventory, input.player.inventory);
   assert.notEqual(parsed.player.inventory[0], input.player.inventory[0]);
+  assert.notEqual(parsed.harvestedDecorations, input.harvestedDecorations);
 
   parsed.edits[0].x = 9;
   parsed.player.position.x = 9;
   const parsedTool = parsed.player.inventory[0];
   assert.ok(parsedTool);
   parsedTool.durability = 1;
+  parsed.harvestedDecorations?.push("redberry:4:5:6");
 
   assert.equal(input.edits[0].x, 1);
   assert.equal(input.player.position.x, 1.5);
   assert.equal(input.player.inventory[0]?.durability, 80);
+  assert.deepEqual(input.harvestedDecorations, ["redberry:1:2:3"]);
+});
+
+test("keeps older schema v1 saves shape-compatible when harvested keys are absent", () => {
+  const parsed = parseGameSave(validSave());
+
+  assert.equal(Object.hasOwn(parsed, "harvestedDecorations"), false);
+});
+
+test("validates bounded dense harvested decoration string arrays", () => {
+  const base = validSave();
+  const sparse: unknown[] = [];
+  sparse.length = 1;
+  const oversized = Array.from({ length: 4_097 }, (_, index) => `redberry:${index}:1:1`);
+
+  assert.throws(() => parseGameSave({ ...base, harvestedDecorations: "redberry:1:2:3" }));
+  assert.throws(() => parseGameSave({ ...base, harvestedDecorations: ["redberry:1:2:3", 4] }));
+  assert.throws(() => parseGameSave({ ...base, harvestedDecorations: sparse }));
+  assert.throws(() => parseGameSave({ ...base, harvestedDecorations: oversized }));
 });
 
 test("rejects non-record saves, unsupported versions, and unknown fields", () => {
@@ -142,6 +163,10 @@ test("accepts edit coordinates only inside the fixed world bounds", () => {
     parseGameSave({ ...base, edits: [{ x: 95, y: 47, z: 95, block: BLOCK.STONE }] }).edits,
     [{ x: 95, y: 47, z: 95, block: BLOCK.STONE }],
   );
+  assert.deepEqual(
+    parseGameSave({ ...base, edits: [{ x: 2, y: 3, z: 4, block: BLOCK.AMBER_LAMP }] }).edits,
+    [{ x: 2, y: 3, z: 4, block: BLOCK.AMBER_LAMP }],
+  );
 
   const invalidEdits = [
     { x: -1, y: 0, z: 0, block: BLOCK.STONE },
@@ -169,6 +194,18 @@ test("requires exactly 24 valid inventory slots", () => {
   for (const candidate of invalidInventories) {
     assert.throws(() => parseGameSave({ ...base, player: { ...base.player, inventory: candidate } }));
   }
+});
+
+test("accepts planks and sticks as stackable save inventory items", () => {
+  const base = validSave();
+  const inventory = Array.from({ length: 24 }, () => null) as Array<null | { item: string; count: number }>;
+  inventory[0] = { item: "planks", count: 64 };
+  inventory[23] = { item: "stick", count: 4 };
+
+  const parsed = parseGameSave({ ...base, player: { ...base.player, inventory } });
+
+  assert.deepEqual(parsed.player.inventory[0], { item: "planks", count: 64 });
+  assert.deepEqual(parsed.player.inventory[23], { item: "stick", count: 4 });
 });
 
 test("rejects sparse edit and inventory arrays", () => {

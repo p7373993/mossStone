@@ -700,7 +700,24 @@ summary:focus-visible,
 .hotbar-slot__count,
 .inventory-slot__count {
   right: 4px;
-  bottom: 4px;
+  bottom: 8px;
+}
+
+.item-durability {
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  left: 4px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(10, 14, 11, 0.8);
+}
+
+.item-durability > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #d36b48, var(--amber), #9bb47d);
 }
 
 .item-swatch {
@@ -727,13 +744,31 @@ summary:focus-visible,
   background: repeating-linear-gradient(90deg, #725439 0 4px, #9a7347 4px 6px);
 }
 
+.item-swatch[data-item="planks"] {
+  background:
+    linear-gradient(0deg, transparent 46%, #4f3828 47% 53%, transparent 54%),
+    repeating-linear-gradient(90deg, #a77b4d 0 7px, #c49a62 7px 10px);
+}
+
+.item-swatch[data-item="stick"] {
+  background:
+    linear-gradient(63deg, transparent 42%, #c49a62 43% 56%, transparent 57%),
+    var(--charcoal-deep);
+}
+
 .item-swatch[data-item="leaves"] {
   background: repeating-linear-gradient(45deg, #34452f 0 3px, #526b47 3px 7px);
 }
 
-.item-swatch[data-item="amber"],
-.item-swatch[data-item="amber_lamp"] {
+.item-swatch[data-item="amber"] {
   background: repeating-linear-gradient(135deg, #a85f28 0 4px, #e59a4a 4px 8px);
+}
+
+.item-swatch[data-item="amber_lamp"] {
+  background:
+    radial-gradient(circle, #ffd078 0 27%, #e28a35 29% 45%, transparent 47%),
+    linear-gradient(45deg, transparent 43%, #3b2b21 44% 55%, transparent 56%),
+    #18221b;
 }
 
 .item-swatch[data-item="sand"] {
@@ -746,12 +781,25 @@ summary:focus-visible,
     repeating-linear-gradient(0deg, #725439 0 6px, #9a7347 6px 8px);
 }
 
-.item-swatch[data-item="wood_pick"],
-.item-swatch[data-item="stone_pick"],
+.item-swatch[data-item="wood_pick"] {
+  background:
+    linear-gradient(45deg, transparent 40%, #c9a06b 41% 51%, transparent 52%),
+    linear-gradient(12deg, transparent 35%, #8b603d 36% 52%, transparent 53%),
+    #1d2b22;
+}
+
+.item-swatch[data-item="stone_pick"] {
+  background:
+    linear-gradient(45deg, transparent 40%, #c9a06b 41% 51%, transparent 52%),
+    linear-gradient(12deg, transparent 34%, #92988e 35% 53%, transparent 54%),
+    #1d2b22;
+}
+
 .item-swatch[data-item="stone_axe"] {
   background:
-    linear-gradient(45deg, transparent 39%, #d5c69b 40% 51%, transparent 52%),
-    var(--moss-dark);
+    linear-gradient(48deg, transparent 40%, #c9a06b 41% 50%, transparent 51%),
+    linear-gradient(110deg, transparent 32%, #737b74 33% 60%, transparent 61%),
+    #1d2b22;
 }
 
 .item-swatch[data-item="redberry"] {
@@ -840,12 +888,22 @@ summary:focus-visible,
 .inventory-slot {
   position: relative;
   display: grid;
+  width: 100%;
   aspect-ratio: 1;
   min-height: 48px;
   place-items: center;
+  padding: 0;
   border: 1px solid rgba(243, 234, 211, 0.42);
   border-radius: 2px;
   background: var(--charcoal-deep);
+  color: var(--cream);
+  font: inherit;
+  cursor: pointer;
+}
+
+.inventory-slot[aria-pressed="true"] {
+  border-color: var(--amber);
+  box-shadow: inset 0 0 0 1px var(--amber);
 }
 
 .inventory-slot .item-swatch {
@@ -888,6 +946,10 @@ summary:focus-visible,
   color: var(--sand);
   font-size: 11px;
   font-weight: 500;
+}
+
+.recipe-button__station[data-ready="true"] {
+  color: #b9d29c;
 }
 
 .touch-controls {

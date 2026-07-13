@@ -111,6 +111,34 @@ test("mining HUD exposes accessible progress and code-native reduced-motion debr
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.break-debris/);
 });
 
+test("inventory and crafting UI expose all slot moves, station state, recipe counts, and durability", async () => {
+  const [panel, hud, shell, css] = await Promise.all([
+    readFile(new URL("../app/components/InventoryPanel.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/GameHud.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(panel, /<button[\s\S]{0,180}className="inventory-slot"/);
+  assert.match(panel, /aria-pressed=\{selectedSlot === index\}/);
+  assert.match(panel, /onClick=\{\(\) => onMoveSlot\(index\)\}/);
+  assert.match(panel, /\{RECIPE_IDS\.length\} RECIPES/);
+  assert.doesNotMatch(panel, /5 RECIPES/);
+  assert.match(panel, /\.outputCount/);
+  assert.match(panel, /workbenchNearby/);
+  assert.match(panel, /손 제작/);
+  assert.match(panel, /작업대 필요/);
+  assert.match(panel, /item-durability/);
+  assert.match(hud, /item-durability/);
+  assert.match(shell, /selectedSlot=\{snapshot\.selectedSlot\}/);
+  assert.match(shell, /workbenchNearby=\{snapshot\.workbenchNearby\}/);
+  assert.match(shell, /onMoveSlot=\{\(index\) => runtimeRef\.current\?\.moveInventorySlot\(index\)\}/);
+  assert.match(css, /\.item-durability/);
+  for (const item of ["planks", "stick", "wood_pick", "stone_pick", "stone_axe", "amber_lamp"]) {
+    assert.match(css, new RegExp(`\\.item-swatch\\[data-item="${item}"\\]\\s*\\{`));
+  }
+});
+
 test("save failures use a persistent non-modal HUD warning", async () => {
   const [shell, hud] = await Promise.all([
     readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8"),
@@ -293,6 +321,8 @@ test("repository identity and handoff docs describe Moss and Stone", async () =>
   assert.match(readme, /^# MOSS & STONE/m);
   assert.match(readme, /## 조작법/);
   assert.match(readme, /## 주요 기능/);
+  assert.match(readme, /일곱 가지 제작법/);
+  assert.doesNotMatch(readme, /다섯 가지 제작법/);
   assert.match(readme, /npm run dev/);
   assert.match(readme, /기기.*로컬|로컬.*기기/);
   assert.match(readme, /오리지널 프로젝트/);

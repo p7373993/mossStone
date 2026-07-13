@@ -42,6 +42,18 @@ test("accepts the versioned join and sync request contracts", () => {
     pose: { x: 1.5, y: 2, z: 3.5, yaw: 0, pitch: 0 },
     actions: [action],
   }).ok, true);
+  assert.equal(parseSyncRequest({
+    protocol: 1,
+    seq: 3,
+    ackRevision: 0,
+    actions: [{ ...action, expectedBlock: 9, block: 0 }],
+  }).ok, true);
+  assert.equal(parseSyncRequest({
+    protocol: 1,
+    seq: 4,
+    ackRevision: 0,
+    actions: [{ ...action, kind: "place", expectedBlock: 0, block: 9 }],
+  }).ok, true);
 });
 
 test("rejects malformed and mismatched request envelopes", () => {

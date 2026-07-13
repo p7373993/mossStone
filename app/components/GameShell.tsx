@@ -58,6 +58,7 @@ const EMPTY_SNAPSHOT: RuntimeSnapshot = {
   selectedSlot: 0,
   hotbar: Array.from({ length: 8 }, () => null),
   inventory: Array.from({ length: 24 }, () => null),
+  workbenchNearby: false,
   timeOfDay: 0.25,
   message: null,
   breakProgress: 0,
@@ -89,7 +90,19 @@ export function chooseRuntimeRetryLaunch(
 }
 
 export function prepareSharedSave(save: GameSaveV1, seed: number, timeOfDay: number): GameSaveV1 {
-  return { ...save, seed, edits: [], timeOfDay };
+  return {
+    ...save,
+    seed,
+    edits: [],
+    timeOfDay,
+    ...(save.harvestedDecorations === undefined
+      ? {}
+      : {
+          harvestedDecorations: seed === save.seed
+            ? [...save.harvestedDecorations]
+            : [],
+        }),
+  };
 }
 
 export async function prepareNewSharedLaunch(
@@ -682,8 +695,11 @@ export function GameShell() {
       {inventoryOpen && !gameError ? (
         <InventoryPanel
           inventory={snapshot.inventory}
+          selectedSlot={snapshot.selectedSlot}
+          workbenchNearby={snapshot.workbenchNearby}
           onContinue={resumeRuntime}
           onCraft={(item) => runtimeRef.current?.craft(item as ItemId)}
+          onMoveSlot={(index) => runtimeRef.current?.moveInventorySlot(index)}
         />
       ) : null}
       {dead && !gameError ? <DeadPanel onRestart={resumeRuntime} /> : null}

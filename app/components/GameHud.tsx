@@ -24,7 +24,8 @@ function formatTime(timeOfDay: number): string {
 
 function slotLabel(slot: InventorySlot, index: number): string {
   if (!slot) return `${index + 1}번 슬롯, 비어 있음`;
-  return `${index + 1}번 슬롯, ${itemLabel(slot.item)} ${slot.count}개`;
+  const durability = slot.durability === undefined ? "" : `, 내구도 ${Math.ceil(slot.durability)}`;
+  return `${index + 1}번 슬롯, ${itemLabel(slot.item)} ${slot.count}개${durability}`;
 }
 
 function Meter({
@@ -151,6 +152,11 @@ export function GameHud({
                 <span className="item-swatch" data-item={slot?.item ?? "empty"} aria-hidden="true" />
                 {slot && slot.count > 1 ? (
                   <span className="hotbar-slot__count" aria-hidden="true">{slot.count}</span>
+                ) : null}
+                {slot?.durability !== undefined ? (
+                  <span className="item-durability" aria-hidden="true">
+                    <span style={{ width: `${Math.max(0, Math.min(100, slot.durability))}%` }} />
+                  </span>
                 ) : null}
               </button>
             </li>

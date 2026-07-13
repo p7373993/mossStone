@@ -5,16 +5,37 @@ const SUPPLY_STACK_SIZE = 64;
 const DEFAULT_TOOL_DURABILITY = 100;
 const TOOL_IDS: readonly ItemId[] = ["wood_pick", "stone_pick", "stone_axe"];
 
-type RecipeOutput = "workbench" | "wood_pick" | "stone_pick" | "stone_axe" | "amber_lamp";
+type RecipeOutput = "planks" | "stick" | "workbench" | "wood_pick" | "stone_pick" | "stone_axe" | "amber_lamp";
 type Ingredients = Readonly<Partial<Record<ItemId, number>>>;
 
+export type CraftingStation = "hand" | "workbench";
+export type Recipe = Readonly<{
+  ingredients: Ingredients;
+  outputCount: number;
+  station: CraftingStation;
+}>;
+
+function recipe(
+  ingredients: Partial<Record<ItemId, number>>,
+  outputCount: number,
+  station: CraftingStation,
+): Recipe {
+  return Object.freeze({
+    ingredients: Object.freeze(ingredients),
+    outputCount,
+    station,
+  });
+}
+
 export const RECIPES = Object.freeze({
-  workbench: Object.freeze({ log: 4 }),
-  wood_pick: Object.freeze({ log: 3 }),
-  stone_pick: Object.freeze({ stone: 3, log: 2 }),
-  stone_axe: Object.freeze({ stone: 3, log: 2 }),
-  amber_lamp: Object.freeze({ amber: 1, log: 1 }),
-}) satisfies Readonly<Record<RecipeOutput, Ingredients>>;
+  planks: recipe({ log: 1 }, 4, "hand"),
+  stick: recipe({ planks: 2 }, 4, "hand"),
+  workbench: recipe({ planks: 4 }, 1, "hand"),
+  wood_pick: recipe({ planks: 3, stick: 2 }, 1, "workbench"),
+  stone_pick: recipe({ stone: 3, stick: 2 }, 1, "workbench"),
+  stone_axe: recipe({ stone: 3, stick: 2 }, 1, "workbench"),
+  amber_lamp: recipe({ amber: 1, planks: 2 }, 1, "workbench"),
+}) satisfies Readonly<Record<RecipeOutput, Recipe>>;
 
 function isTool(item: ItemId): boolean {
   return TOOL_IDS.includes(item);
@@ -22,6 +43,13 @@ function isTool(item: ItemId): boolean {
 
 function cloneSlot(slot: InventorySlot): InventorySlot {
   return slot ? { ...slot } : null;
+}
+
+function sameSlot(first: InventorySlot, second: InventorySlot): boolean {
+  if (first === null || second === null) return first === second;
+  return first.item === second.item &&
+    first.count === second.count &&
+    first.durability === second.durability;
 }
 
 function isPositiveInteger(value: number): boolean {
@@ -85,18 +113,41 @@ export class InventorySystem {
     return this.slots.reduce((total, slot) => total + (slot?.item === item ? slot.count : 0), 0);
   }
 
-  craft(output: ItemId): boolean {
+  craft(output: ItemId, workbenchAvailable = false): boolean {
     if (!Object.hasOwn(RECIPES, output)) return false;
     const recipe = RECIPES[output as RecipeOutput];
-    const ingredients = Object.entries(recipe) as Array<[ItemId, number]>;
+    if (recipe.station === "workbench" && !workbenchAvailable) return false;
+    const ingredients = Object.entries(recipe.ingredients) as Array<[ItemId, number]>;
     if (ingredients.some(([item, count]) => this.count(item) < count)) return false;
 
     const before = this.snapshot();
     for (const [item, count] of ingredients) this.remove(item, count);
-    if (this.add(output)) return true;
+    if (this.add(output, recipe.outputCount)) return true;
 
     this.replaceSlots(before);
     return false;
+  }
+
+  swapSlots(first: number, second: number): boolean {
+    if (
+      !Number.isInteger(first) ||
+      !Number.isInteger(second) ||
+      first < 0 ||
+      second < 0 ||
+      first >= this.slots.length ||
+      second >= this.slots.length ||
+      first === second
+    ) {
+      return false;
+    }
+
+    if (sameSlot(this.slots[first], this.slots[second])) return false;
+
+    const firstSlot = cloneSlot(this.slots[first]);
+    const secondSlot = cloneSlot(this.slots[second]);
+    this.slots[first] = secondSlot;
+    this.slots[second] = firstSlot;
+    return true;
   }
 
   damageTool(slot: number, amount = 1): InventorySlot {

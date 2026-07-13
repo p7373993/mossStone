@@ -7,7 +7,7 @@ import {
 import { mulberry32 } from "../world/terrain";
 
 export const ATLAS_TILE_SIZE = 32;
-export const ATLAS_TILE_COUNT = 8;
+export const ATLAS_TILE_COUNT = 9;
 
 type TilePalette = {
   base: string;
@@ -24,6 +24,7 @@ const PALETTE: readonly TilePalette[] = [
   { base: "#5b5d54", dots: ["#d6953e", "#f1bb56", "#474b46"], strokes: ["#8c612c", "#e3a748"] },
   { base: "#b8a779", dots: ["#d1c18e", "#94865f", "#c8b684"], strokes: ["#8f8059", "#ded09c"] },
   { base: "#7b5a3b", dots: ["#9b7651", "#513b2c", "#c3904d"], strokes: ["#3f2e24", "#b18457"] },
+  { base: "#d89a36", dots: ["#ffd76a", "#f2b84c", "#39342f"], strokes: ["#514238", "#ffe184"] },
 ];
 
 function pixel(context: CanvasRenderingContext2D, color: string, x: number, y: number, size = 1): void {

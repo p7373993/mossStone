@@ -1,4 +1,5 @@
 import { WORLD } from "../config";
+import { ATLAS_TILE_COUNT } from "../rendering/textureAtlas";
 import { BLOCK } from "../types";
 import { blockDefinition } from "./blocks";
 import type { World } from "./World";
@@ -42,8 +43,8 @@ export function meshChunk(world: World, chunkX: number, chunkZ: number): MeshDat
         const block = world.getBlock(x, y, z);
         if (block === BLOCK.AIR) continue;
         const { tile } = blockDefinition(block);
-        const u0 = tile / 8;
-        const u1 = (tile + 1) / 8;
+        const u0 = tile / ATLAS_TILE_COUNT;
+        const u1 = (tile + 1) / ATLAS_TILE_COUNT;
 
         for (const face of FACES) {
           const [neighborX, neighborY, neighborZ] = face.neighbor;

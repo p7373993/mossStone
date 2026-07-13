@@ -82,6 +82,7 @@ test("continuing in the shared room keeps personal state but replaces local worl
     seed: 9,
     edits: [{ x: 1, y: 2, z: 3, block: 4 }],
     timeOfDay: 0.8,
+    harvestedDecorations: ["redberry:1:2:3"],
   });
 
   const shared = prepareSharedSave(local, 37, 0.25);
@@ -91,11 +92,24 @@ test("continuing in the shared room keeps personal state but replaces local worl
     seed: 37,
     edits: [],
     timeOfDay: 0.25,
+    harvestedDecorations: [],
   });
   assert.equal(shared.player, local.player);
   assert.deepEqual(local.edits, [{ x: 1, y: 2, z: 3, block: 4 }]);
   assert.equal(local.seed, 9);
   assert.equal(local.timeOfDay, 0.8);
+  assert.deepEqual(local.harvestedDecorations, ["redberry:1:2:3"]);
+});
+
+test("continuing with the same shared seed preserves harvested decoration keys", () => {
+  const local = savedGame({ harvestedDecorations: ["redberry:4:5:6"] });
+
+  const shared = prepareSharedSave(local, local.seed, 0.5);
+
+  assert.deepEqual(shared.harvestedDecorations, ["redberry:4:5:6"]);
+  assert.notEqual(shared.harvestedDecorations, local.harvestedDecorations);
+  shared.harvestedDecorations?.push("redberry:7:8:9");
+  assert.deepEqual(local.harvestedDecorations, ["redberry:4:5:6"]);
 });
 
 test("new shared launch captures the room seed before clearing the local save", async () => {
@@ -172,6 +186,50 @@ test("shared edits apply once per new revision and deduplicate affected chunks",
   }]);
   assert.notEqual(core.world.getBlock(2, 40, 1), BLOCK.LOG);
   assert.deepEqual(core.consumeDirtyChunks(), []);
+});
+
+test("shared workbench edits publish only when inclusive three-block proximity changes", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  core.player.position = { x: 20.75, y: 20.9, z: 20.25 };
+  let updates = 0;
+  core.subscribe(() => updates += 1);
+
+  assert.equal(core.getSnapshot().workbenchNearby, false);
+  core.applySharedEdits([{
+    x: 23,
+    y: 17,
+    z: 23,
+    block: BLOCK.WORKBENCH,
+    revision: 1,
+    updatedBy: "remote-one",
+    updatedAtMs: 100,
+  }]);
+  assert.equal(core.getSnapshot().workbenchNearby, true);
+  assert.equal(updates, 1);
+
+  core.applySharedEdits([{
+    x: 23,
+    y: 17,
+    z: 23,
+    block: BLOCK.AIR,
+    revision: 2,
+    updatedBy: "remote-one",
+    updatedAtMs: 101,
+  }]);
+  assert.equal(core.getSnapshot().workbenchNearby, false);
+  assert.equal(updates, 2);
+
+  core.applySharedEdits([{
+    x: 24,
+    y: 20,
+    z: 20,
+    block: BLOCK.WORKBENCH,
+    revision: 3,
+    updatedBy: "remote-one",
+    updatedAtMs: 102,
+  }]);
+  assert.equal(core.getSnapshot().workbenchNearby, false);
+  assert.equal(updates, 2);
 });
 
 test("shared time updates paused snapshots and multiplayer saves omit local edits", () => {
@@ -589,6 +647,52 @@ test("runtime snapshots expose all 24 inventory slots for the crafting panel", (
   assert.notEqual(snapshot.inventory, inventory);
 });
 
+test("runtime slot moves swap with the selected hotbar slot and publish only real changes", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  core.inventory.slots[0] = { item: "stone_pick", count: 1, durability: 37.5 };
+  core.inventory.slots[23] = { item: "planks", count: 41 };
+  let updates = 0;
+  core.subscribe(() => updates += 1);
+
+  assert.equal(core.moveInventorySlot(23), true);
+  assert.deepEqual(core.getSnapshot().inventory[0], { item: "planks", count: 41 });
+  assert.deepEqual(core.getSnapshot().inventory[23], { item: "stone_pick", count: 1, durability: 37.5 });
+  assert.equal(updates, 1);
+  assert.equal(core.moveInventorySlot(0), false);
+  assert.equal(core.moveInventorySlot(-1), false);
+  assert.equal(core.moveInventorySlot(24), false);
+  assert.equal(updates, 1);
+});
+
+test("pending optimistic actions block inventory slot moves", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "planks", count: 4 };
+  core.inventory.slots[23] = { item: "stick", count: 2 };
+  beginOptimisticBreak(core, actions);
+  const before = core.inventory.snapshot();
+  let updates = 0;
+  core.subscribe(() => updates += 1);
+
+  assert.equal(core.moveInventorySlot(23), false);
+  assert.deepEqual(core.inventory.snapshot(), before);
+  assert.equal(updates, 0);
+});
+
+test("runtime restores and clones harvested decoration keys in local saves", () => {
+  const key = "redberry:4:5:6";
+  const core = createRuntimeCore({ seed: 9, save: savedGame({ harvestedDecorations: [key] }) });
+
+  assert.equal(core.isDecorationHarvested(key), true);
+  const save = core.createSave(2);
+  assert.deepEqual(save.harvestedDecorations, [key]);
+  save.harvestedDecorations?.push("redberry:7:8:9");
+  assert.equal(core.isDecorationHarvested("redberry:7:8:9"), false);
+});
+
 test("pause freezes simulation and resume restarts it", () => {
   const core = createRuntimeCore({ seed: 9 });
   core.step(1 / 60);
@@ -813,7 +917,7 @@ test("teardown starts save and audio before synchronously releasing every resour
 
 test("the paused inventory can craft without advancing the world", () => {
   const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
-  inventory[0] = { item: "log", count: 4 };
+  inventory[0] = { item: "planks", count: 4 };
   const core = createRuntimeCore({
     seed: 9,
     save: savedGame({
@@ -827,6 +931,26 @@ test("the paused inventory can craft without advancing the world", () => {
   assert.equal(core.getSnapshot().timeOfDay, stopped);
   assert.deepEqual(core.getSnapshot().inventory[0], { item: "workbench", count: 1 });
   assert.equal(core.getSnapshot().message, `${itemLabel("workbench")} 제작 완료`);
+});
+
+test("runtime requires an inclusive nearby workbench for advanced recipes", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "stone", count: 3 };
+  inventory[1] = { item: "stick", count: 2 };
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({ player: { ...savedGame().player, inventory } }),
+  });
+  core.player.position = { x: 20.75, y: 20.9, z: 20.25 };
+
+  assert.equal(core.craft("stone_pick"), false);
+  assert.equal(core.inventory.count("stone"), 3);
+  assert.equal(core.inventory.count("stick"), 2);
+
+  core.world.setBlock(23, 17, 23, BLOCK.WORKBENCH);
+  assert.equal(core.getSnapshot().workbenchNearby, true);
+  assert.equal(core.craft("stone_pick"), true);
+  assert.equal(core.inventory.count("stone_pick"), 1);
 });
 
 test("time of day wraps into the normalized day range", () => {

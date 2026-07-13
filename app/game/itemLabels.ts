@@ -5,6 +5,8 @@ export const ITEM_LABELS: Readonly<Record<ItemId, string>> = Object.freeze({
   dirt: "흙",
   stone: "돌",
   log: "통나무",
+  planks: "널빤지",
+  stick: "막대기",
   leaves: "잎",
   amber: "호박석",
   sand: "모래",

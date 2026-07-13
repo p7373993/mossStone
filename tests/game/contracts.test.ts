@@ -16,5 +16,16 @@ test("locks the first-release game contract", () => {
   });
   assert.equal(Object.isFrozen(PLAYER_SAFETY), true);
   assert.deepEqual(SURVIVAL, { maxHealth: 10, maxHunger: 10, hungerSeconds: 45, starveSeconds: 6, hurtCooldown: 0.65 });
-  assert.deepEqual(BLOCK, { AIR: 0, GRASS: 1, DIRT: 2, STONE: 3, LOG: 4, LEAVES: 5, AMBER_ORE: 6, SAND: 7, WORKBENCH: 8 });
+  assert.deepEqual(BLOCK, {
+    AIR: 0,
+    GRASS: 1,
+    DIRT: 2,
+    STONE: 3,
+    LOG: 4,
+    LEAVES: 5,
+    AMBER_ORE: 6,
+    SAND: 7,
+    WORKBENCH: 8,
+    AMBER_LAMP: 9,
+  });
 });
