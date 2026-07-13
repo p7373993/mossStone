@@ -430,7 +430,7 @@ test("rejected optimistic break restores its canonical block and full inventory"
   assert.equal(actions.length, 1);
   assert.equal(actions[0]?.kind, "break");
   assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
-  assert.notDeepEqual(core.createSave(2).player.inventory, before);
+  assert.notDeepEqual(core.inventory.snapshot(), before);
 
   for (let frame = 0; frame < 90; frame += 1) core.step(1 / 60);
   assert.equal(actions.length, 1);
@@ -461,13 +461,70 @@ test("accepted optimistic action keeps the local mutation and reward", () => {
   core.setInput({ primary: true, lookDirection: { x: 0, y: 0, z: -1 } });
 
   for (let frame = 0; frame < 34; frame += 1) core.step(1 / 60);
-  const rewarded = core.createSave(1).player.inventory;
+  const rewarded = core.inventory.snapshot();
   assert.equal(actions.length, 1);
 
   core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId });
 
   assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
   assert.deepEqual(core.createSave(2).player.inventory, rewarded);
+});
+
+test("queued saves keep confirmed inventory during an optimistic break and use the reward after acceptance", async () => {
+  const actions: WorldAction[] = [];
+  const queued: GameSaveV1[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  const before = core.inventory.snapshot();
+  beginOptimisticBreak(core, actions);
+  const provisional = core.inventory.snapshot();
+  const runtime = {
+    core,
+    options: { multiplayerClient: {}, onSaveError: () => undefined },
+    saveChain: Promise.resolve(),
+    saveStore: {
+      save: async (save: GameSaveV1) => {
+        queued.push(save);
+      },
+    },
+  };
+  const queueSave = (GameRuntime.prototype as unknown as {
+    queueSave(this: typeof runtime): Promise<void>;
+  }).queueSave;
+
+  assert.notDeepEqual(provisional, before);
+  await queueSave.call(runtime);
+  assert.deepEqual(queued[0]?.player.inventory, before);
+
+  core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId });
+  await queueSave.call(runtime);
+  assert.deepEqual(queued[1]?.player.inventory, provisional);
+});
+
+test("createSave keeps confirmed inventory during an optimistic placement and follows current state after rejection", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "stone", count: 2 };
+  const before = core.inventory.snapshot();
+  const placement = beginOptimisticPlacement(core, actions);
+
+  assert.equal(core.inventory.count("stone"), 1);
+  assert.deepEqual(core.createSave(1).player.inventory, before);
+
+  core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    ...placement,
+    block: BLOCK.AIR,
+  });
+  assert.equal(core.inventory.remove("stone", 1), true);
+  assert.deepEqual(core.createSave(2).player.inventory, core.inventory.snapshot());
+  assert.equal(core.createSave(3).player.inventory[0]?.count, 1);
 });
 
 test("pending optimistic action blocks crafting so rejection cannot erase a later craft", () => {
@@ -580,6 +637,95 @@ test("creature drops flush after an optimistic action is accepted", () => {
 
   assert.equal(core.inventory.count("amber"), 1);
   assert.equal(core.inventory.count("dirt"), 1);
+});
+
+test("a deferred creature drop survives an accepted action while full and enters exactly once after space opens", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "stone", count: 2 };
+  for (let index = 1; index < core.inventory.slots.length; index += 1) {
+    core.inventory.slots[index] = { item: "log", count: 64 };
+  }
+  beginOptimisticPlacement(core, actions);
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return { playerDamage: 0, drops: [{ item: "amber", position: { ...core.player.position } }] };
+  };
+  core.setInput({ secondary: false });
+  core.step(1 / 60);
+
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId }), true);
+  assert.equal(core.inventory.count("amber"), 0);
+  core.consumeEffects();
+
+  core.inventory.slots[23] = null;
+  core.step(1 / 60);
+  core.step(1 / 60);
+
+  assert.equal(core.inventory.count("amber"), 1);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 1);
+});
+
+test("a deferred creature drop survives a rejected action while full and enters exactly once after space opens", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action: WorldAction) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "dirt", count: 63 };
+  for (let index = 1; index < core.inventory.slots.length; index += 1) {
+    core.inventory.slots[index] = { item: "log", count: 64 };
+  }
+  const target = beginOptimisticBreak(core, actions);
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return { playerDamage: 0, drops: [{ item: "amber", position: { ...core.player.position } }] };
+  };
+  core.setInput({ primary: false });
+  core.step(1 / 60);
+
+  assert.equal(core.resolveWorldAction({
+    accepted: false,
+    actionId: actions[0]!.actionId,
+    ...target,
+    block: BLOCK.DIRT,
+  }), true);
+  assert.equal(core.inventory.count("amber"), 0);
+  core.consumeEffects();
+
+  core.inventory.slots[23] = null;
+  core.step(1 / 60);
+  core.step(1 / 60);
+
+  assert.equal(core.inventory.count("amber"), 1);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 1);
+});
+
+test("an immediate creature drop rejected by a full inventory is not retried later", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  for (let index = 0; index < core.inventory.slots.length; index += 1) {
+    core.inventory.slots[index] = { item: "log", count: 64 };
+  }
+  let emitted = false;
+  core.creatures.tick = () => {
+    if (emitted) return { playerDamage: 0, drops: [] };
+    emitted = true;
+    return { playerDamage: 0, drops: [{ item: "amber", position: { ...core.player.position } }] };
+  };
+
+  core.step(1 / 60);
+  core.inventory.slots[23] = null;
+  core.step(1 / 60);
+
+  assert.equal(core.inventory.count("amber"), 0);
+  assert.equal(core.consumeEffects().filter((effect) => effect === "pickup").length, 0);
 });
 
 test("death abandons and rolls back a pending action before normal inventory drops", () => {

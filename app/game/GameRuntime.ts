@@ -674,6 +674,9 @@ export class RuntimeCore {
   }
 
   createSave(savedAt = Date.now(), includeEdits = true): GameSaveV1 {
+    const inventory = this.pendingWorldAction
+      ? this.pendingWorldAction.inventory.map((slot) => (slot ? { ...slot } : null))
+      : this.inventory.snapshot();
     return {
       schemaVersion: 1,
       seed: this.seed,
@@ -684,7 +687,7 @@ export class RuntimeCore {
         health: this.survival.health,
         hunger: this.survival.hunger,
         selectedSlot: this.selectedSlot,
-        inventory: this.inventory.snapshot(),
+        inventory,
       },
       timeOfDay: this.timeOfDay,
       savedAt,
@@ -762,6 +765,7 @@ export class RuntimeCore {
       this.handleDeath(deathCause ?? "danger");
       return;
     }
+    if (!this.pendingWorldAction && this.flushDeferredDrops()) this.publish();
     if (survivalEvent === "hurt" || survivalEvent === "starving") this.effects.push("hurt");
 
     if (this.messageSeconds > 0) {
@@ -929,11 +933,17 @@ export class RuntimeCore {
 
   private flushDeferredDrops(): boolean {
     let changed = false;
-    for (const item of this.deferredDrops.splice(0)) {
-      if (!this.inventory.add(item)) continue;
+    const remaining: ItemId[] = [];
+    for (const item of this.deferredDrops) {
+      if (!this.inventory.add(item)) {
+        remaining.push(item);
+        continue;
+      }
       changed = true;
       this.effects.push("pickup");
     }
+    this.deferredDrops.length = 0;
+    this.deferredDrops.push(...remaining);
     return changed;
   }
 
