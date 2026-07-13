@@ -368,6 +368,77 @@ test("stop ignores an in-flight join completion", async () => {
   assert.equal(clock.timers.size, 0);
 });
 
+test("start and repeated join share one pending join flight", async (context) => {
+  const clock = new FakeClock();
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let joinRequests = 0;
+  let resolveJoin!: (response: Response) => void;
+  const pendingJoinResponse = new Promise<Response>((resolve) => {
+    resolveJoin = resolve;
+  });
+  const joinedPlayer = {
+    ...joinResponse().players[0]!,
+    name: "joined-once",
+    stateSeq: 20,
+    updatedAtMs: 200_000,
+  };
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") {
+        joinRequests += 1;
+        if (joinRequests === 1) return pendingJoinResponse;
+        return jsonResponse(joinResponse({ revision: 99 }));
+      }
+      return jsonResponse(syncResponse({ revision: 11 }));
+    },
+  });
+
+  const firstJoin = client.join();
+  context.after(async () => {
+    resolveJoin(jsonResponse(joinResponse()));
+    await firstJoin;
+  });
+  const applications: SyncResponse[] = [];
+  client.start({
+    getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      applications.push(response);
+      return [];
+    },
+  });
+  const repeatedJoin = client.join();
+  await Promise.resolve();
+
+  assert.equal(joinRequests, 1);
+  assert.equal(clock.timers.size, 0);
+
+  resolveJoin(jsonResponse(joinResponse({
+    players: [joinedPlayer],
+    revision: 10,
+    serverTimeMs: 200_000,
+    leaseUntilMs: 220_000,
+  })));
+  await Promise.all([firstJoin, repeatedJoin]);
+
+  assert.equal(client.getSnapshot().revision, 10);
+  assert.equal(client.getSnapshot().serverTimeMs, 200_000);
+  assert.equal(client.getSnapshot().players[0]?.name, "joined-once");
+  assert.equal(applications.at(-1)?.revision, 10);
+  assert.equal(clock.timers.size, 1);
+
+  await clock.runNext();
+  const syncBody = JSON.parse(String(requests[1]?.init?.body)) as {
+    seq: number;
+    ackRevision: number;
+  };
+  assert.equal(syncBody.seq, 21);
+  assert.equal(syncBody.ackRevision, 10);
+  assert.equal(client.getSnapshot().revision, 11);
+});
+
 test("detach removes only the matching adapter while lease polling stays active", async () => {
   const clock = new FakeClock();
   const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
@@ -425,6 +496,208 @@ test("detaching a stale adapter preserves its active replacement", async () => {
 
   const body = JSON.parse(String(requests[1]?.init?.body)) as { pose?: unknown };
   assert.deepEqual(body.pose, replacement.getPose());
+});
+
+test("start replacement waits for the active sync flight before sending the next sequence", async (context) => {
+  const clock = new FakeClock();
+  const requests: Array<{ init?: RequestInit }> = [];
+  let resolveFirstSync!: (response: Response) => void;
+  const firstSyncResponse = new Promise<Response>((resolve) => {
+    resolveFirstSync = resolve;
+  });
+  const firstRemote = {
+    ...joinResponse().players[0]!,
+    name: "first-sync",
+    stateSeq: 5,
+    updatedAtMs: 122_000,
+  };
+  const secondRemote = {
+    ...firstRemote,
+    name: "second-sync",
+    stateSeq: 6,
+    updatedAtMs: 123_000,
+  };
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (_input, init) => {
+      requests.push({ init });
+      if (requests.length === 1) return jsonResponse(joinResponse({ revision: 1 }));
+      if (requests.length === 2) return firstSyncResponse;
+      return jsonResponse(syncResponse({
+        revision: 3,
+        serverTimeMs: 123_000,
+        leaseUntilMs: 143_000,
+        players: [secondRemote],
+      }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: () => [],
+  });
+
+  const firstFlight = clock.runNext();
+  context.after(async () => {
+    resolveFirstSync(jsonResponse(syncResponse()));
+    await firstFlight;
+  });
+  await Promise.resolve();
+  const replacementApplications: SyncResponse[] = [];
+  client.start({
+    getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0.5, pitch: -0.25 }),
+    applySync: (response) => {
+      replacementApplications.push(response);
+      return [];
+    },
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal(clock.timers.size, 0);
+
+  resolveFirstSync(jsonResponse(syncResponse({
+    revision: 2,
+    serverTimeMs: 122_000,
+    leaseUntilMs: 142_000,
+    players: [firstRemote],
+  })));
+  await firstFlight;
+
+  assert.equal(client.getSnapshot().revision, 2);
+  assert.equal(client.getSnapshot().serverTimeMs, 122_000);
+  assert.equal(client.getSnapshot().players[0]?.name, "first-sync");
+  assert.equal(replacementApplications.at(-1)?.revision, 2);
+  assert.equal(clock.timers.size, 1);
+
+  await clock.runNext();
+
+  const firstBody = JSON.parse(String(requests[1]?.init?.body)) as {
+    seq: number;
+    ackRevision: number;
+  };
+  const secondBody = JSON.parse(String(requests[2]?.init?.body)) as {
+    seq: number;
+    ackRevision: number;
+  };
+  assert.equal(firstBody.seq, 5);
+  assert.equal(firstBody.ackRevision, 1);
+  assert.equal(secondBody.seq, 6);
+  assert.equal(secondBody.ackRevision, 2);
+  assert.equal(client.getSnapshot().revision, 3);
+  assert.equal(client.getSnapshot().serverTimeMs, 123_000);
+  assert.equal(client.getSnapshot().players[0]?.name, "second-sync");
+});
+
+test("an old stopped flight cannot clear a newer abandoned-action tombstone", async (context) => {
+  const clock = new FakeClock();
+  const action: WorldAction = {
+    actionId: "00000000-0000-4000-8000-000000000014",
+    kind: "break",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 1,
+    block: 0,
+  };
+  const requests: Array<{ init?: RequestInit }> = [];
+  let resolveOldSync!: (response: Response) => void;
+  let resolveNewSync!: (response: Response) => void;
+  const oldSyncResponse = new Promise<Response>((resolve) => {
+    resolveOldSync = resolve;
+  });
+  const newSyncResponse = new Promise<Response>((resolve) => {
+    resolveNewSync = resolve;
+  });
+  const newJoinPlayer = {
+    ...joinResponse().players[0]!,
+    name: "new-generation",
+    stateSeq: 20,
+    updatedAtMs: 200_000,
+  };
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (_input, init) => {
+      requests.push({ init });
+      if (requests.length === 1) return jsonResponse(joinResponse({ revision: 1 }));
+      if (requests.length === 2) return oldSyncResponse;
+      if (requests.length === 3) return jsonResponse(joinResponse({
+        players: [newJoinPlayer],
+        revision: 10,
+        serverTimeMs: 200_000,
+        leaseUntilMs: 220_000,
+      }));
+      return newSyncResponse;
+    },
+  });
+  await client.join();
+  client.enqueueAction(action);
+  const oldFlight = clock.runNext();
+  await Promise.resolve();
+  client.abandonAction(action.actionId);
+  client.stop();
+
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
+    applySync: () => [],
+  });
+  client.enqueueAction(action);
+  const newFlight = clock.runNext();
+  context.after(async () => {
+    resolveOldSync(jsonResponse(syncResponse()));
+    resolveNewSync(jsonResponse(syncResponse()));
+    await Promise.all([oldFlight, newFlight]);
+  });
+  await Promise.resolve();
+  client.abandonAction(action.actionId);
+
+  const oldBody = JSON.parse(String(requests[1]?.init?.body)) as {
+    seq: number;
+    ackRevision: number;
+  };
+  const newBody = JSON.parse(String(requests[3]?.init?.body)) as {
+    seq: number;
+    ackRevision: number;
+  };
+  assert.equal(oldBody.seq, 5);
+  assert.equal(oldBody.ackRevision, 1);
+  assert.equal(newBody.seq, 21);
+  assert.equal(newBody.ackRevision, 10);
+
+  resolveOldSync(jsonResponse(syncResponse({
+    acceptedActionIds: [action.actionId],
+    revision: 2,
+    serverTimeMs: 122_000,
+  })));
+  await oldFlight;
+
+  assert.equal(client.getSnapshot().revision, 10);
+  assert.equal(client.getSnapshot().serverTimeMs, 200_000);
+  assert.equal(client.getSnapshot().players[0]?.name, "new-generation");
+
+  resolveNewSync(jsonResponse(syncResponse({
+    acceptedActionIds: [action.actionId],
+    players: [{ ...newJoinPlayer, name: "new-sync", stateSeq: 21 }],
+    revision: 11,
+    serverTimeMs: 201_250,
+    leaseUntilMs: 221_250,
+  })));
+  await newFlight;
+
+  const replayed: string[] = [];
+  client.start({
+    getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      replayed.push(...response.acceptedActionIds);
+      return [];
+    },
+  });
+  assert.deepEqual(replayed, []);
+  assert.equal(client.getSnapshot().revision, 11);
+  assert.equal(client.getSnapshot().serverTimeMs, 201_250);
+  assert.equal(client.getSnapshot().players[0]?.name, "new-sync");
 });
 
 test("completed action results received while detached replay until a new adapter acknowledges them", async () => {

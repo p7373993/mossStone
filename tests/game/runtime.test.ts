@@ -245,6 +245,61 @@ test("runtime adapter acknowledges only action results handled by its current co
   assert.deepEqual(handled, ["handled"]);
 });
 
+test("runtime adapter queues one dirty batch after shared edits and action resolution", () => {
+  const events: string[] = [];
+  const dirtyBatches: Array<Array<{ x: number; z: number }>> = [];
+  const runtime = {
+    disposed: false,
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: "self" } }),
+      },
+    },
+    core: {
+      applySharedEdits: () => events.push("shared-edits"),
+      consumeDirtyChunks: () => {
+        events.push("consume-dirty");
+        return [{ x: 1, z: 2 }];
+      },
+      resolveWorldAction: () => {
+        events.push("resolve-action");
+        return true;
+      },
+    },
+    chunks: {
+      queueDirty: (dirty: Array<{ x: number; z: number }>) => {
+        events.push("queue-dirty");
+        dirtyBatches.push(dirty);
+      },
+    },
+    remotePlayers: { update: () => events.push("remote-players") },
+  };
+  const response: SyncResponse = {
+    protocol: 1,
+    serverTimeMs: 1,
+    leaseUntilMs: 2,
+    players: [],
+    edits: [],
+    revision: 1,
+    acceptedActionIds: ["handled"],
+    rejectedActions: [],
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(this: typeof runtime, response: SyncResponse): readonly string[];
+  }).applyMultiplayerSync;
+
+  applyMultiplayerSync.call(runtime, response);
+
+  assert.deepEqual(dirtyBatches, [[{ x: 1, z: 2 }]]);
+  assert.deepEqual(events, [
+    "shared-edits",
+    "remote-players",
+    "resolve-action",
+    "consume-dirty",
+    "queue-dirty",
+  ]);
+});
+
 test("rejected optimistic break restores its canonical block and full inventory", () => {
   const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
   inventory[0] = { item: "stone_pick", count: 1, durability: 2 };

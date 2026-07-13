@@ -54,6 +54,12 @@ export type MultiplayerClientDependencies = {
   tokenStore?: MultiplayerTokenStore;
 };
 
+type RequestFlight = {
+  generation: number;
+  submittedActionIds: string[];
+  promise: Promise<void>;
+};
+
 const INITIAL_STATUS: MultiplayerStatus = {
   state: "connecting",
   active: 0,
@@ -317,10 +323,11 @@ export class MultiplayerClient {
   private readonly actions: WorldAction[] = [];
   private readonly acceptedActionIds = new Set<string>();
   private readonly rejectedActions = new Map<string, RejectedAction>();
-  private readonly inFlightActionIds = new Set<string>();
-  private readonly abandonedActionIds = new Set<string>();
+  private readonly inFlightActions = new Map<string, RequestFlight>();
+  private readonly abandonedActions = new Map<string, RequestFlight>();
   private snapshot: MultiplayerSnapshot = INITIAL_SNAPSHOT;
   private timer: unknown = null;
+  private requestFlight: RequestFlight | null = null;
   private adapter: MultiplayerAdapter | null = null;
   private token: string | null = null;
   private serverTimeOffsetMs: number | null = null;
@@ -384,8 +391,9 @@ export class MultiplayerClient {
     this.actions.length = 0;
     this.acceptedActionIds.clear();
     this.rejectedActions.clear();
-    this.inFlightActionIds.clear();
-    this.abandonedActionIds.clear();
+    this.inFlightActions.clear();
+    this.abandonedActions.clear();
+    this.requestFlight = null;
     this.clearTimer();
   }
 
@@ -401,7 +409,8 @@ export class MultiplayerClient {
     this.actions.push(...pending);
     this.acceptedActionIds.delete(actionId);
     this.rejectedActions.delete(actionId);
-    if (this.inFlightActionIds.has(actionId)) this.abandonedActionIds.add(actionId);
+    const flight = this.inFlightActions.get(actionId);
+    if (flight) this.abandonedActions.set(actionId, flight);
   }
 
   private activate(): void {
@@ -454,7 +463,23 @@ export class MultiplayerClient {
     }
   }
 
-  private async performJoin(generation: number): Promise<void> {
+  private performJoin(generation: number): Promise<void> {
+    const activeFlight = this.requestFlight;
+    if (activeFlight?.generation === generation) return activeFlight.promise;
+    const flight: RequestFlight = {
+      generation,
+      submittedActionIds: [],
+      promise: Promise.resolve(),
+    };
+    this.requestFlight = flight;
+    flight.promise = Promise.resolve().then(() => this.runJoin(flight));
+    return flight.promise;
+  }
+
+  private async runJoin(flight: RequestFlight): Promise<void> {
+    const { generation } = flight;
+    if (!this.isCurrent(generation)) return;
+    let nextPoll: { kind: "join" | "sync"; delay: number } | null = null;
     try {
       this.token ??= this.safeStoredToken();
       const response = await this.fetchImpl("/api/multiplayer/join", {
@@ -471,7 +496,7 @@ export class MultiplayerClient {
           ...this.snapshot,
           status: { state: "full", active: 10, maxPlayers: MULTIPLAYER.maxPlayers },
         });
-        this.scheduleJoin(MULTIPLAYER.retryMs, generation);
+        nextPoll = { kind: "join", delay: MULTIPLAYER.retryMs };
         return;
       }
       if (!response.ok) throw new Error(`Join failed with ${response.status}`);
@@ -502,26 +527,48 @@ export class MultiplayerClient {
         timeOfDay,
       });
       if (this.adapter) this.applyCurrentSnapshot(this.adapter);
-      this.scheduleSync(MULTIPLAYER.syncMs, generation);
+      nextPoll = { kind: "sync", delay: MULTIPLAYER.syncMs };
     } catch {
       if (!this.isCurrent(generation)) return;
       this.publishReconnecting();
-      this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+      nextPoll = { kind: "join", delay: MULTIPLAYER.syncMs };
+    } finally {
+      const ownsCurrentFlight = this.requestFlight === flight;
+      if (ownsCurrentFlight) this.requestFlight = null;
+      if (ownsCurrentFlight && this.isCurrent(generation) && nextPoll) {
+        if (nextPoll.kind === "sync") this.scheduleSync(nextPoll.delay, generation);
+        if (nextPoll.kind === "join") this.scheduleJoin(nextPoll.delay, generation);
+      }
     }
   }
 
-  private async performSync(generation: number): Promise<void> {
-    if (!this.token || !this.snapshot.room) {
-      await this.performJoin(generation);
-      return;
+  private performSync(generation: number): Promise<void> {
+    const activeFlight = this.requestFlight;
+    if (activeFlight?.generation === generation) return activeFlight.promise;
+    const room = this.snapshot.room;
+    if (!this.token || !room) {
+      return this.performJoin(generation);
     }
 
-    const submittedActionIds: string[] = [];
+    const flight: RequestFlight = {
+      generation,
+      submittedActionIds: [],
+      promise: Promise.resolve(),
+    };
+    this.requestFlight = flight;
+    flight.promise = Promise.resolve().then(() => this.runSync(flight, room));
+    return flight.promise;
+  }
+
+  private async runSync(flight: RequestFlight, room: SharedRoom): Promise<void> {
+    const { generation } = flight;
+    if (!this.isCurrent(generation)) return;
+    let nextPoll: "sync" | "join" | null = null;
     try {
       const queuedActions = this.actions.slice(0, MULTIPLAYER.maxActions).map(sanitizeAction);
       for (const action of queuedActions) {
-        submittedActionIds.push(action.actionId);
-        this.inFlightActionIds.add(action.actionId);
+        flight.submittedActionIds.push(action.actionId);
+        this.inFlightActions.set(action.actionId, flight);
       }
       const pose = this.adapter ? sanitizePose(this.adapter.getPose()) : undefined;
       const response = await this.fetchImpl("/api/multiplayer/sync", {
@@ -543,12 +590,11 @@ export class MultiplayerClient {
       const synced = parseSyncResponse(await response.json());
       if (!this.isCurrent(generation)) return;
 
-      this.recordActionResolutions(synced);
+      this.recordActionResolutions(synced, flight);
       this.removeCompletedActions(synced);
       if (this.adapter) this.applySync(this.adapter, synced);
       if (!this.isCurrent(generation)) return;
       this.mergeEdits(synced.edits);
-      const room = this.snapshot.room;
       const timeOfDay = this.captureSharedTime(room, synced.serverTimeMs);
       this.publish({
         ...this.snapshot,
@@ -564,15 +610,21 @@ export class MultiplayerClient {
         leaseUntilMs: synced.leaseUntilMs,
         timeOfDay,
       });
-      this.scheduleSync(MULTIPLAYER.syncMs, generation);
+      nextPoll = "sync";
     } catch {
       if (!this.isCurrent(generation)) return;
       this.publishReconnecting();
-      this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+      nextPoll = "join";
     } finally {
-      for (const actionId of submittedActionIds) {
-        this.inFlightActionIds.delete(actionId);
-        this.abandonedActionIds.delete(actionId);
+      for (const actionId of flight.submittedActionIds) {
+        if (this.inFlightActions.get(actionId) === flight) this.inFlightActions.delete(actionId);
+        if (this.abandonedActions.get(actionId) === flight) this.abandonedActions.delete(actionId);
+      }
+      const ownsCurrentFlight = this.requestFlight === flight;
+      if (ownsCurrentFlight) this.requestFlight = null;
+      if (ownsCurrentFlight && this.isCurrent(generation)) {
+        if (nextPoll === "sync") this.scheduleSync(MULTIPLAYER.syncMs, generation);
+        if (nextPoll === "join") this.scheduleJoin(MULTIPLAYER.syncMs, generation);
       }
     }
   }
@@ -607,14 +659,20 @@ export class MultiplayerClient {
     }
   }
 
-  private recordActionResolutions(response: SyncResponse): void {
+  private recordActionResolutions(response: SyncResponse, flight: RequestFlight): void {
     for (const actionId of response.acceptedActionIds) {
-      if (this.abandonedActionIds.delete(actionId)) continue;
+      if (this.abandonedActions.get(actionId) === flight) {
+        this.abandonedActions.delete(actionId);
+        continue;
+      }
       this.rejectedActions.delete(actionId);
       this.acceptedActionIds.add(actionId);
     }
     for (const rejected of response.rejectedActions) {
-      if (this.abandonedActionIds.delete(rejected.actionId)) continue;
+      if (this.abandonedActions.get(rejected.actionId) === flight) {
+        this.abandonedActions.delete(rejected.actionId);
+        continue;
+      }
       this.acceptedActionIds.delete(rejected.actionId);
       this.rejectedActions.set(rejected.actionId, rejected);
     }
@@ -663,10 +721,12 @@ export class MultiplayerClient {
   }
 
   private scheduleJoin(delay: number, generation: number): void {
+    if (this.requestFlight?.generation === generation) return;
     this.schedule(delay, generation, () => this.performJoin(generation));
   }
 
   private scheduleSync(delay: number, generation: number): void {
+    if (this.requestFlight?.generation === generation) return;
     this.schedule(delay, generation, () => this.performSync(generation));
   }
 

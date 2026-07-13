@@ -1154,7 +1154,6 @@ export class GameRuntime {
       this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
     }
     this.core.applySharedEdits(response.edits);
-    this.chunks.queueDirty(this.core.consumeDirtyChunks());
     this.remotePlayers.update(
       response.players,
       multiplayer?.self?.id ?? null,
