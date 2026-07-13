@@ -143,6 +143,21 @@ function parseRemotePlayer(value: unknown): RemotePlayer {
   };
 }
 
+function parsePlayers(value: unknown): RemotePlayer[] {
+  if (!Array.isArray(value) || value.length > MULTIPLAYER.maxPlayers) {
+    throw new TypeError("Invalid remote players");
+  }
+  const players = value.map(parseRemotePlayer);
+  const ids = new Set<string>();
+  const slots = new Set<number>();
+  for (const player of players) {
+    if (ids.has(player.id) || slots.has(player.slot)) throw new TypeError("Duplicate remote player");
+    ids.add(player.id);
+    slots.add(player.slot);
+  }
+  return players;
+}
+
 function parseWorldEdit(value: unknown): WorldEdit {
   if (!isRecord(value)) throw new TypeError("Invalid world edit");
   if (
@@ -200,7 +215,7 @@ function parseJoinResponse(value: unknown): JoinResponse {
     (value.self.slot as number) < 1 ||
     (value.self.slot as number) > MULTIPLAYER.maxPlayers ||
     typeof value.self.token !== "string" ||
-    value.self.token.length === 0
+    !isSessionToken(value.self.token)
   ) {
     throw new TypeError("Invalid multiplayer identity");
   }
@@ -223,7 +238,7 @@ function parseJoinResponse(value: unknown): JoinResponse {
       maxPlayers: MULTIPLAYER.maxPlayers,
     },
     self: { id: value.self.id, slot: value.self.slot as number, token: value.self.token },
-    players: value.players.map(parseRemotePlayer),
+    players: parsePlayers(value.players),
     edits: value.edits.map(parseWorldEdit),
     revision: value.revision,
     serverTimeMs: value.serverTimeMs,
@@ -253,7 +268,7 @@ function parseSyncResponse(value: unknown): SyncResponse {
     protocol: MULTIPLAYER.protocol,
     serverTimeMs: value.serverTimeMs,
     leaseUntilMs: value.leaseUntilMs,
-    players: value.players.map(parseRemotePlayer),
+    players: parsePlayers(value.players),
     edits: value.edits.map(parseWorldEdit),
     revision: value.revision,
     acceptedActionIds: value.acceptedActionIds as string[],
@@ -502,6 +517,7 @@ export class MultiplayerClient {
       if (!this.isCurrent(generation)) return;
 
       this.adapter?.applySync(synced);
+      if (!this.isCurrent(generation)) return;
       const completed = new Set([
         ...synced.acceptedActionIds,
         ...synced.rejectedActions.map((action) => action.actionId),
@@ -585,22 +601,33 @@ export class MultiplayerClient {
   private schedule(delay: number, generation: number, task: () => Promise<void>): void {
     if (!this.isCurrent(generation)) return;
     this.clearTimer();
-    this.timer = this.clock.setTimeout(async () => {
-      this.timer = null;
-      if (!this.isCurrent(generation)) return;
-      try {
-        await task();
-      } catch {
+    if (!this.isCurrent(generation)) return;
+    try {
+      this.timer = this.clock.setTimeout(async () => {
+        this.timer = null;
         if (!this.isCurrent(generation)) return;
-        this.publishReconnecting();
-        this.scheduleJoin(MULTIPLAYER.syncMs, generation);
-      }
-    }, delay);
+        try {
+          await task();
+        } catch {
+          if (!this.isCurrent(generation)) return;
+          this.publishReconnecting();
+          this.scheduleJoin(MULTIPLAYER.syncMs, generation);
+        }
+      }, delay);
+    } catch {
+      this.timer = null;
+      if (this.isCurrent(generation)) this.publishReconnecting();
+    }
   }
 
   private clearTimer(): void {
     if (this.timer === null) return;
-    this.clock.clearTimeout(this.timer);
+    const timer = this.timer;
     this.timer = null;
+    try {
+      this.clock.clearTimeout(timer);
+    } catch {
+      if (!this.stopped) this.publishReconnecting();
+    }
   }
 }

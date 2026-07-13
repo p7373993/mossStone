@@ -13,12 +13,16 @@ import {
   type WorldAction,
 } from "../../app/game/multiplayer/contracts";
 
+const SESSION_TOKEN = "A".repeat(43);
+
 class FakeClock implements MultiplayerClock {
   nowValue = 121_000;
   nowCalls = 0;
   nextId = 1;
   readonly timers = new Map<number, { callback: () => void | Promise<void>; delay: number }>();
   readonly cleared: number[] = [];
+  throwOnSet = false;
+  throwOnClear = false;
 
   now = (): number => {
     this.nowCalls += 1;
@@ -26,12 +30,14 @@ class FakeClock implements MultiplayerClock {
   };
 
   setTimeout = (callback: () => void | Promise<void>, delay: number): number => {
+    if (this.throwOnSet) throw new Error("setTimeout failed");
     const id = this.nextId++;
     this.timers.set(id, { callback, delay });
     return id;
   };
 
   clearTimeout = (id: unknown): void => {
+    if (this.throwOnClear) throw new Error("clearTimeout failed");
     if (typeof id !== "number") return;
     this.cleared.push(id);
     this.timers.delete(id);
@@ -74,7 +80,7 @@ function joinResponse(overrides: Partial<JoinResponse> = {}): JoinResponse {
   return {
     protocol: 1,
     room: { id: "main", seed: 37, epochMs: 1_000, maxPlayers: 10 },
-    self: { id: "self", slot: 1, token: "server-token" },
+    self: { id: "self", slot: 1, token: SESSION_TOKEN },
     players: [{
       id: "self",
       slot: 1,
@@ -130,7 +136,7 @@ test("join publishes the canonical shared room and persists only the server toke
   assert.equal(snapshot.room?.seed, 37);
   assert.equal(snapshot.timeOfDay, 0.25);
   assert.ok(clock.nowCalls > 0);
-  assert.equal(tokenStore.value, "server-token");
+  assert.equal(tokenStore.value, SESSION_TOKEN);
   assert.equal(requests[0]?.input, "/api/multiplayer/join");
   assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), { protocol: 1 });
   assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
@@ -207,6 +213,119 @@ test("malformed nested response data is contained as reconnecting", async () => 
   await assert.doesNotReject(client.join());
 
   assert.equal(client.getSnapshot().status.state, "reconnecting");
+});
+
+test("join rejects a malformed server session token", async () => {
+  const client = new MultiplayerClient({
+    clock: new FakeClock(),
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse({
+      self: { id: "self", slot: 1, token: "server-token" },
+    })),
+  });
+
+  await assert.doesNotReject(client.join());
+
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+});
+
+test("join rejects oversized and duplicate player collections", async () => {
+  const base = joinResponse().players[0];
+  assert.ok(base);
+  const malformedCollections = [
+    Array.from({ length: 11 }, (_, index) => ({
+      ...base,
+      id: `player-${index}`,
+      slot: (index % 10) + 1,
+    })),
+    [base, { ...base, id: "other-player" }],
+    [base, { ...base, slot: 2 }],
+  ];
+
+  for (const players of malformedCollections) {
+    const client = new MultiplayerClient({
+      clock: new FakeClock(),
+      tokenStore: new FakeTokenStore(),
+      fetch: async () => jsonResponse(joinResponse({ players })),
+    });
+    await assert.doesNotReject(client.join());
+    assert.equal(client.getSnapshot().status.state, "reconnecting");
+  }
+});
+
+test("sync rejects oversized and duplicate player collections", async () => {
+  const base = joinResponse().players[0];
+  assert.ok(base);
+  const malformedCollections = [
+    Array.from({ length: 11 }, (_, index) => ({
+      ...base,
+      id: `player-${index}`,
+      slot: (index % 10) + 1,
+    })),
+    [base, { ...base, id: "other-player" }],
+    [base, { ...base, slot: 2 }],
+  ];
+
+  for (const players of malformedCollections) {
+    const clock = new FakeClock();
+    let requests = 0;
+    const client = new MultiplayerClient({
+      clock,
+      tokenStore: new FakeTokenStore(),
+      fetch: async () => jsonResponse(requests++ === 0 ? joinResponse() : syncResponse({ players })),
+    });
+    await client.join();
+    await assert.doesNotReject(clock.runNext());
+    assert.equal(client.getSnapshot().status.state, "reconnecting");
+  }
+});
+
+test("throwing setTimeout never rejects join and publishes reconnecting", async () => {
+  const clock = new FakeClock();
+  clock.throwOnSet = true;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse()),
+  });
+
+  await assert.doesNotReject(client.join());
+
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+});
+
+test("throwing setTimeout never escapes a polling callback", async () => {
+  const clock = new FakeClock();
+  let requests = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(requests++ === 0 ? joinResponse() : syncResponse()),
+  });
+  await client.join();
+  clock.throwOnSet = true;
+
+  await assert.doesNotReject(clock.runNext());
+
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+});
+
+test("throwing clearTimeout never escapes start or stop", async () => {
+  const clock = new FakeClock();
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse()),
+  });
+  await client.join();
+  clock.throwOnClear = true;
+
+  assert.doesNotThrow(() => client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => undefined,
+  }));
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.doesNotThrow(() => client.stop());
 });
 
 test("stop clears an already scheduled poll", async () => {
@@ -286,7 +405,7 @@ test("sync sends only the canonical protocol fields and contains timer callback 
 
   const syncRequest = requests[1];
   assert.equal(syncRequest?.input, "/api/multiplayer/sync");
-  assert.equal(new Headers(syncRequest?.init?.headers).get("authorization"), "Bearer server-token");
+  assert.equal(new Headers(syncRequest?.init?.headers).get("authorization"), `Bearer ${SESSION_TOKEN}`);
   const body = JSON.parse(String(syncRequest?.init?.body)) as Record<string, unknown>;
   assert.equal(JSON.stringify(body).includes("roomId"), false);
   assert.deepEqual(Object.keys(body).sort(), ["ackRevision", "actions", "pose", "protocol", "seq"]);
@@ -294,6 +413,44 @@ test("sync sends only the canonical protocol fields and contains timer callback 
   assert.equal(body.ackRevision, 0);
   assert.equal(body.seq, 5);
   assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
+});
+
+test("an adapter stop during sync prevents late publication and scheduling", async () => {
+  const clock = new FakeClock();
+  let requests = 0;
+  const secondPlayer = {
+    ...joinResponse().players[0],
+    id: "second-player",
+    slot: 2,
+  };
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(
+      requests++ === 0
+        ? joinResponse()
+        : syncResponse({ players: [...joinResponse().players, secondPlayer] }),
+    ),
+  });
+  await client.join();
+  const before = client.getSnapshot();
+  let publications = 0;
+  let applications = 0;
+  client.subscribe(() => publications += 1);
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => {
+      applications += 1;
+      if (applications === 2) client.stop();
+    },
+  });
+
+  await assert.doesNotReject(clock.runNext());
+
+  assert.equal(applications, 2);
+  assert.equal(client.getSnapshot(), before);
+  assert.equal(publications, 0);
+  assert.equal(clock.timers.size, 0);
 });
 
 test("network status labels stay exact", () => {
