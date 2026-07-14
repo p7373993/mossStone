@@ -645,6 +645,39 @@ function combatReadinessReason(
   return null;
 }
 
+function nearestCombatTarget(
+  attacker: SlotRow,
+  players: readonly SlotRow[],
+  now: number,
+): { player: SlotRow; distance: number } | null {
+  let nearest: { player: SlotRow; distance: number } | null = null;
+  for (const player of players) {
+    if (
+      player.player_id === attacker.player_id ||
+      player.lease_until_ms <= now ||
+      player.pvp_enabled !== 1 ||
+      player.combat_pose_trusted !== 1 ||
+      Math.hypot(
+        player.x - attacker.x,
+        player.y - attacker.y,
+        player.z - attacker.z,
+      ) > MULTIPLAYER.combatRange
+    ) {
+      continue;
+    }
+    const distance = combatCapsuleIntersection(attacker, player);
+    if (distance === null) continue;
+    if (
+      nearest === null ||
+      distance < nearest.distance ||
+      (distance === nearest.distance && player.player_id < nearest.player.player_id)
+    ) {
+      nearest = { player, distance };
+    }
+  }
+  return nearest;
+}
+
 async function processCombatAction(
   db: D1Database,
   attacker: SlotRow,
@@ -663,8 +696,10 @@ async function processCombatAction(
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
-      FROM room_slots WHERE room_id = ? AND player_id = ? LIMIT 1
-    `).bind(MULTIPLAYER.roomId, action.targetPlayerId),
+      FROM room_slots
+      WHERE room_id = ? AND player_id IS NOT NULL
+      ORDER BY player_id
+    `).bind(MULTIPLAYER.roomId),
   ]);
   const existing = resultRows<CombatEventRow>(lookup[0])[0];
   const isCurrentRetry = action.attackSeq === attacker.attack_seq &&
@@ -679,11 +714,15 @@ async function processCombatAction(
     return { accepted: false, reason: "NOT_READY" };
   }
   if (existing) return { accepted: false, reason: "NOT_READY" };
-  const target = resultRows<SlotRow>(lookup[1])[0];
+  const players = resultRows<SlotRow>(lookup[1]);
+  const target = players.find((player) => player.player_id === action.targetPlayerId);
   const rejection = combatReadinessReason(attacker, target, action.targetPlayerId, now);
   if (rejection) return { accepted: false, reason: rejection };
-  const targetDistance = combatCapsuleIntersection(attacker, target!);
-  if (targetDistance === null || !await hasCombatLineOfSight(db, terrain, attacker, targetDistance)) {
+  const nearest = nearestCombatTarget(attacker, players, now);
+  if (nearest?.player.player_id !== action.targetPlayerId) {
+    return { accepted: false, reason: "NOT_AIMED" };
+  }
+  if (!await hasCombatLineOfSight(db, terrain, attacker, nearest.distance)) {
     return { accepted: false, reason: "NOT_AIMED" };
   }
 

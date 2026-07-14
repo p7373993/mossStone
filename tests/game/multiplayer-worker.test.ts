@@ -630,6 +630,73 @@ test("combat aim includes pitch instead of accepting a horizontal yaw match", { 
   assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
 });
 
+test("combat cannot target a farther player through the nearest opted-in capsule", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const front = (await join(db)).body;
+  const back = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 10, yaw: 0, pitch: 0 },
+  });
+  await sync(db, front.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 8.5, yaw: Math.PI, pitch: 0 },
+  });
+  await sync(db, back.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 7, yaw: Math.PI, pitch: 0 },
+  });
+  await trustCombatPose(db, attacker.self.id, front.self.id, back.self.id);
+
+  const actionId = "13232323-1323-4323-8323-132323231323";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: back.self.id, attackSeq: 1 }],
+  });
+
+  assert.deepEqual(result.body.acceptedCombatActionIds, []);
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+  const state = await db.prepare(`
+    SELECT player_id, hurt_seq FROM room_slots WHERE player_id IN (?, ?) ORDER BY player_id
+  `).bind(front.self.id, back.self.id).all<{ player_id: string; hurt_seq: number }>();
+  assert.deepEqual(state.results.map((row) => row.hurt_seq), [0, 0]);
+});
+
+test("combat breaks equal-distance capsule ties by player id", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const first = (await join(db)).body;
+  const second = (await join(db)).body;
+  const [lowerId, higherId] = [first.self.id, second.self.id].sort();
+  const higher = first.self.id === higherId ? first : second;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 12, y: 35, z: 12, yaw: 0, pitch: 0 },
+  });
+  for (const player of [first, second]) {
+    await sync(db, player.self.token, {
+      seq: 1, ackRevision: 0, pvpEnabled: true,
+      pose: { x: 12, y: 35, z: 10, yaw: Math.PI, pitch: 0 },
+    });
+  }
+  await trustCombatPose(db, attacker.self.id, first.self.id, second.self.id);
+
+  const actionId = "13434343-1343-4343-8343-134343431343";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: higher.self.id, attackSeq: 1 }],
+  });
+
+  assert.ok(lowerId < higherId);
+  assert.deepEqual(result.body.acceptedCombatActionIds, []);
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+});
+
 test("combat line of sight uses canonical D1 block edits", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const attacker = (await join(db)).body;
