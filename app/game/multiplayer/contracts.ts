@@ -2,7 +2,7 @@ import { WORLD } from "../config";
 import { BLOCK, type BlockId } from "../types";
 
 export const MULTIPLAYER = Object.freeze({
-  protocol: 1,
+  protocol: 2,
   roomId: "main",
   maxPlayers: 10,
   leaseMs: 20_000,
@@ -11,6 +11,11 @@ export const MULTIPLAYER = Object.freeze({
   maxActions: 1,
   actionDedupeMs: 300_000,
   maxWorldEdits: 4_096,
+  combatRange: 3.2,
+  combatDamage: 2,
+  combatCooldownMs: 750,
+  combatEventTtlMs: 300_000,
+  maxCombatActions: 1,
 });
 
 export type PlayerPose = {
@@ -31,6 +36,11 @@ export type WorldAction = {
   block: BlockId;
 };
 
+export type CombatAction = {
+  actionId: string;
+  targetPlayerId: string;
+};
+
 export type RemotePlayer = {
   id: string;
   slot: number;
@@ -38,6 +48,9 @@ export type RemotePlayer = {
   color: string;
   pose: PlayerPose;
   stateSeq: number;
+  pvpEnabled: boolean;
+  attackSeq: number;
+  hurtSeq: number;
   updatedAtMs: number;
 };
 
@@ -51,6 +64,14 @@ export type WorldEdit = {
   updatedAtMs: number;
 };
 
+export type CombatEvent = {
+  revision: number;
+  actionId: string;
+  attackerPlayerId: string;
+  damage: 2;
+  createdAtMs: number;
+};
+
 export type SharedRoom = {
   id: "main";
   seed: number;
@@ -59,12 +80,12 @@ export type SharedRoom = {
 };
 
 export type JoinRequest = {
-  protocol: 1;
+  protocol: 2;
   sessionToken?: string;
 };
 
 export type JoinResponse = {
-  protocol: 1;
+  protocol: 2;
   room: SharedRoom;
   self: { id: string; slot: number; token: string };
   players: RemotePlayer[];
@@ -77,11 +98,14 @@ export type JoinResponse = {
 };
 
 export type SyncRequest = {
-  protocol: 1;
+  protocol: 2;
   seq: number;
   ackRevision: number;
+  combatAckRevision: number;
+  pvpEnabled: boolean;
   pose?: PlayerPose;
   actions?: WorldAction[];
+  combatActions?: CombatAction[];
 };
 
 export type RejectedAction = {
@@ -93,8 +117,13 @@ export type RejectedAction = {
   reason?: "BLOCK_MISMATCH" | "WORLD_EDIT_LIMIT";
 };
 
+export type RejectedCombatAction = {
+  actionId: string;
+  reason: "NOT_READY" | "OUT_OF_RANGE" | "NOT_AIMED" | "COOLDOWN" | "TARGET_GONE";
+};
+
 export type SyncResponse = {
-  protocol: 1;
+  protocol: 2;
   serverTimeMs: number;
   leaseUntilMs: number;
   players: RemotePlayer[];
@@ -102,6 +131,9 @@ export type SyncResponse = {
   revision: number;
   acceptedActionIds: string[];
   rejectedActions: RejectedAction[];
+  combatEvents: CombatEvent[];
+  acceptedCombatActionIds: string[];
+  rejectedCombatActions: RejectedCombatAction[];
 };
 
 export type MultiplayerStatus =
@@ -115,9 +147,19 @@ export type ValidationResult<T> =
   | { ok: false; error: string };
 
 const JOIN_KEYS = new Set(["protocol", "sessionToken"]);
-const SYNC_KEYS = new Set(["protocol", "seq", "ackRevision", "pose", "actions"]);
+const SYNC_KEYS = new Set([
+  "protocol",
+  "seq",
+  "ackRevision",
+  "combatAckRevision",
+  "pvpEnabled",
+  "pose",
+  "actions",
+  "combatActions",
+]);
 const POSE_KEYS = new Set(["x", "y", "z", "yaw", "pitch"]);
 const ACTION_KEYS = new Set(["actionId", "kind", "x", "y", "z", "expectedBlock", "block"]);
+const COMBAT_ACTION_KEYS = new Set(["actionId", "targetPlayerId"]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const BLOCK_IDS = new Set<number>(Object.values(BLOCK));
@@ -231,11 +273,28 @@ function parseWorldAction(value: unknown): ValidationResult<WorldAction> {
   };
 }
 
+function parseCombatAction(value: unknown): ValidationResult<CombatAction> {
+  if (!isRecord(value) || !hasOnlyKeys(value, COMBAT_ACTION_KEYS)) return invalid("INVALID_COMBAT_ACTION");
+  if (typeof value.actionId !== "string" || !UUID_PATTERN.test(value.actionId)) {
+    return invalid("INVALID_COMBAT_ACTION_ID");
+  }
+  if (typeof value.targetPlayerId !== "string" || !UUID_PATTERN.test(value.targetPlayerId)) {
+    return invalid("INVALID_TARGET_PLAYER_ID");
+  }
+
+  return {
+    ok: true,
+    value: { actionId: value.actionId, targetPlayerId: value.targetPlayerId },
+  };
+}
+
 export function parseSyncRequest(value: unknown): ValidationResult<SyncRequest> {
   if (!isRecord(value) || !hasOnlyKeys(value, SYNC_KEYS)) return invalid("INVALID_BODY");
   if (value.protocol !== MULTIPLAYER.protocol) return invalid("PROTOCOL_MISMATCH");
   if (!isNonNegativeInteger(value.seq)) return invalid("INVALID_SEQUENCE");
   if (!isNonNegativeInteger(value.ackRevision)) return invalid("INVALID_REVISION");
+  if (!isNonNegativeInteger(value.combatAckRevision)) return invalid("INVALID_COMBAT_REVISION");
+  if (typeof value.pvpEnabled !== "boolean") return invalid("INVALID_PVP_STATE");
 
   let pose: PlayerPose | undefined;
   if (value.pose !== undefined) {
@@ -260,14 +319,36 @@ export function parseSyncRequest(value: unknown): ValidationResult<SyncRequest> 
     }
   }
 
+  let combatActions: CombatAction[] | undefined;
+  if (value.combatActions !== undefined) {
+    if (!Array.isArray(value.combatActions) || value.combatActions.length > MULTIPLAYER.maxCombatActions) {
+      return invalid("INVALID_COMBAT_ACTIONS");
+    }
+    combatActions = [];
+    const actionIds = new Set<string>();
+    const targetPlayerIds = new Set<string>();
+    for (const candidate of value.combatActions) {
+      const parsedAction = parseCombatAction(candidate);
+      if (!parsedAction.ok) return parsedAction;
+      if (actionIds.has(parsedAction.value.actionId)) return invalid("DUPLICATE_COMBAT_ACTION_ID");
+      if (targetPlayerIds.has(parsedAction.value.targetPlayerId)) return invalid("DUPLICATE_TARGET_PLAYER_ID");
+      actionIds.add(parsedAction.value.actionId);
+      targetPlayerIds.add(parsedAction.value.targetPlayerId);
+      combatActions.push(parsedAction.value);
+    }
+  }
+
   return {
     ok: true,
     value: {
       protocol: MULTIPLAYER.protocol,
       seq: value.seq,
       ackRevision: value.ackRevision,
+      combatAckRevision: value.combatAckRevision,
+      pvpEnabled: value.pvpEnabled,
       ...(pose === undefined ? {} : { pose }),
       ...(actions === undefined ? {} : { actions }),
+      ...(combatActions === undefined ? {} : { combatActions }),
     },
   };
 }

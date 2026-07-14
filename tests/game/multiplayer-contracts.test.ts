@@ -10,10 +10,15 @@ import {
   parseSyncRequest,
   type WorldAction,
 } from "../../app/game/multiplayer/contracts";
-import { roomSlots, rooms, worldBlocks, worldEvents } from "../../db/schema";
+import * as databaseSchema from "../../db/schema";
+
+const { roomSlots, rooms, worldBlocks, worldEvents } = databaseSchema;
+
+const VALID_UUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const TARGET_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 const action: WorldAction = {
-  actionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  actionId: VALID_UUID,
   kind: "break",
   x: 1,
   y: 2,
@@ -22,7 +27,24 @@ const action: WorldAction = {
   block: 0,
 };
 
+const combatAction = {
+  actionId: VALID_UUID,
+  targetPlayerId: TARGET_UUID,
+};
+
+function syncRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    protocol: 2,
+    seq: 0,
+    ackRevision: 0,
+    combatAckRevision: 0,
+    pvpEnabled: false,
+    ...overrides,
+  };
+}
+
 test("locks the shared-room multiplayer constants", () => {
+  assert.equal(MULTIPLAYER.protocol, 2);
   assert.equal(MULTIPLAYER.roomId, "main");
   assert.equal(MULTIPLAYER.maxPlayers, 10);
   assert.equal(MULTIPLAYER.leaseMs, 20_000);
@@ -31,31 +53,54 @@ test("locks the shared-room multiplayer constants", () => {
   assert.equal(MULTIPLAYER.maxActions, 1);
   assert.equal(MULTIPLAYER.actionDedupeMs, 300_000);
   assert.equal(MULTIPLAYER.maxWorldEdits, 4_096);
+  assert.equal(MULTIPLAYER.combatRange, 3.2);
+  assert.equal(MULTIPLAYER.combatDamage, 2);
+  assert.equal(MULTIPLAYER.combatCooldownMs, 750);
+  assert.equal(MULTIPLAYER.combatEventTtlMs, 300_000);
+  assert.equal(MULTIPLAYER.maxCombatActions, 1);
   assert.equal(Object.isFrozen(MULTIPLAYER), true);
 });
 
 test("accepts the versioned join and sync request contracts", () => {
-  assert.equal(parseJoinRequest({ protocol: 1 }).ok, true);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 2, ackRevision: 0, actions: [] }).ok, true);
-  assert.equal(parseSyncRequest({
-    protocol: 1,
+  assert.equal(parseJoinRequest({ protocol: 2 }).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({ seq: 2, actions: [], combatActions: [] })).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({
     seq: 2,
     ackRevision: 0,
     pose: { x: 1.5, y: 2, z: 3.5, yaw: 0, pitch: 0 },
     actions: [action],
-  }).ok, true);
-  assert.equal(parseSyncRequest({
-    protocol: 1,
+  })).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({
     seq: 3,
     ackRevision: 0,
     actions: [{ ...action, expectedBlock: 9, block: 0 }],
-  }).ok, true);
-  assert.equal(parseSyncRequest({
-    protocol: 1,
+  })).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({
     seq: 4,
     ackRevision: 0,
     actions: [{ ...action, kind: "place", expectedBlock: 0, block: 9 }],
-  }).ok, true);
+  })).ok, true);
+});
+
+test("accepts the strict protocol 2 combat request contract", () => {
+  assert.deepEqual(parseSyncRequest({
+    protocol: 2,
+    seq: 4,
+    ackRevision: 3,
+    combatAckRevision: 7,
+    pvpEnabled: true,
+    combatActions: [combatAction],
+  }), {
+    ok: true,
+    value: {
+      protocol: 2,
+      seq: 4,
+      ackRevision: 3,
+      combatAckRevision: 7,
+      pvpEnabled: true,
+      combatActions: [combatAction],
+    },
+  });
 });
 
 test("rejects malformed and mismatched request envelopes", () => {
@@ -64,13 +109,40 @@ test("rejects malformed and mismatched request envelopes", () => {
     assert.equal(parseSyncRequest(body).ok, false);
   }
 
-  assert.equal(parseJoinRequest({ protocol: 2 }).ok, false);
-  assert.equal(parseJoinRequest({ protocol: 1, sessionToken: "not-a-token" }).ok, false);
+  assert.equal(parseJoinRequest({ protocol: 1 }).ok, false);
+  assert.equal(parseJoinRequest({ protocol: 2, sessionToken: "not-a-token" }).ok, false);
+  assert.equal(parseSyncRequest({ protocol: 1 }).ok, false);
   assert.equal(parseSyncRequest({ protocol: 2, seq: 2, ackRevision: 0 }).ok, false);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: -1, ackRevision: 0 }).ok, false);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 1.5, ackRevision: 0 }).ok, false);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 1, ackRevision: -1 }).ok, false);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 1, ackRevision: 0.5 }).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ seq: -1 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ seq: 1.5 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ ackRevision: -1 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ ackRevision: 0.5 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ combatAckRevision: -1 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ combatAckRevision: 0.5 })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ pvpEnabled: "true" })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({ unknown: true })).ok, false);
+});
+
+test("rejects malformed, duplicate and excessive combat actions", () => {
+  const invalidCombatActions = [
+    { ...combatAction, actionId: "not-a-uuid" },
+    { ...combatAction, targetPlayerId: "not-a-player-id" },
+    { ...combatAction, unknown: true },
+  ];
+
+  for (const invalidCombatAction of invalidCombatActions) {
+    assert.equal(parseSyncRequest(syncRequest({ combatActions: [invalidCombatAction] })).ok, false);
+  }
+
+  assert.equal(parseSyncRequest(syncRequest({
+    combatActions: [combatAction, combatAction],
+  })).ok, false);
+  assert.equal(parseSyncRequest(syncRequest({
+    combatActions: [
+      combatAction,
+      { actionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", targetPlayerId: TARGET_UUID },
+    ],
+  })).ok, false);
 });
 
 test("rejects non-finite, out-of-world and out-of-angle poses", () => {
@@ -87,12 +159,11 @@ test("rejects non-finite, out-of-world and out-of-angle poses", () => {
 });
 
 test("rejects invalid or excessive world actions", () => {
-  assert.equal(parseSyncRequest({
-    protocol: 1,
+  assert.equal(parseSyncRequest(syncRequest({
     seq: 0,
     ackRevision: 0,
     actions: [action, { ...action, actionId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }],
-  }).ok, false);
+  })).ok, false);
 
   const invalidActions = [
     { ...action, actionId: "not-a-uuid" },
@@ -104,12 +175,11 @@ test("rejects invalid or excessive world actions", () => {
   ];
 
   for (const invalidAction of invalidActions) {
-    assert.equal(parseSyncRequest({
-      protocol: 1,
+    assert.equal(parseSyncRequest(syncRequest({
       seq: 0,
       ackRevision: 0,
       actions: [invalidAction],
-    }).ok, false);
+    })).ok, false);
   }
 });
 
@@ -121,8 +191,8 @@ test("enforces authoritative break and place action shapes", () => {
     expectedBlock: 0 as const,
     block: 9 as const,
   };
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 1, ackRevision: 0, actions: [action] }).ok, true);
-  assert.equal(parseSyncRequest({ protocol: 1, seq: 2, ackRevision: 0, actions: [validPlace] }).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({ seq: 1, actions: [action] })).ok, true);
+  assert.equal(parseSyncRequest(syncRequest({ seq: 2, actions: [validPlace] })).ok, true);
 
   const forgedActions = [
     { ...action, block: 2 },
@@ -132,23 +202,28 @@ test("enforces authoritative break and place action shapes", () => {
     { ...validPlace, block: 0 },
   ];
   for (const forged of forgedActions) {
-    const parsed = parseSyncRequest({ protocol: 1, seq: 3, ackRevision: 0, actions: [forged] });
+    const parsed = parseSyncRequest(syncRequest({ seq: 3, actions: [forged] }));
     assert.deepEqual(parsed, { ok: false, error: "INVALID_ACTION_SHAPE" });
   }
 });
 
-test("defines the four D1 shared-room tables and required indexes", () => {
-  const configs = [rooms, roomSlots, worldEvents, worldBlocks].map(getTableConfig);
-  assert.deepEqual(configs.map((config) => config.name), ["rooms", "room_slots", "world_events", "world_blocks"]);
+test("defines the five D1 shared-room tables and required indexes", () => {
+  assert.equal("combatEvents" in databaseSchema, true);
+  const combatEvents = databaseSchema.combatEvents;
+  const configs = [rooms, roomSlots, worldEvents, worldBlocks, combatEvents].map(getTableConfig);
+  assert.deepEqual(configs.map((config) => config.name), ["rooms", "room_slots", "world_events", "world_blocks", "combat_events"]);
   assert.deepEqual(configs.map((config) => config.columns.map((column) => column.name)), [
     ["id", "seed", "epoch_ms", "max_players"],
-    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "ack_revision", "lease_until_ms", "updated_at_ms"],
+    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "ack_revision", "pvp_enabled", "combat_ack_revision", "last_attack_at_ms", "last_attack_action_id", "attack_seq", "hurt_seq", "lease_until_ms", "updated_at_ms"],
     ["revision", "action_id", "room_id", "player_id", "token_hash", "x", "y", "z", "previous_block", "block", "created_at_ms"],
     ["room_id", "x", "y", "z", "block", "revision", "updated_by", "updated_at_ms"],
+    ["revision", "action_id", "room_id", "attacker_player_id", "target_player_id", "damage", "created_at_ms"],
   ]);
 
   const indexNames = configs.flatMap((config) => config.indexes.map((index) => index.config.name));
   assert.deepEqual(indexNames.sort(), [
+    "combat_events_room_created_at_idx",
+    "combat_events_target_revision_idx",
     "room_slots_token_hash_unique",
     "world_blocks_room_revision_idx",
     "world_events_action_id_unique",
@@ -158,6 +233,9 @@ test("defines the four D1 shared-room tables and required indexes", () => {
   assert.equal(getTableConfig(roomSlots).checks.length, 1);
   assert.equal(getTableConfig(roomSlots).primaryKeys.length, 1);
   assert.equal(getTableConfig(worldBlocks).primaryKeys.length, 1);
+  assert.equal(getTableConfig(combatEvents).checks.length, 1);
+  assert.equal(getTableConfig(combatEvents).foreignKeys.length, 1);
+  assert.equal(getTableConfig(combatEvents).columns.find((column) => column.name === "action_id")?.isUnique, true);
 });
 
 test("binds D1 hosting and seeds the canonical room migration", () => {
@@ -179,6 +257,17 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
   assert.match(migrationSql, /ALTER TABLE `world_events` ADD `token_hash` text/);
   assert.match(migrationSql, /UPDATE `world_events` SET `token_hash` =\s*\(\s*SELECT `token_hash` FROM `room_slots`/);
   assert.match(migrationSql, /CREATE INDEX `world_events_room_created_at_idx` ON `world_events` \(`room_id`,`created_at_ms`\)/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `pvp_enabled` integer DEFAULT false NOT NULL/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `last_attack_action_id` text/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `attack_seq` integer DEFAULT 0 NOT NULL/);
+  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `hurt_seq` integer DEFAULT 0 NOT NULL/);
+  assert.match(migrationSql, /CREATE TABLE `combat_events`/);
+  assert.match(migrationSql, /CONSTRAINT "combat_events_damage_check" CHECK\("combat_events"\."damage" = 2\)/);
+  assert.match(migrationSql, /CREATE UNIQUE INDEX `combat_events_action_id_unique` ON `combat_events` \(`action_id`\)/);
+  assert.match(migrationSql, /CREATE INDEX `combat_events_target_revision_idx` ON `combat_events` \(`target_player_id`,`revision`\)/);
+  assert.match(migrationSql, /CREATE INDEX `combat_events_room_created_at_idx` ON `combat_events` \(`room_id`,`created_at_ms`\)/);
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }

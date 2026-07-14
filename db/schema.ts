@@ -32,6 +32,12 @@ export const roomSlots = sqliteTable("room_slots", {
   pitch: real("pitch").notNull().default(0),
   stateSeq: integer("state_seq").notNull().default(0),
   ackRevision: integer("ack_revision").notNull().default(0),
+  pvpEnabled: integer("pvp_enabled", { mode: "boolean" }).notNull().default(false),
+  combatAckRevision: integer("combat_ack_revision").notNull().default(0),
+  lastAttackAtMs: integer("last_attack_at_ms").notNull().default(0),
+  lastAttackActionId: text("last_attack_action_id"),
+  attackSeq: integer("attack_seq").notNull().default(0),
+  hurtSeq: integer("hurt_seq").notNull().default(0),
   leaseUntilMs: integer("lease_until_ms").notNull().default(0),
   updatedAtMs: integer("updated_at_ms").notNull().default(0),
 }, (table) => [
@@ -55,6 +61,20 @@ export const worldEvents = sqliteTable("world_events", {
 }, (table) => [
   uniqueIndex("world_events_action_id_unique").on(table.actionId),
   index("world_events_room_created_at_idx").on(table.roomId, table.createdAtMs),
+]);
+
+export const combatEvents = sqliteTable("combat_events", {
+  revision: integer("revision").primaryKey({ autoIncrement: true }),
+  actionId: text("action_id").notNull().unique(),
+  roomId: text("room_id").notNull().references(() => rooms.id, { onDelete: "cascade" }),
+  attackerPlayerId: text("attacker_player_id").notNull(),
+  targetPlayerId: text("target_player_id").notNull(),
+  damage: integer("damage").notNull(),
+  createdAtMs: integer("created_at_ms").notNull(),
+}, (table) => [
+  index("combat_events_target_revision_idx").on(table.targetPlayerId, table.revision),
+  index("combat_events_room_created_at_idx").on(table.roomId, table.createdAtMs),
+  check("combat_events_damage_check", sql`${table.damage} = 2`),
 ]);
 
 export const worldBlocks = sqliteTable("world_blocks", {

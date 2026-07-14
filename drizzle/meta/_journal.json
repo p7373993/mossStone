@@ -22,6 +22,13 @@
       "when": 1783933244764,
       "tag": "0002_bored_mister_sinister",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1784004145953,
+      "tag": "0003_combat_stance",
+      "breakpoints": true
     }
   ]
 }
