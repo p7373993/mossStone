@@ -26,6 +26,14 @@ function normalized(value: Vec3): Vec3 | null {
   return { x: scaled.x / length, y: scaled.y / length, z: scaled.z / length };
 }
 
+function withinCombatRange(from: Vec3, to: Vec3): boolean {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dz = to.z - from.z;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return false;
+  return Math.hypot(dx, dy, dz) <= MULTIPLAYER.combatRange;
+}
+
 function insideCapsule(origin: Vec3, center: Vec3): boolean {
   const minimumY = center.y - CAPSULE_SEGMENT_HALF_HEIGHT;
   const maximumY = center.y + CAPSULE_SEGMENT_HALF_HEIGHT;
@@ -101,8 +109,9 @@ export function findPvpRayCandidate(
   origin: Vec3,
   direction: Vec3,
   occlusionDistance: number | null,
+  selfFeet: Vec3,
 ): PvpRayCandidate | null {
-  if (!finiteVector(origin)) return null;
+  if (!finiteVector(origin) || !finiteVector(selfFeet)) return null;
   if (
     occlusionDistance !== null &&
     (typeof occlusionDistance !== "number" || Number.isNaN(occlusionDistance) || occlusionDistance < 0)
@@ -119,7 +128,8 @@ export function findPvpRayCandidate(
       player.id === selfId ||
       player.pvpEnabled !== true ||
       !player.pose ||
-      !finiteVector(player.pose)
+      !finiteVector(player.pose) ||
+      !withinCombatRange(selfFeet, player.pose)
     ) {
       continue;
     }
@@ -130,7 +140,7 @@ export function findPvpRayCandidate(
       z: player.pose.z,
     };
     const distance = capsuleIntersection(origin, ray, center);
-    if (distance === null || distance > MULTIPLAYER.combatRange + INTERSECTION_EPSILON) continue;
+    if (distance === null) continue;
     if (
       nearest === null ||
       distance < nearest.distance ||

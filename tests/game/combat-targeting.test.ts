@@ -1,16 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  findPvpRayCandidate,
+  findPvpRayCandidate as findPvpRayCandidateWithFeet,
 } from "../../app/game/multiplayer/combatTargeting";
 import {
   MULTIPLAYER,
   type RemotePlayer,
 } from "../../app/game/multiplayer/contracts";
+import type { Vec3 } from "../../app/game/types";
 
 const SELF_ID = "00000000-0000-4000-8000-000000000001";
 const LOWER_ID = "00000000-0000-4000-8000-000000000002";
 const HIGHER_ID = "00000000-0000-4000-8000-000000000003";
+const SELF_FEET = { x: 0, y: 0, z: 0 };
+
+function findPvpRayCandidate(
+  players: readonly RemotePlayer[],
+  selfId: string,
+  origin: Vec3,
+  direction: Vec3,
+  occlusionDistance: number | null,
+  selfFeet: Vec3 = SELF_FEET,
+) {
+  return findPvpRayCandidateWithFeet(
+    players,
+    selfId,
+    origin,
+    direction,
+    occlusionDistance,
+    selfFeet,
+  );
+}
 
 function remotePlayer(
   id: string,
@@ -173,17 +193,44 @@ test("ignores self, non-opted, behind-ray, and non-finite remote players", () =>
   assert.equal(candidate?.playerId, LOWER_ID);
 });
 
-test("accepts the exact combat-range boundary and rejects beyond it", () => {
-  const atBoundary = remotePlayer(LOWER_ID, MULTIPLAYER.combatRange + 0.42);
-  const beyondBoundary = remotePlayer(HIGHER_ID, MULTIPLAYER.combatRange + 0.420_001);
+test("uses feet-to-feet range while preserving capsule-hit distance", () => {
+  const atBoundary = remotePlayer(LOWER_ID, MULTIPLAYER.combatRange);
+  const beyondBoundary = remotePlayer(HIGHER_ID, MULTIPLAYER.combatRange + 0.000_001);
   const origin = { x: 0, y: 0.9, z: 0 };
   const direction = { x: 1, y: 0, z: 0 };
 
   const boundary = findPvpRayCandidate([atBoundary], SELF_ID, origin, direction, 10);
   assert.equal(boundary?.playerId, LOWER_ID);
-  assertNear(boundary?.distance ?? Number.NaN, MULTIPLAYER.combatRange);
+  assertNear(boundary?.distance ?? Number.NaN, MULTIPLAYER.combatRange - 0.42);
   assert.equal(
     findPvpRayCandidate([beyondBoundary], SELF_ID, origin, direction, 10),
+    null,
+  );
+});
+
+test("matches the Worker's full 3D feet range across vertical separation", () => {
+  const horizontal = MULTIPLAYER.combatRange * 0.6;
+  const vertical = MULTIPLAYER.combatRange * 0.8;
+  const origin = { x: 0, y: 1.62, z: 0 };
+  const exact = remotePlayer(LOWER_ID, horizontal, vertical);
+  const beyond = remotePlayer(HIGHER_ID, horizontal, vertical + 0.000_001);
+  const directionTo = (player: RemotePlayer): Vec3 => ({
+    x: player.pose.x - origin.x,
+    y: player.pose.y + 0.9 - origin.y,
+    z: player.pose.z - origin.z,
+  });
+
+  const exactCandidate = findPvpRayCandidate(
+    [exact],
+    SELF_ID,
+    origin,
+    directionTo(exact),
+    10,
+  );
+  assert.equal(exactCandidate?.playerId, LOWER_ID);
+  assert.ok((exactCandidate?.distance ?? Number.POSITIVE_INFINITY) < MULTIPLAYER.combatRange);
+  assert.equal(
+    findPvpRayCandidate([beyond], SELF_ID, origin, directionTo(beyond), 10),
     null,
   );
 });
@@ -250,6 +297,28 @@ test("rejects non-finite and zero-length ray vectors", () => {
       null as unknown as { x: number; y: number; z: number },
       direction,
       10,
+    ),
+    null,
+  );
+  assert.equal(
+    findPvpRayCandidate(
+      players,
+      SELF_ID,
+      origin,
+      direction,
+      10,
+      { x: Number.NaN, y: 0, z: 0 },
+    ),
+    null,
+  );
+  assert.equal(
+    findPvpRayCandidate(
+      [remotePlayer(LOWER_ID, -Number.MAX_VALUE)],
+      SELF_ID,
+      origin,
+      { x: -1, y: 0, z: 0 },
+      10,
+      { x: Number.MAX_VALUE, y: 0, z: 0 },
     ),
     null,
   );

@@ -751,6 +751,41 @@ test("PvP targeting requires online local consent and loses tied rays to every l
   assert.deepEqual(resolvePrimaryCombatTarget.call(blocked.runtime, forward, 1), { kind: "none" });
 });
 
+test("runtime enqueues only targets inside the Worker's feet-to-feet range boundary", () => {
+  const exact = inputRuntimeHarness();
+  const beyond = inputRuntimeHarness();
+  exact.core.player.position.x = 20;
+  exact.target.pose.x = 16.8;
+  exact.target.pose.y = exact.core.player.position.y;
+  exact.target.pose.z = exact.core.player.position.z;
+  beyond.core.player.position.x = 20;
+  beyond.target.pose.x = 16.799_999;
+  beyond.target.pose.y = beyond.core.player.position.y;
+  beyond.target.pose.z = beyond.core.player.position.z;
+  const setExactInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof exact.runtime,
+    input: Partial<InputState>,
+  ) => void;
+  const setBeyondInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof beyond.runtime,
+    input: Partial<InputState>,
+  ) => void;
+
+  setExactInput.call(exact.runtime, {
+    primary: true,
+    lookDirection: { x: -1, y: 0, z: 0 },
+  });
+  setBeyondInput.call(beyond.runtime, {
+    primary: true,
+    lookDirection: { x: -1, y: 0, z: 0 },
+  });
+
+  assert.deepEqual(exact.enqueueCalls, [TARGET_PLAYER_ID]);
+  assert.equal(exact.forwarded.at(-1)?.primary, false);
+  assert.deepEqual(beyond.enqueueCalls, []);
+  assert.equal(beyond.forwarded.at(-1)?.primary, true);
+});
+
 test("a successful PvP enqueue consumes one held primary press and reset paths allow the next", () => {
   const { runtime, forwarded, enqueueCalls } = inputRuntimeHarness();
   const setInput = GameRuntime.prototype.setInput as unknown as (

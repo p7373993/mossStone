@@ -1393,6 +1393,7 @@ export class GameRuntime {
         origin,
         direction,
         local?.distance ?? null,
+        this.core.player.position,
       );
       if (pvp) return { kind: "pvp", playerId: pvp.playerId };
     }
