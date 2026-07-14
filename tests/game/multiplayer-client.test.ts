@@ -19,6 +19,7 @@ const SESSION_TOKEN = "A".repeat(43);
 const SELF_ID = "00000000-0000-4000-8000-000000000001";
 const TARGET_ID = "00000000-0000-4000-8000-000000000002";
 const OTHER_TARGET_ID = "00000000-0000-4000-8000-000000000003";
+const REPLACEMENT_SELF_ID = "00000000-0000-4000-8000-000000000004";
 
 class FakeClock implements MultiplayerClock {
   nowValue = 121_000;
@@ -94,6 +95,7 @@ function joinResponse(overrides: Partial<JoinResponse> = {}): JoinResponse {
       pose: { x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 },
       stateSeq: 4,
       pvpEnabled: false,
+      combatReady: true,
       attackSeq: 0,
       hurtSeq: 0,
       updatedAtMs: 120_000,
@@ -1115,6 +1117,111 @@ test("duel stance is reactive and replaces the normal poll with one immediate re
   assert.deepEqual(clock.delays(), [0]);
 });
 
+test("combat readiness gates stance, attacks and one immediate pose sync reservation", async () => {
+  const clock = new FakeClock();
+  const self = { ...joinResponse().players[0]!, combatReady: false };
+  const target = targetPlayer();
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse({ players: [self, target] })),
+  });
+  await client.join();
+
+  assert.equal(client.getSnapshot().combatReady, false);
+  client.setPvpEnabled(true);
+  assert.equal(client.isPvpEnabled(), false);
+  assert.equal(client.enqueueCombatAction(TARGET_ID), null);
+  assert.equal(client.syncPoseNow(), false);
+  assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
+
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+  assert.equal(client.syncPoseNow(), true);
+  assert.equal(client.syncPoseNow(), true);
+  assert.deepEqual(clock.delays(), [0]);
+});
+
+test("self readiness is monotonic for one identity but missing self fails closed", async () => {
+  const clock = new FakeClock();
+  const unready = { ...joinResponse().players[0]!, combatReady: false };
+  const ready = { ...unready, combatReady: true, pvpEnabled: true };
+  const target = targetPlayer();
+  let syncs = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      if (input === "/api/multiplayer/join") {
+        return jsonResponse(joinResponse({ players: [unready, target] }));
+      }
+      syncs += 1;
+      if (syncs === 1) return jsonResponse(syncResponse({ players: [ready, target] }));
+      if (syncs === 2) {
+        return jsonResponse(syncResponse({ players: [{ ...ready, combatReady: false }, target] }));
+      }
+      return jsonResponse(syncResponse({ players: [target] }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().combatReady, true);
+  client.setPvpEnabled(true);
+  await clock.runNext();
+  assert.equal(client.getSnapshot().combatReady, true);
+  assert.equal(client.isPvpEnabled(), true);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().combatReady, false);
+  assert.equal(client.isPvpEnabled(), false);
+  assert.equal(client.enqueueCombatAction(TARGET_ID), null);
+});
+
+test("a replacement multiplayer identity resets combat readiness and desired stance", async () => {
+  const clock = new FakeClock();
+  let joins = 0;
+  const replacement = {
+    ...joinResponse().players[0]!,
+    id: REPLACEMENT_SELF_ID,
+    combatReady: false,
+  };
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return joins === 1
+          ? jsonResponse(joinResponse())
+          : jsonResponse(joinResponse({
+            self: { id: REPLACEMENT_SELF_ID, slot: 1, token: `${"B".repeat(42)}E` },
+            players: [replacement],
+          }));
+      }
+      throw new Error("sync offline");
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+  client.setPvpEnabled(true);
+  await clock.runNext();
+  await clock.runNext();
+
+  assert.equal(client.getSnapshot().self?.id, REPLACEMENT_SELF_ID);
+  assert.equal(client.getSnapshot().combatReady, false);
+  assert.equal(client.isPvpEnabled(), false);
+});
+
 test("combat enqueue validates both duelists and sends one world and combat action together", async () => {
   const clock = new FakeClock();
   const self = { ...joinResponse().players[0]!, attackSeq: 7 };
@@ -1647,6 +1754,8 @@ test("an adapter throw leaves combat ack unadvanced for the retry after rejoin",
 
 test("protocol 2 join parsing rejects unknown nested and top-level keys", async () => {
   const valid = joinResponse();
+  const missingCombatReady: Partial<JoinResponse["players"][number]> = { ...valid.players[0]! };
+  delete missingCombatReady.combatReady;
   const malformed = [
     { ...valid, unexpected: true },
     { ...valid, room: { ...valid.room, unexpected: true } },
@@ -1654,6 +1763,8 @@ test("protocol 2 join parsing rejects unknown nested and top-level keys", async 
     { ...valid, players: [{ ...valid.players[0]!, unexpected: true }] },
     { ...valid, self: { ...valid.self, id: "not-a-uuid" } },
     { ...valid, players: [{ ...valid.players[0]!, id: "not-a-uuid" }] },
+    { ...valid, players: [missingCombatReady] },
+    { ...valid, players: [{ ...valid.players[0]!, combatReady: "true" }] },
   ];
 
   for (const response of malformed) {
@@ -1687,6 +1798,10 @@ test("strict combat response parsing rejects malformed metadata before snapshot 
     {
       name: "player stance",
       response: { ...base, players: [{ ...base.players[0]!, pvpEnabled: "true" }] },
+    },
+    {
+      name: "player readiness",
+      response: { ...base, players: [{ ...base.players[0]!, combatReady: "true" }] },
     },
     {
       name: "player id",

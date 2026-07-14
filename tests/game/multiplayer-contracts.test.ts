@@ -220,7 +220,7 @@ test("defines the five D1 shared-room tables and required indexes", () => {
   assert.deepEqual(configs.map((config) => config.name), ["rooms", "room_slots", "world_events", "world_blocks", "combat_events"]);
   assert.deepEqual(configs.map((config) => config.columns.map((column) => column.name)), [
     ["id", "seed", "epoch_ms", "max_players"],
-    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "ack_revision", "pvp_enabled", "combat_ack_revision", "combat_delivered_revision", "combat_pose_trusted", "last_attack_at_ms", "last_attack_action_id", "attack_seq", "hurt_seq", "lease_until_ms", "updated_at_ms"],
+    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "ack_revision", "pvp_enabled", "combat_ack_revision", "combat_delivered_revision", "combat_pose_trusted", "combat_vertical_velocity", "combat_pose_updated_at_ms", "last_attack_at_ms", "last_attack_action_id", "attack_seq", "hurt_seq", "lease_until_ms", "updated_at_ms"],
     ["revision", "action_id", "room_id", "player_id", "token_hash", "x", "y", "z", "previous_block", "block", "created_at_ms"],
     ["room_id", "x", "y", "z", "block", "revision", "updated_by", "updated_at_ms"],
     ["revision", "action_id", "room_id", "attacker_player_id", "target_player_id", "damage", "created_at_ms"],
@@ -272,6 +272,10 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
     `${drizzleDirectory}/0005_combat_pose_trust.sql`,
     "utf8",
   ).trim();
+  const motionMigrationSql = readFileSync(
+    `${drizzleDirectory}/0006_combat_pose_motion.sql`,
+    "utf8",
+  ).trim();
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `pvp_enabled` integer DEFAULT false NOT NULL/);
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL/);
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL/);
@@ -296,6 +300,8 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
     trustMigrationSql,
     "ALTER TABLE `room_slots` ADD `combat_pose_trusted` integer DEFAULT false NOT NULL;",
   );
+  assert.match(motionMigrationSql, /ALTER TABLE `room_slots` ADD `combat_vertical_velocity` real DEFAULT 0 NOT NULL/);
+  assert.match(motionMigrationSql, /ALTER TABLE `room_slots` ADD `combat_pose_updated_at_ms` integer DEFAULT 0 NOT NULL/);
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }

@@ -14,7 +14,7 @@ import {
   type WorldAction,
   type WorldEdit,
 } from "../app/game/multiplayer/contracts";
-import { PHYSICS, WORLD } from "../app/game/config";
+import { PHYSICS, PLAYER_SAFETY, WORLD } from "../app/game/config";
 import { PLAYER_EYE_HEIGHT } from "../app/game/math/collision";
 import { BLOCK, type BlockId } from "../app/game/types";
 import { createTerrain, type Terrain } from "../app/game/world/terrain";
@@ -56,6 +56,8 @@ type SlotRow = {
   combat_ack_revision: number;
   combat_delivered_revision: number;
   combat_pose_trusted: number;
+  combat_vertical_velocity: number;
+  combat_pose_updated_at_ms: number;
   last_attack_at_ms: number;
   last_attack_action_id: string | null;
   attack_seq: number;
@@ -116,6 +118,8 @@ SET
   combat_ack_revision = CASE WHEN token_hash = ?1 THEN combat_ack_revision ELSE 0 END,
   combat_delivered_revision = CASE WHEN token_hash = ?1 THEN combat_delivered_revision ELSE 0 END,
   combat_pose_trusted = CASE WHEN token_hash = ?1 THEN combat_pose_trusted ELSE 0 END,
+  combat_vertical_velocity = CASE WHEN token_hash = ?1 THEN combat_vertical_velocity ELSE 0 END,
+  combat_pose_updated_at_ms = CASE WHEN token_hash = ?1 THEN combat_pose_updated_at_ms ELSE 0 END,
   last_attack_at_ms = CASE WHEN token_hash = ?1 THEN last_attack_at_ms ELSE 0 END,
   last_attack_action_id = CASE WHEN token_hash = ?1 THEN last_attack_action_id ELSE NULL END,
   attack_seq = CASE WHEN token_hash = ?1 THEN attack_seq ELSE 0 END,
@@ -133,6 +137,7 @@ WHERE room_id = ?3
   )
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+  combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -141,25 +146,41 @@ const RENEW_SLOT_SQL = `
 UPDATE room_slots
 SET
   x = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?3 ELSE x END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?3 ELSE x END,
   y = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?4 ELSE y END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?4 ELSE y END,
   z = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?5 ELSE z END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?5 ELSE z END,
   yaw = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?6 ELSE yaw END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?6 ELSE yaw END,
   pitch = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?7 ELSE pitch END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?7 ELSE pitch END,
   state_seq = CASE WHEN state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?2 ELSE state_seq END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?2 ELSE state_seq END,
   ack_revision = MAX(ack_revision, MIN(?13, COALESCE((
     SELECT MAX(revision) FROM world_blocks WHERE room_id = ?10
   ), 0))),
   pvp_enabled = CASE WHEN state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 THEN ?14 ELSE pvp_enabled END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 THEN ?14 ELSE pvp_enabled END,
   combat_ack_revision = MAX(combat_ack_revision, MIN(?15, combat_delivered_revision)),
   combat_pose_trusted = CASE WHEN state_seq < ?2 AND state_seq = ?17
-    AND combat_pose_trusted = ?18 AND ?16 = 1 THEN 1 ELSE combat_pose_trusted END,
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 AND ?16 = 1 THEN 1 ELSE combat_pose_trusted END,
+  combat_vertical_velocity = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 AND (?18 = 1 OR ?16 = 1)
+    THEN ?21 ELSE combat_vertical_velocity END,
+  combat_pose_updated_at_ms = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 AND combat_vertical_velocity = ?19
+    AND combat_pose_updated_at_ms = ?20 AND (?18 = 1 OR ?16 = 1)
+    THEN ?22 ELSE combat_pose_updated_at_ms END,
   lease_until_ms = MAX(lease_until_ms, ?8),
   updated_at_ms = MAX(updated_at_ms, ?9)
 WHERE room_id = ?10
@@ -167,6 +188,7 @@ WHERE room_id = ?10
   AND lease_until_ms > ?12
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+  combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -344,6 +366,7 @@ function activePlayersStatement(db: D1Database, now: number): D1PreparedStatemen
   return db.prepare(`
     SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+      combat_vertical_velocity, combat_pose_updated_at_ms,
       last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms
     FROM room_slots
@@ -361,6 +384,7 @@ function mapPlayer(row: SlotRow): RemotePlayer {
     pose: { x: row.x, y: row.y, z: row.z, yaw: row.yaw, pitch: row.pitch },
     stateSeq: row.state_seq,
     pvpEnabled: row.pvp_enabled === 1,
+    combatReady: row.combat_pose_trusted === 1,
     attackSeq: row.attack_seq,
     hurtSeq: row.hurt_seq,
     updatedAtMs: row.updated_at_ms,
@@ -399,7 +423,10 @@ function angleDistance(left: number, right: number): number {
 }
 
 function poseContinuityIsPlausible(previous: SlotRow, pose: PlayerPose, now: number): boolean {
-  const elapsedMs = Math.max(0, Math.min(COMBAT_MAX_CONTINUITY_MS, now - previous.updated_at_ms));
+  const poseUpdatedAtMs = previous.combat_pose_updated_at_ms > 0
+    ? previous.combat_pose_updated_at_ms
+    : previous.updated_at_ms;
+  const elapsedMs = Math.max(0, Math.min(COMBAT_MAX_CONTINUITY_MS, now - poseUpdatedAtMs));
   const elapsedSeconds = elapsedMs / 1_000;
   const maximumHorizontal = COMBAT_POSITION_GRACE + PHYSICS.sprintSpeed * elapsedSeconds;
   const risingSeconds = Math.min(elapsedSeconds, PHYSICS.jumpSpeed / PHYSICS.gravity);
@@ -407,7 +434,7 @@ function poseContinuityIsPlausible(previous: SlotRow, pose: PlayerPose, now: num
     PHYSICS.jumpSpeed * risingSeconds -
     PHYSICS.gravity * risingSeconds ** 2 / 2;
   const maximumFall = COMBAT_POSITION_GRACE +
-    PHYSICS.jumpSpeed * elapsedSeconds +
+    Math.max(0, -previous.combat_vertical_velocity) * elapsedSeconds +
     PHYSICS.gravity * elapsedSeconds ** 2 / 2;
   const horizontalMovement = Math.hypot(pose.x - previous.x, pose.z - previous.z);
   const verticalMovement = pose.y - previous.y;
@@ -421,6 +448,24 @@ function poseContinuityIsPlausible(previous: SlotRow, pose: PlayerPose, now: num
     -verticalMovement > maximumFall ||
     angleDistance(pose.yaw, previous.yaw) > maximumAngle ||
     Math.abs(pose.pitch - previous.pitch) > maximumAngle
+  );
+}
+
+function nextCombatVerticalVelocity(previous: SlotRow, pose: PlayerPose, now: number): number {
+  const poseUpdatedAtMs = previous.combat_pose_updated_at_ms > 0
+    ? previous.combat_pose_updated_at_ms
+    : previous.updated_at_ms;
+  const elapsedMs = Math.max(0, Math.min(COMBAT_MAX_CONTINUITY_MS, now - poseUpdatedAtMs));
+  if (elapsedMs === 0) return previous.combat_vertical_velocity;
+  const verticalMovement = pose.y - previous.y;
+  if (verticalMovement >= -COMBAT_POSITION_GRACE) return 0;
+  const elapsedSeconds = elapsedMs / 1_000;
+  const physicalFall = -verticalMovement - COMBAT_POSITION_GRACE;
+  const finalVelocity = -physicalFall / elapsedSeconds -
+    PHYSICS.gravity * elapsedSeconds / 2;
+  return Math.max(
+    -PLAYER_SAFETY.maximumSavedVerticalSpeed,
+    Math.min(PHYSICS.jumpSpeed, finalVelocity),
   );
 }
 
@@ -694,6 +739,7 @@ async function processCombatAction(
     db.prepare(`
       SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+        combat_vertical_velocity, combat_pose_updated_at_ms,
         last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
       FROM room_slots
@@ -877,6 +923,7 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const previous = await db.prepare(`
     SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+      combat_vertical_velocity, combat_pose_updated_at_ms,
       last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms
     FROM room_slots
@@ -907,6 +954,15 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const invalidContinuity = poseNeedsContinuity && !plausibleContinuity && !canonicalRespawn;
   const renderPoseUpdate = parsed.value.pose !== undefined && !invalidContinuity;
   const nextCombatPoseTrusted = previous.combat_pose_trusted === 1 || canonicalRespawn;
+  const committedTrustedPose = renderPoseUpdate && nextCombatPoseTrusted;
+  const nextVerticalVelocity = canonicalRespawn
+    ? 0
+    : committedTrustedPose
+      ? nextCombatVerticalVelocity(previous, parsed.value.pose!, now)
+      : previous.combat_vertical_velocity;
+  const nextPoseUpdatedAtMs = committedTrustedPose
+    ? now
+    : previous.combat_pose_updated_at_ms;
   const uncleanOptIn = requestIsFresh &&
     previous.pvp_enabled === 0 &&
     parsed.value.pvpEnabled &&
@@ -950,6 +1006,10 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       canonicalRespawn ? 1 : 0,
       previous.state_seq,
       previous.combat_pose_trusted,
+      previous.combat_vertical_velocity,
+      previous.combat_pose_updated_at_ms,
+      nextVerticalVelocity,
+      nextPoseUpdatedAtMs,
     ),
     db.prepare(`
       DELETE FROM world_events

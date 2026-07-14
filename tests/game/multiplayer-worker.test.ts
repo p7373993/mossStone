@@ -171,6 +171,7 @@ test("join initializes the canonical room, resumes a token and caps active slots
   assert.match(first.body.self.token, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(first.body.self.slot, 1);
   assert.equal(first.body.players.length, 1);
+  assert.equal(first.body.players[0]?.combatReady, false);
   assert.deepEqual(first.body.edits, []);
   assert.equal(first.body.revision, 0);
 
@@ -356,6 +357,10 @@ test("an untrusted first saved pose cannot become a combat origin by waiting or 
     pvp_enabled: 0,
     combat_pose_trusted: 0,
   });
+  assert.equal(
+    attempted.body.players.find((player) => player.id === attacker.self.id)?.combatReady,
+    false,
+  );
 });
 
 test("combat cannot use a same-request teleport and turn to manufacture a hit", { concurrency: false }, async (t) => {
@@ -451,7 +456,6 @@ test("pose continuity uses sprint and gravity envelopes at the sync boundary", {
     PHYSICS.jumpSpeed * risingSeconds -
     PHYSICS.gravity * risingSeconds ** 2 / 2;
   const maximumFall = grace +
-    PHYSICS.jumpSpeed * elapsedSeconds +
     PHYSICS.gravity * elapsedSeconds ** 2 / 2;
 
   for (const player of [horizontalBoundary, horizontalOver, riseBoundary, riseOver, fallBoundary, fallOver]) {
@@ -533,6 +537,119 @@ test("pose continuity rejects a ten-block upward teleport across one sync interv
   assert.deepEqual(row, { y: 5, pvp_enabled: 0 });
 });
 
+test("pose continuity carries authoritative falling velocity without allowing a downward teleport", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const falling = (await join(db)).body;
+  const teleporter = (await join(db)).body;
+  const now = Date.now();
+  for (const player of [falling, teleporter]) {
+    await db.prepare(`
+      UPDATE room_slots
+      SET x = 10, y = 47, z = 10, state_seq = 1, pvp_enabled = 1,
+        combat_pose_trusted = 1, combat_vertical_velocity = 0,
+        combat_pose_updated_at_ms = ?, updated_at_ms = ?
+      WHERE player_id = ?
+    `).bind(now, now, player.self.id).run();
+  }
+
+  await atTime(now + 500, () => sync(db, falling.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 44, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now + 1_000, () => sync(db, falling.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now + 500, () => sync(db, teleporter.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 30, z: 10, yaw: 0, pitch: 0 },
+  }));
+
+  const rows = await db.prepare(`
+    SELECT player_id, y, pvp_enabled, combat_vertical_velocity
+    FROM room_slots WHERE player_id IN (?, ?)
+  `).bind(falling.self.id, teleporter.self.id).all<{
+    player_id: string;
+    y: number;
+    pvp_enabled: number;
+    combat_vertical_velocity: number;
+  }>();
+  const byId = new Map(rows.results.map((row) => [row.player_id, row]));
+  assert.deepEqual(byId.get(falling.self.id), {
+    player_id: falling.self.id,
+    y: 35,
+    pvp_enabled: 1,
+    combat_vertical_velocity: -22.5,
+  });
+  assert.deepEqual(byId.get(teleporter.self.id), {
+    player_id: teleporter.self.id,
+    y: 47,
+    pvp_enabled: 0,
+    combat_vertical_velocity: 0,
+  });
+});
+
+test("stationary trusted poses do not accumulate fall allowance and no-pose renewals preserve motion", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const stationary = (await join(db)).body;
+  const renewing = (await join(db)).body;
+  const now = Date.now();
+  await db.prepare(`
+    UPDATE room_slots
+    SET x = 10, y = 40, z = 10, state_seq = 1, pvp_enabled = 1,
+      combat_pose_trusted = 1, combat_vertical_velocity = 0,
+      combat_pose_updated_at_ms = ?, updated_at_ms = ?
+    WHERE player_id = ?
+  `).bind(now, now, stationary.self.id).run();
+  await db.prepare(`
+    UPDATE room_slots
+    SET x = 20, y = 40, z = 20, state_seq = 1, pvp_enabled = 1,
+      combat_pose_trusted = 1, combat_vertical_velocity = -10,
+      combat_pose_updated_at_ms = ?, updated_at_ms = ?
+    WHERE player_id = ?
+  `).bind(now, now, renewing.self.id).run();
+
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, stationary.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 40, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, renewing.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+  }));
+  const maximumFreshFall = 0.75 + PHYSICS.gravity * (MULTIPLAYER.syncMs / 1_000) ** 2 / 2;
+  await atTime(now + MULTIPLAYER.syncMs * 2, () => sync(db, stationary.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 40 - maximumFreshFall - 0.01, z: 10, yaw: 0, pitch: 0 },
+  }));
+
+  const stationaryRow = await db.prepare(`
+    SELECT y, pvp_enabled, combat_vertical_velocity, combat_pose_updated_at_ms
+    FROM room_slots WHERE player_id = ?
+  `).bind(stationary.self.id).first<{
+    y: number;
+    pvp_enabled: number;
+    combat_vertical_velocity: number;
+    combat_pose_updated_at_ms: number;
+  }>();
+  assert.deepEqual(stationaryRow, {
+    y: 40,
+    pvp_enabled: 0,
+    combat_vertical_velocity: 0,
+    combat_pose_updated_at_ms: now + MULTIPLAYER.syncMs,
+  });
+  const renewingRow = await db.prepare(`
+    SELECT combat_vertical_velocity, combat_pose_updated_at_ms
+    FROM room_slots WHERE player_id = ?
+  `).bind(renewing.self.id).first<{
+    combat_vertical_velocity: number;
+    combat_pose_updated_at_ms: number;
+  }>();
+  assert.deepEqual(renewingRow, {
+    combat_vertical_velocity: -10,
+    combat_pose_updated_at_ms: now,
+  });
+});
+
 test("the canonical runtime respawn is a trusted discontinuity that requires re-opt-in", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const player = (await join(db)).body;
@@ -558,6 +675,18 @@ test("the canonical runtime respawn is a trusted discontinuity that requires re-
     pvp_enabled: 0,
     combat_pose_trusted: 1,
   });
+  assert.equal(
+    (await db.prepare("SELECT combat_vertical_velocity, combat_pose_updated_at_ms FROM room_slots WHERE player_id = ?")
+      .bind(player.self.id)
+      .first<{ combat_vertical_velocity: number; combat_pose_updated_at_ms: number }>())?.combat_vertical_velocity,
+    0,
+  );
+  assert.equal(
+    (await sync(db, player.self.token, {
+      seq: 2, ackRevision: 0, pvpEnabled: false,
+    })).body.players.find((candidate) => candidate.id === player.self.id)?.combatReady,
+    true,
+  );
 
   await atTime(now, () => sync(db, player.self.token, {
     seq: 3, ackRevision: 0, pvpEnabled: true,
@@ -566,6 +695,11 @@ test("the canonical runtime respawn is a trusted discontinuity that requires re-
     .bind(player.self.id)
     .first<{ pvp_enabled: number }>();
   assert.equal(rearmed?.pvp_enabled, 1);
+  const rearmedRemote = (await sync(db, player.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+  })).body.players.find((candidate) => candidate.id === player.self.id);
+  assert.equal(rearmedRemote?.combatReady, true);
+  assert.equal(rearmedRemote?.pvpEnabled, true);
 });
 
 test("concurrent untrusted poses cannot combine a canonical trust transition with arbitrary coordinates", { concurrency: false }, async (t) => {
@@ -1374,6 +1508,7 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   await db.prepare(`
     UPDATE room_slots SET pvp_enabled = 1, combat_ack_revision = 9, combat_delivered_revision = 9,
       combat_pose_trusted = 1,
+      combat_vertical_velocity = -7, combat_pose_updated_at_ms = 456,
       last_attack_at_ms = 123,
       last_attack_action_id = ?, attack_seq = 4, hurt_seq = 5
     WHERE player_id = ?
@@ -1383,10 +1518,22 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   assert.equal(resumedPlayer?.pvpEnabled, false);
   assert.equal(resumedPlayer?.attackSeq, 4);
   assert.equal(resumedPlayer?.hurtSeq, 5);
-  const resumedTrust = await db.prepare("SELECT combat_pose_trusted FROM room_slots WHERE player_id = ?")
+  assert.equal(resumedPlayer?.combatReady, true);
+  const resumedTrust = await db.prepare(`
+    SELECT combat_pose_trusted, combat_vertical_velocity, combat_pose_updated_at_ms
+    FROM room_slots WHERE player_id = ?
+  `)
     .bind(original.self.id)
-    .first<{ combat_pose_trusted: number }>();
-  assert.equal(resumedTrust?.combat_pose_trusted, 1);
+    .first<{
+      combat_pose_trusted: number;
+      combat_vertical_velocity: number;
+      combat_pose_updated_at_ms: number;
+    }>();
+  assert.deepEqual(resumedTrust, {
+    combat_pose_trusted: 1,
+    combat_vertical_velocity: -7,
+    combat_pose_updated_at_ms: 456,
+  });
 
   await db.prepare(`
     INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
@@ -1398,8 +1545,10 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   const replacement = (await join(db)).body;
   assert.equal(replacement.self.slot, original.self.slot);
   assert.notEqual(replacement.self.id, original.self.id);
+  assert.equal(replacement.players.find((player) => player.id === replacement.self.id)?.combatReady, false);
   const row = await db.prepare(`
     SELECT pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+      combat_vertical_velocity, combat_pose_updated_at_ms,
       last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq
     FROM room_slots WHERE player_id = ?
   `).bind(replacement.self.id).first<{
@@ -1407,6 +1556,8 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
     combat_ack_revision: number;
     combat_delivered_revision: number;
     combat_pose_trusted: number;
+    combat_vertical_velocity: number;
+    combat_pose_updated_at_ms: number;
     last_attack_at_ms: number;
     last_attack_action_id: string | null;
     attack_seq: number;
@@ -1417,6 +1568,8 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
     combat_ack_revision: 0,
     combat_delivered_revision: 0,
     combat_pose_trusted: 0,
+    combat_vertical_velocity: 0,
+    combat_pose_updated_at_ms: 0,
     last_attack_at_ms: 0,
     last_attack_action_id: null,
     attack_seq: 0,

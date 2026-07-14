@@ -53,6 +53,7 @@ export type MultiplayerSnapshot = Readonly<{
   leaseUntilMs: number | null;
   timeOfDay: number;
   pvpEnabled: boolean;
+  combatReady: boolean;
 }>;
 
 export type MultiplayerClientDependencies = {
@@ -94,6 +95,7 @@ const INITIAL_SNAPSHOT: MultiplayerSnapshot = {
   leaseUntilMs: null,
   timeOfDay: 0.25,
   pvpEnabled: false,
+  combatReady: false,
 };
 
 function browserClock(): MultiplayerClock {
@@ -157,6 +159,7 @@ const REMOTE_PLAYER_KEYS = new Set([
   "pose",
   "stateSeq",
   "pvpEnabled",
+  "combatReady",
   "attackSeq",
   "hurtSeq",
   "updatedAtMs",
@@ -215,6 +218,7 @@ function parseRemotePlayer(value: unknown): RemotePlayer {
     typeof value.color !== "string" ||
     !nonNegativeInteger(value.stateSeq) ||
     typeof value.pvpEnabled !== "boolean" ||
+    typeof value.combatReady !== "boolean" ||
     !nonNegativeInteger(value.attackSeq) ||
     !nonNegativeInteger(value.hurtSeq) ||
     !finiteNumber(value.updatedAtMs)
@@ -231,6 +235,7 @@ function parseRemotePlayer(value: unknown): RemotePlayer {
     pose: pose.value,
     stateSeq: value.stateSeq,
     pvpEnabled: value.pvpEnabled,
+    combatReady: value.combatReady,
     attackSeq: value.attackSeq,
     hurtSeq: value.hurtSeq,
     updatedAtMs: value.updatedAtMs,
@@ -544,6 +549,8 @@ export class MultiplayerClient {
   private pendingCombatAction: CombatAction | null = null;
   private cachedCombatResolution: CachedCombatResolution | null = null;
   private combatAckRevision = 0;
+  private combatIdentityKey: string | null = null;
+  private confirmedCombatReady = false;
   private immediateSyncRequested = false;
   private sequence = 0;
   private generation = 0;
@@ -626,10 +633,29 @@ export class MultiplayerClient {
   }
 
   setPvpEnabled(enabled: boolean): void {
-    if (this.stopped || typeof enabled !== "boolean" || enabled === this.desiredPvpEnabled) return;
+    if (
+      this.stopped ||
+      typeof enabled !== "boolean" ||
+      (enabled && !this.snapshot.combatReady) ||
+      enabled === this.desiredPvpEnabled
+    ) return;
     this.desiredPvpEnabled = enabled;
     this.publish({ ...this.snapshot, pvpEnabled: enabled });
     this.requestImmediateSync();
+  }
+
+  syncPoseNow(): boolean {
+    if (
+      this.stopped ||
+      this.snapshot.status.state !== "online" ||
+      !this.token ||
+      !this.snapshot.room ||
+      !this.adapter
+    ) {
+      return false;
+    }
+    this.requestImmediateSync();
+    return true;
   }
 
   enqueueCombatAction(targetPlayerId: string): string | null {
@@ -637,6 +663,7 @@ export class MultiplayerClient {
       this.stopped ||
       this.snapshot.status.state !== "online" ||
       !this.desiredPvpEnabled ||
+      !this.snapshot.combatReady ||
       this.pendingCombatAction !== null ||
       !uuid(targetPlayerId)
     ) {
@@ -646,7 +673,7 @@ export class MultiplayerClient {
     if (!selfId || targetPlayerId === selfId) return null;
     const self = this.snapshot.players.find((player) => player.id === selfId);
     const target = this.snapshot.players.find((player) => player.id === targetPlayerId);
-    if (!self || !target?.pvpEnabled) return null;
+    if (!self?.combatReady || !target?.combatReady || !target.pvpEnabled) return null;
     const attackSeq = self.attackSeq + 1;
     if (!Number.isSafeInteger(attackSeq) || attackSeq <= 0) return null;
 
@@ -702,6 +729,33 @@ export class MultiplayerClient {
         maxPlayers: MULTIPLAYER.maxPlayers,
       },
     });
+  }
+
+  private combatReadinessFor(
+    self: JoinResponse["self"],
+    players: readonly RemotePlayer[],
+  ): boolean {
+    const identityKey = `${self.id}:${self.token}`;
+    const identityChanged = this.combatIdentityKey !== identityKey;
+    if (identityChanged) {
+      this.combatIdentityKey = identityKey;
+      this.confirmedCombatReady = false;
+      this.pendingCombatAction = null;
+      this.cachedCombatResolution = null;
+      this.combatAckRevision = 0;
+    }
+    const selfPlayer = players.find((player) => player.id === self.id);
+    if (!selfPlayer) {
+      this.desiredPvpEnabled = false;
+      this.pendingCombatAction = null;
+      return false;
+    }
+    this.confirmedCombatReady ||= selfPlayer.combatReady;
+    if (!this.confirmedCombatReady) {
+      this.desiredPvpEnabled = false;
+      this.pendingCombatAction = null;
+    }
+    return this.confirmedCombatReady;
   }
 
   private safeStoredToken(): string | null {
@@ -769,6 +823,7 @@ export class MultiplayerClient {
         this.sequence,
         joined.players.find((player) => player.id === joined.self.id)?.stateSeq ?? 0,
       );
+      const combatReady = this.combatReadinessFor(joined.self, joined.players);
       this.replaceEdits(joined.edits);
       const timeOfDay = this.captureSharedTime(joined.room, joined.serverTimeMs);
       this.publish({
@@ -785,7 +840,8 @@ export class MultiplayerClient {
         serverTimeMs: joined.serverTimeMs,
         leaseUntilMs: joined.leaseUntilMs,
         timeOfDay,
-        pvpEnabled: this.desiredPvpEnabled,
+        pvpEnabled: combatReady ? this.desiredPvpEnabled : false,
+        combatReady,
       });
       if (this.adapter) this.applyCurrentSnapshot(this.adapter);
       nextPoll = { kind: "sync", delay: MULTIPLAYER.syncMs };
@@ -867,6 +923,10 @@ export class MultiplayerClient {
       this.validateWorldActionResolution(synced, flight);
       this.validateCombatActionResolution(synced, flight);
 
+      const combatReady = this.snapshot.self === null
+        ? false
+        : this.combatReadinessFor(this.snapshot.self, synced.players);
+
       this.recordCombatActionResolution(synced, flight);
       this.recordActionResolutions(synced, flight);
       this.removeCompletedActions(synced);
@@ -889,6 +949,8 @@ export class MultiplayerClient {
         serverTimeMs: synced.serverTimeMs,
         leaseUntilMs: synced.leaseUntilMs,
         timeOfDay,
+        pvpEnabled: combatReady ? this.desiredPvpEnabled : false,
+        combatReady,
       });
       nextPoll = "sync";
     } catch {

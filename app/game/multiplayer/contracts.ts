@@ -50,6 +50,7 @@ export type RemotePlayer = {
   pose: PlayerPose;
   stateSeq: number;
   pvpEnabled: boolean;
+  combatReady: boolean;
   attackSeq: number;
   hurtSeq: number;
   updatedAtMs: number;
