@@ -57,6 +57,10 @@ function horizontalDistance(a: Vec3, b: Vec3): number {
   return Math.hypot(a.x - b.x, a.z - b.z);
 }
 
+function spatialDistance(a: Vec3, b: Vec3): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
 function canStandAt(world: World, x: number, y: number, z: number): boolean {
   if (
     x < 0 ||
@@ -170,12 +174,13 @@ export class CreatureSystem {
   }
 
   private updateCreature(creature: Creature, player: Vec3, world: World, dt: number): number {
-    const distance = horizontalDistance(creature.position, player);
+    const navigationDistance = horizontalDistance(creature.position, player);
+    const attackDistance = spatialDistance(creature.position, player);
     if (creature.state === "windup") {
       this.facePlayer(creature, player);
       creature.stateTimer = Math.max(0, creature.stateTimer - dt);
       if (creature.stateTimer > EPSILON) return 0;
-      if (Number.isFinite(distance) && distance <= HIT_CONFIRM_DISTANCE + EPSILON) {
+      if (Number.isFinite(attackDistance) && attackDistance <= HIT_CONFIRM_DISTANCE + EPSILON) {
         creature.state = "recover";
         creature.stateTimer = RECOVER_SECONDS;
         return 1;
@@ -191,12 +196,12 @@ export class CreatureSystem {
       return 0;
     }
 
-    if (!Number.isFinite(distance) || distance > DETECTION_RANGE) {
+    if (!Number.isFinite(navigationDistance) || navigationDistance > DETECTION_RANGE) {
       creature.state = "roam";
       creature.stateTimer = 0;
       return 0;
     }
-    if (distance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+    if (Number.isFinite(attackDistance) && attackDistance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
       this.beginWindup(creature, player);
       return 0;
     }
@@ -204,18 +209,22 @@ export class CreatureSystem {
     creature.state = "chase";
     creature.stateTimer = 0;
     this.pursue(creature, player, world, dt);
-    if (horizontalDistance(creature.position, player) <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+    if (spatialDistance(creature.position, player) <= WINDUP_ENTRY_DISTANCE + EPSILON) {
       this.beginWindup(creature, player);
     }
     return 0;
   }
 
   private enterActiveState(creature: Creature, player: Vec3): void {
-    const distance = horizontalDistance(creature.position, player);
-    if (!Number.isFinite(distance) || distance > DETECTION_RANGE) {
+    const navigationDistance = horizontalDistance(creature.position, player);
+    const attackDistance = spatialDistance(creature.position, player);
+    if (!Number.isFinite(navigationDistance) || navigationDistance > DETECTION_RANGE) {
       creature.state = "roam";
       creature.stateTimer = 0;
-    } else if (distance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+    } else if (
+      Number.isFinite(attackDistance) &&
+      attackDistance <= WINDUP_ENTRY_DISTANCE + EPSILON
+    ) {
       this.beginWindup(creature, player);
     } else {
       creature.state = "chase";
