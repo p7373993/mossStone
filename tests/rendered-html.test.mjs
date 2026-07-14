@@ -111,6 +111,109 @@ test("mining HUD exposes accessible progress and code-native reduced-motion debr
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.break-debris/);
 });
 
+test("duel HUD exposes consent, target, and keyed combat feedback accessibly", async () => {
+  const [hud, touch, css] = await Promise.all([
+    readFile(new URL("../app/components/GameHud.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/TouchControls.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(hud, /pvpEnabled\?: boolean/);
+  assert.match(hud, /canPvp\?: boolean/);
+  assert.match(hud, /onTogglePvp\?: \(\) => void/);
+  assert.match(hud, /combatFeedback\?:/);
+  assert.match(hud, /target: "none" \| "gloam" \| "pvp"/);
+  assert.match(hud, /pvpEnabled = false/);
+  assert.match(hud, /canPvp = false/);
+  assert.match(hud, /aria-pressed=\{pvpEnabled\}/);
+  assert.match(hud, /disabled=\{!canPvp\}/);
+  assert.match(hud, /aria-keyshortcuts="P"/);
+  assert.match(hud, /aria-describedby="duel-consent-guidance"/);
+  assert.match(hud, /결투 \{pvpEnabled \? "ON" : "OFF"\}/);
+  assert.match(hud, /<kbd[^>]*>P<\/kbd>/);
+  assert.match(hud, /id="duel-consent-guidance"[^>]*>양쪽 모두 켜야 공격/);
+  assert.match(hud, /data-target=\{combatFeedback\.target\}/);
+
+  for (const [pulse, className] of [
+    ["hitPulse", "combat-hit-marker"],
+    ["missPulse", "combat-miss-marker"],
+    ["hurtPulse", "combat-hurt-edge"],
+  ]) {
+    const pulsePattern = new RegExp(
+      `key=\\{combatFeedback\\.${pulse}\\}[\\s\\S]{0,100}className="${className}"[\\s\\S]{0,100}aria-hidden="true"`,
+    );
+    assert.match(hud, pulsePattern);
+  }
+
+  assert.match(touch, /pvpEnabled\?: boolean/);
+  assert.match(touch, /canPvp\?: boolean/);
+  assert.match(touch, /onTogglePvp\?: \(\) => void/);
+  assert.match(touch, /pvpEnabled = false/);
+  assert.match(touch, /canPvp = false/);
+  assert.match(touch, /onTogglePvp = ignoreTogglePvp/);
+  const touchToggleStart = touch.indexOf('className={`touch-button touch-duel-toggle');
+  const touchToggleEnd = touch.indexOf("</button>", touchToggleStart);
+  assert.ok(touchToggleStart >= 0 && touchToggleEnd > touchToggleStart, "touch duel button not found");
+  const touchToggle = touch.slice(touchToggleStart, touchToggleEnd);
+  assert.match(touchToggle, /aria-pressed=\{pvpEnabled\}/);
+  assert.match(touchToggle, /disabled=\{!canPvp\}/);
+  assert.match(touchToggle, /onClick=\{onTogglePvp\}/);
+  assert.match(touchToggle, /결투 \{pvpEnabled \? "ON" : "OFF"\}/);
+  assert.doesNotMatch(touchToggle, /onPointer(?:Down|Up|Cancel)|onLostPointerCapture/);
+
+  assert.match(css, /\.crosshair\[data-target="gloam"\][\s\S]{0,100}var\(--health\)/);
+  assert.match(css, /\.crosshair\[data-target="pvp"\][\s\S]{0,100}var\(--amber\)/);
+  assert.match(css, /\.combat-hit-marker \{[\s\S]*?animation: combat-hit-marker 160ms\b/);
+  assert.match(css, /\.combat-hit-marker::before,[\s\S]*?\.combat-hit-marker::after/);
+  assert.match(css, /\.combat-miss-marker \{[\s\S]*?animation: combat-miss-marker/);
+  assert.match(css, /\.combat-hurt-edge \{[\s\S]*?animation: combat-hurt-edge 220ms\b/);
+  assert.match(css, /\.duel-toggle\[aria-pressed="true"\]/);
+  assert.match(css, /\.duel-toggle:disabled/);
+  assert.match(css, /\.touch-duel-toggle\[aria-pressed="true"\]/);
+  assert.match(css, /\.touch-duel-toggle:disabled/);
+
+  const reducedMotionStart = css.indexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(reducedMotionStart >= 0, "reduced-motion media query not found");
+  const reducedMotion = css.slice(reducedMotionStart);
+  for (const selector of [".combat-hit-marker", ".combat-miss-marker", ".combat-hurt-edge"]) {
+    assert.match(reducedMotion, new RegExp(selector.replace(".", "\\.")));
+  }
+});
+
+test("coarse-pointer duel control stays above actions, hotbar, and look regions", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const coarseHeader = "@media (pointer: coarse) {";
+  const coarseStart = css.indexOf(coarseHeader);
+  const coarseEnd = css.indexOf("@media", coarseStart + coarseHeader.length);
+  assert.ok(coarseStart >= 0 && coarseEnd > coarseStart, "coarse-pointer media query not found");
+  const coarseRule = css.slice(coarseStart, coarseEnd);
+
+  const duelBottom = Number(/\.touch-duel-toggle \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(coarseRule)?.[1]);
+  const duelHeight = Number(/\.touch-duel-toggle \{[\s\S]*?height: (\d+)px;/.exec(coarseRule)?.[1]);
+  const lookBottom = Number(/\.touch-look \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(coarseRule)?.[1]);
+  const lookHeight = Number(/\.touch-look \{[\s\S]*?height: (\d+)px;/.exec(coarseRule)?.[1]);
+  const hotbarBottom = Number(/\.hotbar-rail \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(coarseRule)?.[1]);
+  const actionHeight = 2 * 48 + 4;
+  const hotbarHeight = 44;
+
+  assert.equal(duelHeight, 44);
+  assert.ok(duelBottom - actionHeight >= 8, "touch actions overlap duel control");
+  assert.ok(duelBottom - (hotbarBottom + hotbarHeight) >= 8, "hotbar overlaps duel control");
+  assert.ok(duelBottom - (lookBottom + lookHeight) >= 8, "look region overlaps duel control");
+
+  const landscapeHeader = "@media (pointer: coarse) and (max-height: 620px) and (orientation: landscape)";
+  const landscapeStart = css.indexOf(landscapeHeader);
+  assert.ok(landscapeStart >= 0, "coarse landscape media query not found");
+  const landscapeRule = css.slice(landscapeStart);
+  const landscapeDuelBottom = Number(/\.touch-duel-toggle \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(landscapeRule)?.[1]);
+  const landscapeLookBottom = Number(/\.touch-look \{[\s\S]*?bottom: calc\(var\(--safe-bottom\) \+ (\d+)px\);/.exec(landscapeRule)?.[1]);
+  const landscapeLookHeight = Number(/\.touch-look \{[\s\S]*?height: (\d+)px;/.exec(landscapeRule)?.[1]);
+  assert.ok(
+    landscapeDuelBottom - (landscapeLookBottom + landscapeLookHeight) >= 8,
+    "landscape look region overlaps duel control",
+  );
+});
+
 test("inventory and crafting UI expose all slot moves, station state, recipe counts, and durability", async () => {
   const [panel, hud, shell, css] = await Promise.all([
     readFile(new URL("../app/components/InventoryPanel.tsx", import.meta.url), "utf8"),

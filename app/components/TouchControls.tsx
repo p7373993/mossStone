@@ -9,6 +9,9 @@ type HoldAction = "jump" | "primary" | "secondary";
 
 type TouchControlsProps = {
   onInput: (input: Partial<InputState>) => void;
+  pvpEnabled?: boolean;
+  canPvp?: boolean;
+  onTogglePvp?: () => void;
 };
 
 type LookPointer = {
@@ -19,8 +22,14 @@ type LookPointer = {
 
 const LOOK_SENSITIVITY = 0.0042;
 const MAX_PITCH = Math.PI * 0.42;
+const ignoreTogglePvp = (): void => undefined;
 
-export function TouchControls({ onInput }: TouchControlsProps) {
+export function TouchControls({
+  onInput,
+  pvpEnabled = false,
+  canPvp = false,
+  onTogglePvp = ignoreTogglePvp,
+}: TouchControlsProps) {
   const directionsRef = useRef(new Map<number, Direction>());
   const actionPointersRef = useRef<Record<HoldAction, Set<number>>>({
     jump: new Set(),
@@ -180,6 +189,16 @@ export function TouchControls({ onInput }: TouchControlsProps) {
       >
         시점
       </div>
+
+      <button
+        type="button"
+        className={`touch-button touch-duel-toggle${pvpEnabled ? " is-on" : ""}`}
+        aria-pressed={pvpEnabled}
+        disabled={!canPvp}
+        onClick={onTogglePvp}
+      >
+        결투 {pvpEnabled ? "ON" : "OFF"}
+      </button>
 
       <div className="touch-actions" role="group" aria-label="행동">
         <button

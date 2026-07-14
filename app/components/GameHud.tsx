@@ -5,6 +5,13 @@ import { multiplayerStatusLabel } from "../game/multiplayer/MultiplayerClient";
 import type { MultiplayerStatus } from "../game/multiplayer/contracts";
 import type { InventorySlot, RuntimeSnapshot } from "../game/types";
 
+type CombatFeedbackView = Readonly<{
+  target: "none" | "gloam" | "pvp";
+  hitPulse: number;
+  missPulse: number;
+  hurtPulse: number;
+}>;
+
 type GameHudProps = {
   inactive: boolean;
   multiplayerStatus: MultiplayerStatus;
@@ -13,7 +20,20 @@ type GameHudProps = {
   onOpenInventory: () => void;
   onPause: () => void;
   onSelectSlot: (index: number) => void;
+  pvpEnabled?: boolean;
+  canPvp?: boolean;
+  onTogglePvp?: () => void;
+  combatFeedback?: CombatFeedbackView;
 };
+
+const EMPTY_COMBAT_FEEDBACK: CombatFeedbackView = {
+  target: "none",
+  hitPulse: 0,
+  missPulse: 0,
+  hurtPulse: 0,
+};
+
+const ignoreTogglePvp = (): void => undefined;
 
 function formatTime(timeOfDay: number): string {
   const totalMinutes = Math.floor((((timeOfDay % 1) + 1) % 1) * 24 * 60);
@@ -70,6 +90,10 @@ export function GameHud({
   onOpenInventory,
   onPause,
   onSelectSlot,
+  pvpEnabled = false,
+  canPvp = false,
+  onTogglePvp = ignoreTogglePvp,
+  combatFeedback = EMPTY_COMBAT_FEEDBACK,
 }: GameHudProps) {
   const time = formatTime(snapshot.timeOfDay);
   const isNight = snapshot.timeOfDay >= 0.72 || snapshot.timeOfDay < 0.08;
@@ -79,6 +103,22 @@ export function GameHud({
       <button type="button" className="hud-pause-button" onClick={onPause} aria-label="게임 일시 정지">
         <span aria-hidden="true">Ⅱ</span>
       </button>
+
+      <div className="hud-duel-control">
+        <button
+          type="button"
+          className={`duel-toggle${pvpEnabled ? " is-on" : ""}`}
+          aria-pressed={pvpEnabled}
+          aria-keyshortcuts="P"
+          aria-describedby="duel-consent-guidance"
+          disabled={!canPvp}
+          onClick={onTogglePvp}
+        >
+          <span>결투 {pvpEnabled ? "ON" : "OFF"}</span>
+          <kbd aria-hidden="true">P</kbd>
+        </button>
+        <span id="duel-consent-guidance" className="duel-guidance">양쪽 모두 켜야 공격</span>
+      </div>
 
       <div
         className="multiplayer-status hud-network-status"
@@ -101,7 +141,7 @@ export function GameHud({
       </div>
 
       <div className="crosshair-feedback">
-        <div className="crosshair" aria-hidden="true">
+        <div className="crosshair" data-target={combatFeedback.target} aria-hidden="true">
           <span />
           <span />
           <span />
@@ -125,7 +165,29 @@ export function GameHud({
             ))}
           </span>
         ) : null}
+        {combatFeedback.hitPulse > 0 ? (
+          <span
+            key={combatFeedback.hitPulse}
+            className="combat-hit-marker"
+            aria-hidden="true"
+          />
+        ) : null}
+        {combatFeedback.missPulse > 0 ? (
+          <span
+            key={combatFeedback.missPulse}
+            className="combat-miss-marker"
+            aria-hidden="true"
+          />
+        ) : null}
       </div>
+
+      {combatFeedback.hurtPulse > 0 ? (
+        <span
+          key={combatFeedback.hurtPulse}
+          className="combat-hurt-edge"
+          aria-hidden="true"
+        />
+      ) : null}
 
       <div className="hud-message" role="status" aria-live="polite">
         {snapshot.message}
