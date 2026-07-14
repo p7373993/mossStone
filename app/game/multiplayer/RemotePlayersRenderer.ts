@@ -74,6 +74,12 @@ function interpolatedPose(visual: RemoteVisual, nowMs: number): PlayerPose {
   };
 }
 
+function observedPose(visual: RemoteVisual, nowMs: number): PlayerPose {
+  return visual.latest.pvpEnabled
+    ? clonePose(visual.target)
+    : interpolatedPose(visual, nowMs);
+}
+
 function monotonicTimestamp(visual: RemoteVisual, nowMs: number): number {
   const floor = Math.max(
     visual.startedAtMs,
@@ -112,7 +118,7 @@ export class RemotePlayersRenderer {
       const existing = this.visuals.get(player.id);
       if (existing) {
         const transitionAt = monotonicTimestamp(existing, nowMs);
-        existing.previous = interpolatedPose(existing, transitionAt);
+        existing.previous = observedPose(existing, transitionAt);
         existing.target = clonePose(player.pose);
         existing.latest = clonePlayer(player);
         existing.startedAtMs = transitionAt;
@@ -159,7 +165,7 @@ export class RemotePlayersRenderer {
       .map((visual) => {
         const observedAt = monotonicTimestamp(visual, nowMs);
         visual.lastObservedAtMs = observedAt;
-        return clonePlayer(visual.latest, interpolatedPose(visual, observedAt));
+        return clonePlayer(visual.latest, observedPose(visual, observedAt));
       });
   }
 
@@ -168,7 +174,7 @@ export class RemotePlayersRenderer {
     for (const visual of this.visuals.values()) {
       const renderedAt = monotonicTimestamp(visual, nowMs);
       visual.lastObservedAtMs = renderedAt;
-      const pose = interpolatedPose(visual, renderedAt);
+      const pose = observedPose(visual, renderedAt);
       visual.group.position.set(pose.x, pose.y, pose.z);
       visual.group.rotation.y = pose.yaw;
 

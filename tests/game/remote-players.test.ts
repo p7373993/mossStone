@@ -65,7 +65,7 @@ test("remote snapshots expose cloned metadata at the current interpolated pose",
     remotePlayer("remote", 2, 10, {
       name: "After",
       stateSeq: 2,
-      pvpEnabled: true,
+      pvpEnabled: false,
       attackSeq: 7,
       hurtSeq: 3,
       updatedAtMs: 1_000,
@@ -77,7 +77,7 @@ test("remote snapshots expose cloned metadata at the current interpolated pose",
   const halfway = renderer.snapshots(1_000 + MULTIPLAYER.syncMs / 2);
   assert.equal(halfway.length, 1);
   assert.equal(halfway[0]?.name, "After");
-  assert.equal(halfway[0]?.pvpEnabled, true);
+  assert.equal(halfway[0]?.pvpEnabled, false);
   assert.equal(halfway[0]?.attackSeq, 7);
   assert.equal(halfway[0]?.hurtSeq, 3);
   assert.equal(halfway[0]?.pose.x, 5);
@@ -90,6 +90,43 @@ test("remote snapshots expose cloned metadata at the current interpolated pose",
   const fresh = renderer.snapshots(1_000 + MULTIPLAYER.syncMs / 2)[0];
   assert.equal(fresh?.pose.x, 10);
   assert.equal(fresh?.name, "After");
+});
+
+test("opted-in remote render and targeting snapshots use the latest authoritative pose", () => {
+  const scene = new Scene();
+  const renderer = new RemotePlayersRenderer(scene);
+  renderer.update([
+    remotePlayer("remote", 2, 0, {
+      pvpEnabled: true,
+      pose: { yaw: 0, pitch: 0 },
+    }),
+  ], null, 0);
+  renderer.render(0);
+
+  renderer.update([
+    remotePlayer("remote", 2, 10, {
+      stateSeq: 2,
+      pvpEnabled: true,
+      pose: { y: 7, z: 8, yaw: Math.PI / 2, pitch: 0.25 },
+      updatedAtMs: 1_000,
+    }),
+  ], null, 1_000);
+  renderer.render(1_000);
+
+  const rendered = remoteGroup(scene, "remote");
+  assert.deepEqual(rendered.position.toArray(), [10, 7, 8]);
+  assert.ok(Math.abs(rendered.rotation.y - Math.PI / 2) < 1e-12);
+
+  const snapshot = renderer.snapshots(1_000)[0];
+  assert.deepEqual(snapshot?.pose, {
+    x: 10,
+    y: 7,
+    z: 8,
+    yaw: Math.PI / 2,
+    pitch: 0.25,
+  });
+  assert.equal(snapshot?.stateSeq, 2);
+  assert.equal(snapshot?.pvpEnabled, true);
 });
 
 test("rewound and non-finite updates preserve the newest interpolation floor", () => {

@@ -33,6 +33,7 @@ import type {
   SyncResponse,
   WorldAction,
 } from "../../app/game/multiplayer/contracts";
+import { RemotePlayersRenderer } from "../../app/game/multiplayer/RemotePlayersRenderer";
 import { BLOCK, type InventorySlot, type Vec3 } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
 import type { CreatureSnapshot } from "../../app/game/systems/CreatureSystem";
@@ -758,6 +759,54 @@ test("PvP targeting requires online local consent and loses tied rays to every l
   const blockX = Math.floor(blocked.origin.x) + 2;
   blocked.core.world.setBlock(blockX, Math.floor(blocked.origin.y), Math.floor(blocked.origin.z), BLOCK.STONE);
   assert.deepEqual(resolvePrimaryCombatTarget.call(blocked.runtime, forward, 1), { kind: "none" });
+});
+
+test("runtime PvP targeting follows an opted-in target's latest authoritative move", () => {
+  const harness = inputRuntimeHarness();
+  const scene = new Scene();
+  const remotePlayers = new RemotePlayersRenderer(scene);
+  const oldPose = {
+    x: harness.origin.x,
+    y: harness.origin.y - 0.9,
+    z: harness.origin.z + 2.42,
+    yaw: 0,
+    pitch: 0,
+  };
+  const latestPose = {
+    x: harness.origin.x + 2.42,
+    y: harness.origin.y - 0.9,
+    z: harness.origin.z,
+    yaw: -Math.PI / 2,
+    pitch: 0,
+  };
+  remotePlayers.update([
+    remotePlayer(TARGET_PLAYER_ID, oldPose, { pvpEnabled: true }),
+  ], SELF_PLAYER_ID, 0);
+  remotePlayers.render(0);
+  remotePlayers.update([
+    remotePlayer(TARGET_PLAYER_ID, latestPose, {
+      stateSeq: 2,
+      pvpEnabled: true,
+      updatedAtMs: 1_000,
+    }),
+  ], SELF_PLAYER_ID, 1_000);
+  harness.runtime.remotePlayers = remotePlayers;
+
+  const resolvePrimaryCombatTarget = (GameRuntime.prototype as unknown as {
+    resolvePrimaryCombatTarget(
+      this: typeof harness.runtime,
+      direction: Vec3,
+      nowMs: number,
+    ): { kind: CombatFeedback["target"]; playerId?: string };
+  }).resolvePrimaryCombatTarget;
+
+  assert.deepEqual(
+    resolvePrimaryCombatTarget.call(harness.runtime, { x: 1, y: 0, z: 0 }, 1_000),
+    { kind: "pvp", playerId: TARGET_PLAYER_ID },
+  );
+  assert.deepEqual(remotePlayers.snapshots(1_000)[0]?.pose, latestPose);
+
+  remotePlayers.dispose();
 });
 
 test("runtime enqueues only targets inside the Worker's feet-to-feet range boundary", () => {
