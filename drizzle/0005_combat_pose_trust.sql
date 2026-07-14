@@ -1,0 +1,1 @@
+ALTER TABLE `room_slots` ADD `combat_pose_trusted` integer DEFAULT false NOT NULL;

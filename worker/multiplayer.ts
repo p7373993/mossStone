@@ -14,7 +14,7 @@ import {
   type WorldAction,
   type WorldEdit,
 } from "../app/game/multiplayer/contracts";
-import { WORLD } from "../app/game/config";
+import { PHYSICS, WORLD } from "../app/game/config";
 import { PLAYER_EYE_HEIGHT } from "../app/game/math/collision";
 import { BLOCK, type BlockId } from "../app/game/types";
 import { createTerrain, type Terrain } from "../app/game/world/terrain";
@@ -34,7 +34,6 @@ const COMBAT_TARGET_CENTER_Y = 0.9;
 const COMBAT_CAPSULE_HALF_HEIGHT = 0.48;
 const COMBAT_INTERSECTION_EPSILON = 1e-9;
 const COMBAT_POSITION_GRACE = 0.75;
-const COMBAT_MAX_LINEAR_SPEED = 12;
 const COMBAT_ANGLE_GRACE = Math.PI / 2;
 const COMBAT_MAX_ANGULAR_SPEED = Math.PI * 4;
 const COMBAT_MAX_CONTINUITY_MS = MULTIPLAYER.syncMs * 2;
@@ -56,6 +55,7 @@ type SlotRow = {
   pvp_enabled: number;
   combat_ack_revision: number;
   combat_delivered_revision: number;
+  combat_pose_trusted: number;
   last_attack_at_ms: number;
   last_attack_action_id: string | null;
   attack_seq: number;
@@ -115,6 +115,7 @@ SET
   pvp_enabled = 0,
   combat_ack_revision = CASE WHEN token_hash = ?1 THEN combat_ack_revision ELSE 0 END,
   combat_delivered_revision = CASE WHEN token_hash = ?1 THEN combat_delivered_revision ELSE 0 END,
+  combat_pose_trusted = CASE WHEN token_hash = ?1 THEN combat_pose_trusted ELSE 0 END,
   last_attack_at_ms = CASE WHEN token_hash = ?1 THEN last_attack_at_ms ELSE 0 END,
   last_attack_action_id = CASE WHEN token_hash = ?1 THEN last_attack_action_id ELSE NULL END,
   attack_seq = CASE WHEN token_hash = ?1 THEN attack_seq ELSE 0 END,
@@ -131,7 +132,7 @@ WHERE room_id = ?3
     LIMIT 1
   )
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
-  pvp_enabled, combat_ack_revision, combat_delivered_revision,
+  pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -150,13 +151,14 @@ SET
   ), 0))),
   pvp_enabled = CASE WHEN state_seq < ?2 THEN ?14 ELSE pvp_enabled END,
   combat_ack_revision = MAX(combat_ack_revision, MIN(?15, combat_delivered_revision)),
+  combat_pose_trusted = CASE WHEN state_seq < ?2 AND ?16 = 1 THEN 1 ELSE combat_pose_trusted END,
   lease_until_ms = MAX(lease_until_ms, ?8),
   updated_at_ms = MAX(updated_at_ms, ?9)
 WHERE room_id = ?10
   AND token_hash = ?11
   AND lease_until_ms > ?12
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
-  pvp_enabled, combat_ack_revision, combat_delivered_revision,
+  pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -172,6 +174,7 @@ WHERE attacker.room_id = ?3
   AND attacker.player_id = ?5
   AND attacker.lease_until_ms > ?1
   AND attacker.pvp_enabled = 1
+  AND attacker.combat_pose_trusted = 1
   AND attacker.attack_seq = ?17 - 1
   AND (attacker.last_attack_action_id IS NULL OR attacker.last_attack_action_id <> ?2)
   AND attacker.last_attack_at_ms <= ?1 - ?6
@@ -184,6 +187,7 @@ WHERE attacker.room_id = ?3
       AND target.player_id = ?12
       AND target.lease_until_ms > ?1
       AND target.pvp_enabled = 1
+      AND target.combat_pose_trusted = 1
       AND target.x = ?13 AND target.y = ?14 AND target.z = ?15
       AND target.state_seq = ?16
   )
@@ -201,6 +205,7 @@ WHERE attacker.room_id = ?3
   AND attacker.player_id = ?7
   AND attacker.lease_until_ms > ?1
   AND attacker.pvp_enabled = 1
+  AND attacker.combat_pose_trusted = 1
   AND attacker.last_attack_at_ms = ?1
   AND attacker.last_attack_action_id = ?2
   AND attacker.attack_seq = ?8
@@ -210,6 +215,7 @@ WHERE attacker.room_id = ?3
       AND target.player_id = ?5
       AND target.lease_until_ms > ?1
       AND target.pvp_enabled = 1
+      AND target.combat_pose_trusted = 1
   )
   AND NOT EXISTS (SELECT 1 FROM combat_events WHERE action_id = ?2)
 ON CONFLICT(action_id) DO NOTHING
@@ -329,7 +335,7 @@ function resultRows<T>(result: { results?: unknown[] }): T[] {
 function activePlayersStatement(db: D1Database, now: number): D1PreparedStatement {
   return db.prepare(`
     SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
-      pvp_enabled, combat_ack_revision, combat_delivered_revision,
+      pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
       last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms
     FROM room_slots
@@ -387,18 +393,19 @@ function angleDistance(left: number, right: number): number {
 function poseContinuityIsPlausible(previous: SlotRow, pose: PlayerPose, now: number): boolean {
   const elapsedMs = Math.max(0, Math.min(COMBAT_MAX_CONTINUITY_MS, now - previous.updated_at_ms));
   const elapsedSeconds = elapsedMs / 1_000;
-  const maximumDistance = COMBAT_POSITION_GRACE + COMBAT_MAX_LINEAR_SPEED * elapsedSeconds;
-  const movement = Math.hypot(
-    pose.x - previous.x,
-    pose.y - previous.y,
-    pose.z - previous.z,
-  );
+  const maximumHorizontal = COMBAT_POSITION_GRACE + PHYSICS.sprintSpeed * elapsedSeconds;
+  const maximumVertical = COMBAT_POSITION_GRACE +
+    PHYSICS.jumpSpeed * elapsedSeconds +
+    PHYSICS.gravity * elapsedSeconds ** 2 / 2;
+  const horizontalMovement = Math.hypot(pose.x - previous.x, pose.z - previous.z);
+  const verticalMovement = Math.abs(pose.y - previous.y);
   const maximumAngle = Math.min(
     Math.PI,
     COMBAT_ANGLE_GRACE + COMBAT_MAX_ANGULAR_SPEED * elapsedSeconds,
   );
   return !(
-    movement > maximumDistance ||
+    horizontalMovement > maximumHorizontal ||
+    verticalMovement > maximumVertical ||
     angleDistance(pose.yaw, previous.yaw) > maximumAngle ||
     Math.abs(pose.pitch - previous.pitch) > maximumAngle
   );
@@ -411,6 +418,7 @@ function combatPoseForRequest(
   serverPvpEnabled: boolean,
   invalidContinuity: boolean,
 ): SlotRow | null {
+  if (previous.combat_pose_trusted !== 1) return null;
   if (request.seq <= previous.state_seq) return previous;
   if (previous.state_seq === 0 || previous.pvp_enabled !== 1 || !serverPvpEnabled || invalidContinuity) {
     return null;
@@ -503,44 +511,45 @@ function combatCapsuleIntersection(attacker: SlotRow, target: SlotRow): number |
   return intersections.length === 0 ? null : Math.min(...intersections);
 }
 
-function occlusionCells(start: PlayerPose, end: PlayerPose): VoxelCell[] {
-  let x = Math.floor(start.x);
-  let y = Math.floor(start.y);
-  let z = Math.floor(start.z);
-  const endX = Math.floor(end.x);
-  const endY = Math.floor(end.y);
-  const endZ = Math.floor(end.z);
-  if (x === endX && y === endY && z === endZ) return [];
-
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const dz = end.z - start.z;
-  const stepX = Math.sign(dx);
-  const stepY = Math.sign(dy);
-  const stepZ = Math.sign(dz);
-  const deltaX = stepX === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dx);
-  const deltaY = stepY === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dy);
-  const deltaZ = stepZ === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dz);
-  let maximumX = stepX > 0 ? (x + 1 - start.x) * deltaX : (start.x - x) * deltaX;
-  let maximumY = stepY > 0 ? (y + 1 - start.y) * deltaY : (start.y - y) * deltaY;
-  let maximumZ = stepZ > 0 ? (z + 1 - start.z) * deltaZ : (start.z - z) * deltaZ;
-  const cells: VoxelCell[] = [];
-
-  while (cells.length < COMBAT_MAX_OCCLUSION_CELLS) {
-    if (maximumX <= maximumY && maximumX <= maximumZ) {
-      x += stepX;
-      maximumX += deltaX;
-    } else if (maximumY <= maximumZ) {
-      y += stepY;
-      maximumY += deltaY;
-    } else {
-      z += stepZ;
-      maximumZ += deltaZ;
-    }
-    if (x === endX && y === endY && z === endZ) break;
-    cells.push({ x, y, z });
+function occlusionAxis(origin: number, direction: number): { step: number; maximum: number; delta: number } {
+  if (direction > 0) {
+    return { step: 1, maximum: (Math.floor(origin) + 1 - origin) / direction, delta: 1 / direction };
   }
-  return cells;
+  if (direction < 0) {
+    return { step: -1, maximum: (origin - Math.floor(origin)) / -direction, delta: 1 / -direction };
+  }
+  return { step: 0, maximum: Number.POSITIVE_INFINITY, delta: Number.POSITIVE_INFINITY };
+}
+
+export function traceCombatOcclusionCells(
+  origin: CombatVector,
+  direction: CombatVector,
+  maximumDistance: number,
+): VoxelCell[] | null {
+  const cell = { x: Math.floor(origin.x), y: Math.floor(origin.y), z: Math.floor(origin.z) };
+  const axes = {
+    x: occlusionAxis(origin.x, direction.x),
+    y: occlusionAxis(origin.y, direction.y),
+    z: occlusionAxis(origin.z, direction.z),
+  };
+  const cells: VoxelCell[] = [{ ...cell }];
+
+  while (true) {
+    let axis: "x" | "y" | "z";
+    if (axes.x.maximum <= axes.y.maximum && axes.x.maximum <= axes.z.maximum) {
+      axis = "x";
+    } else if (axes.y.maximum <= axes.z.maximum) {
+      axis = "y";
+    } else {
+      axis = "z";
+    }
+    const distance = axes[axis].maximum;
+    if (distance > maximumDistance + COMBAT_INTERSECTION_EPSILON) return cells;
+    if (cells.length >= COMBAT_MAX_OCCLUSION_CELLS) return null;
+    cell[axis] += axes[axis].step;
+    axes[axis].maximum += axes[axis].delta;
+    cells.push({ ...cell });
+  }
 }
 
 async function hasCombatLineOfSight(
@@ -551,21 +560,8 @@ async function hasCombatLineOfSight(
 ): Promise<boolean> {
   const direction = combatDirection(attacker);
   const origin = { x: attacker.x, y: attacker.y + PLAYER_EYE_HEIGHT, z: attacker.z };
-  const cells = occlusionCells(
-    {
-      ...origin,
-      yaw: 0,
-      pitch: 0,
-    },
-    {
-      x: origin.x + direction.x * targetDistance,
-      y: origin.y + direction.y * targetDistance,
-      z: origin.z + direction.z * targetDistance,
-      yaw: 0,
-      pitch: 0,
-    },
-  );
-  if (cells.length === 0) return true;
+  const cells = traceCombatOcclusionCells(origin, direction, targetDistance);
+  if (cells === null) return false;
 
   const predicates = cells.map(() => "(x = ? AND y = ? AND z = ?)").join(" OR ");
   const result = await db.prepare(`
@@ -582,6 +578,14 @@ function terrainForSeed(seed: number): Terrain {
     cachedTerrain = { seed, terrain: createTerrain(seed, WORLD.size, WORLD.height, WORLD.size) };
   }
   return cachedTerrain.terrain;
+}
+
+function isCanonicalRespawn(pose: PlayerPose, terrain: Terrain): boolean {
+  const x = Math.floor(WORLD.size / 2);
+  const z = Math.floor(WORLD.size / 2);
+  return pose.x === x + 0.5 &&
+    pose.y === Math.max(1, terrain.surfaceY(x, z) + 1) &&
+    pose.z === z + 0.5;
 }
 
 function eventMatchesAction(event: EventRow | undefined, tokenHash: string, action: WorldAction): boolean {
@@ -610,9 +614,13 @@ function combatReadinessReason(
   targetPlayerId: string,
   now: number,
 ): RejectedCombatAction["reason"] | null {
-  if (attacker.player_id === targetPlayerId || attacker.pvp_enabled !== 1) return "NOT_READY";
+  if (
+    attacker.player_id === targetPlayerId ||
+    attacker.pvp_enabled !== 1 ||
+    attacker.combat_pose_trusted !== 1
+  ) return "NOT_READY";
   if (!target || target.lease_until_ms <= now) return "TARGET_GONE";
-  if (target.pvp_enabled !== 1) return "NOT_READY";
+  if (target.pvp_enabled !== 1 || target.combat_pose_trusted !== 1) return "NOT_READY";
 
   const dx = target.x - attacker.x;
   const dy = target.y - attacker.y;
@@ -639,7 +647,7 @@ async function processCombatAction(
     `).bind(action.actionId),
     db.prepare(`
       SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
-        pvp_enabled, combat_ack_revision, combat_delivered_revision,
+        pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
       FROM room_slots WHERE room_id = ? AND player_id = ? LIMIT 1
@@ -814,34 +822,49 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const proceduralBlocks = new Map<string, BlockId>();
   let combatAttacker: SlotRow | null = null;
   let terrain: Terrain | undefined;
-  let previous: SlotRow | null = null;
-  if (parsed.value.pose !== undefined || combatActions.length > 0) {
-    previous = await db.prepare(`
-      SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
-        pvp_enabled, combat_ack_revision, combat_delivered_revision,
-        last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
-        lease_until_ms, updated_at_ms
-      FROM room_slots
-      WHERE room_id = ? AND token_hash = ? AND lease_until_ms > ?
-      LIMIT 1
-    `).bind(MULTIPLAYER.roomId, tokenHash, now).first<SlotRow>();
-    if (!previous) return json({ code: "UNAUTHORIZED" }, 401);
-  }
-  const requestIsFresh = previous !== null && parsed.value.seq > previous.state_seq;
-  const invalidContinuity = previous !== null &&
+  const previous = await db.prepare(`
+    SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
+      pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
+      last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
+      lease_until_ms, updated_at_ms
+    FROM room_slots
+    WHERE room_id = ? AND token_hash = ? AND lease_until_ms > ?
+    LIMIT 1
+  `).bind(MULTIPLAYER.roomId, tokenHash, now).first<SlotRow>();
+  if (!previous) return json({ code: "UNAUTHORIZED" }, 401);
+  const requestIsFresh = parsed.value.seq > previous.state_seq;
+  const poseNeedsContinuity =
     requestIsFresh &&
     parsed.value.pose !== undefined &&
-    previous.state_seq > 0 &&
-    previous.pvp_enabled === 1 &&
-    parsed.value.pvpEnabled &&
-    !poseContinuityIsPlausible(previous, parsed.value.pose, now);
-  const uncleanOptIn = previous !== null &&
-    requestIsFresh &&
+    previous.combat_pose_trusted === 1;
+  const plausibleContinuity = !poseNeedsContinuity ||
+    poseContinuityIsPlausible(previous, parsed.value.pose!, now);
+  const poseCouldEstablishTrust = requestIsFresh &&
+    parsed.value.pose !== undefined &&
+    (previous.combat_pose_trusted !== 1 || !plausibleContinuity);
+  if (actions.length > 0 || combatActions.length > 0 || poseCouldEstablishTrust) {
+    const room = await db.prepare("SELECT seed FROM rooms WHERE id = ? LIMIT 1")
+      .bind(MULTIPLAYER.roomId)
+      .first<{ seed: number }>();
+    if (!room || !Number.isSafeInteger(room.seed)) throw new Error("Canonical multiplayer room is missing");
+    terrain = terrainForSeed(room.seed);
+  }
+  const canonicalRespawn = poseCouldEstablishTrust &&
+    terrain !== undefined &&
+    isCanonicalRespawn(parsed.value.pose!, terrain);
+  const invalidContinuity = poseNeedsContinuity && !plausibleContinuity && !canonicalRespawn;
+  const renderPoseUpdate = parsed.value.pose !== undefined && !invalidContinuity;
+  const nextCombatPoseTrusted = previous.combat_pose_trusted === 1 || canonicalRespawn;
+  const uncleanOptIn = requestIsFresh &&
     previous.pvp_enabled === 0 &&
     parsed.value.pvpEnabled &&
     combatActions.length > 0;
-  const serverPvpEnabled = parsed.value.pvpEnabled && !invalidContinuity && !uncleanOptIn;
-  if (previous && combatActions.length > 0) {
+  const serverPvpEnabled = parsed.value.pvpEnabled &&
+    nextCombatPoseTrusted &&
+    !invalidContinuity &&
+    !canonicalRespawn &&
+    !uncleanOptIn;
+  if (combatActions.length > 0) {
     combatAttacker = combatPoseForRequest(
       previous,
       parsed.value,
@@ -850,19 +873,14 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       invalidContinuity,
     );
   }
-  if (actions.length > 0 || combatActions.length > 0) {
-    const room = await db.prepare("SELECT seed FROM rooms WHERE id = ? LIMIT 1")
-      .bind(MULTIPLAYER.roomId)
-      .first<{ seed: number }>();
-    if (!room || !Number.isSafeInteger(room.seed)) throw new Error("Canonical multiplayer room is missing");
-    terrain = terrainForSeed(room.seed);
+  if (terrain) {
     for (const action of actions) {
       proceduralBlocks.set(positionKey(action), terrain.blockAt(action.x, action.y, action.z));
     }
   }
   const statements: D1PreparedStatement[] = [
     db.prepare(RENEW_SLOT_SQL).bind(
-      parsed.value.pose === undefined ? 0 : 1,
+      renderPoseUpdate ? 1 : 0,
       parsed.value.seq,
       pose.x,
       pose.y,
@@ -877,6 +895,7 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       parsed.value.ackRevision,
       serverPvpEnabled ? 1 : 0,
       parsed.value.combatAckRevision,
+      canonicalRespawn ? 1 : 0,
     ),
     db.prepare(`
       DELETE FROM world_events

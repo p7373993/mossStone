@@ -36,6 +36,13 @@
       "when": 1784014341439,
       "tag": "0004_combat_delivery_high_water",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1784017766334,
+      "tag": "0005_combat_pose_trust",
+      "breakpoints": true
     }
   ]
 }

@@ -35,6 +35,7 @@ export const roomSlots = sqliteTable("room_slots", {
   pvpEnabled: integer("pvp_enabled", { mode: "boolean" }).notNull().default(false),
   combatAckRevision: integer("combat_ack_revision").notNull().default(0),
   combatDeliveredRevision: integer("combat_delivered_revision").notNull().default(0),
+  combatPoseTrusted: integer("combat_pose_trusted", { mode: "boolean" }).notNull().default(false),
   lastAttackAtMs: integer("last_attack_at_ms").notNull().default(0),
   lastAttackActionId: text("last_attack_action_id"),
   attackSeq: integer("attack_seq").notNull().default(0),
