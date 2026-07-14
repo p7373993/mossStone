@@ -35,6 +35,8 @@ export function createTerrain(seed: number, width: number, height: number, depth
   const largeNoise = createNoise2D(mulberry32(seed));
   const detailNoise = createNoise2D(mulberry32(seed ^ 0x9e3779b9));
   const amberNoise = createNoise2D(mulberry32(seed ^ 0x51ed270b));
+  const spawnX = Math.floor(width / 2);
+  const spawnZ = Math.floor(depth / 2);
   let decorationCache: TerrainDecoration[] | undefined;
 
   const surfaceY = (x: number, z: number): number =>
@@ -42,6 +44,7 @@ export function createTerrain(seed: number, width: number, height: number, depth
 
   const isTreeAnchor = (x: number, z: number): boolean => {
     if (x < 2 || z < 2 || x >= width - 2 || z >= depth - 2 || surfaceY(x, z) < 17) return false;
+    if (Math.abs(x - spawnX) <= 2 && Math.abs(z - spawnZ) <= 2) return false;
     return randomAt(seed, x, z, 0x2c9277b5) < 0.022;
   };
 

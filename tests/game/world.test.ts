@@ -68,6 +68,17 @@ test("same seed matches while a different seed changes the sampled terrain", () 
   assert.ok(samples.some(([x, z]) => a.surfaceY(x, z) !== c.surfaceY(x, z)));
 });
 
+test("the canonical spawn column stays clear of procedural trunks and leaves", () => {
+  for (const seed of [1836020595, ...Array.from({ length: 32 }, (_, index) => index + 1)]) {
+    const world = new World(seed);
+    const x = Math.floor(world.width / 2);
+    const z = Math.floor(world.depth / 2);
+    const feetY = world.surfaceY(x, z) + 1;
+    assert.equal(world.getBlock(x, feetY, z), BLOCK.AIR, `blocked feet for seed ${seed}`);
+    assert.equal(world.getBlock(x, feetY + 1, z), BLOCK.AIR, `blocked head for seed ${seed}`);
+  }
+});
+
 test("world reads and writes stay inside the 96 by 96 by 48 bounds", () => {
   const world = new World(4137);
   assert.deepEqual({ width: world.width, height: world.height, depth: world.depth }, {
