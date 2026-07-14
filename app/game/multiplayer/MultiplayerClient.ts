@@ -594,7 +594,9 @@ export class MultiplayerClient {
   }
 
   detach(adapter: MultiplayerAdapter): void {
-    if (this.adapter === adapter) this.adapter = null;
+    if (this.adapter !== adapter) return;
+    this.adapter = null;
+    this.setPvpEnabled(false);
   }
 
   stop(): void {

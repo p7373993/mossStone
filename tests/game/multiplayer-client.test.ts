@@ -569,6 +569,61 @@ test("detach removes only the matching adapter while lease polling stays active"
   assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
 });
 
+test("detaching active gameplay opts out of PvP through one follow-up sync", async (context) => {
+  const clock = new FakeClock();
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let resolveFirstSync!: (response: Response) => void;
+  const firstSyncResponse = new Promise<Response>((resolve) => {
+    resolveFirstSync = resolve;
+  });
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (requests.length === 1) return jsonResponse(joinResponse());
+      if (requests.length === 2) return firstSyncResponse;
+      return jsonResponse(syncResponse());
+    },
+  });
+  const adapter = {
+    getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  };
+  await client.join();
+  client.start(adapter);
+  client.setPvpEnabled(true);
+
+  const firstFlight = clock.runNext();
+  context.after(async () => {
+    resolveFirstSync(jsonResponse(syncResponse()));
+    await firstFlight;
+  });
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+
+  client.detach(adapter);
+
+  assert.equal(client.isPvpEnabled(), false);
+  assert.equal(client.getSnapshot().pvpEnabled, false);
+  assert.equal(requests.length, 2);
+  assert.equal(clock.timers.size, 0);
+
+  resolveFirstSync(jsonResponse(syncResponse()));
+  await firstFlight;
+
+  assert.deepEqual(clock.delays(), [0]);
+  assert.equal(requests.length, 2);
+  await clock.runNext();
+
+  const firstBody = JSON.parse(String(requests[1]?.init?.body)) as Record<string, unknown>;
+  const followUpBody = JSON.parse(String(requests[2]?.init?.body)) as Record<string, unknown>;
+  assert.equal(firstBody.pvpEnabled, true);
+  assert.equal(followUpBody.pvpEnabled, false);
+  assert.equal("pose" in followUpBody, false);
+  assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
+});
+
 test("detaching a stale adapter preserves its active replacement", async () => {
   const clock = new FakeClock();
   const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
@@ -1289,6 +1344,7 @@ test("adapter failures cache accepted and rejected combat results without resubm
     assert.deepEqual(replayed.at(-1), outcome === "accepted"
       ? { accepted: [actionId], rejected: [] }
       : { accepted: [], rejected: [actionId] }, outcome);
+    client.setPvpEnabled(true);
     assert.notEqual(client.enqueueCombatAction(TARGET_ID), null, outcome);
   }
 });
@@ -1342,6 +1398,7 @@ test("a detached adapter replays the first rejection without a delayed accepted 
   });
   assert.deepEqual(replayed.at(-1)?.acceptedCombatActionIds, []);
   assert.deepEqual(replayed.at(-1)?.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+  client.setPvpEnabled(true);
   assert.notEqual(client.enqueueCombatAction(TARGET_ID), null);
 });
 
