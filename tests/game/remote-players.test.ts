@@ -88,8 +88,74 @@ test("remote snapshots expose cloned metadata at the current interpolated pose",
   halfway[0]!.pose.x = 99;
   halfway[0]!.name = "Mutated";
   const fresh = renderer.snapshots(1_000 + MULTIPLAYER.syncMs / 2)[0];
-  assert.equal(fresh?.pose.x, 5);
+  assert.equal(fresh?.pose.x, 10);
   assert.equal(fresh?.name, "After");
+});
+
+test("rewound and non-finite updates preserve the newest interpolation floor", () => {
+  const scene = new Scene();
+  const renderer = new RemotePlayersRenderer(scene);
+  renderer.update([remotePlayer("remote", 2, 0)], null, 0);
+  renderer.render(0);
+
+  renderer.update([
+    remotePlayer("remote", 2, 10, {
+      stateSeq: 2,
+      pose: { yaw: Math.PI / 2 },
+    }),
+  ], null, 1_000);
+  renderer.update([
+    remotePlayer("remote", 2, 20, {
+      stateSeq: 3,
+      pose: { yaw: Math.PI },
+    }),
+  ], null, 500);
+  renderer.update([
+    remotePlayer("remote", 2, 30, {
+      stateSeq: 4,
+      pose: { yaw: -Math.PI / 2 },
+    }),
+  ], null, Number.NaN);
+
+  const atNewestFloor = renderer.snapshots(1_000)[0];
+  assert.equal(atNewestFloor?.stateSeq, 4);
+  assert.equal(atNewestFloor?.pose.x, 0);
+  assert.ok(Math.abs(atNewestFloor?.pose.yaw ?? Number.NaN) < 1e-12);
+  const settled = renderer.snapshots(1_000 + MULTIPLAYER.syncMs)[0];
+  assert.equal(settled?.pose.x, 30);
+  assert.ok(Math.abs((settled?.pose.yaw ?? 0) + Math.PI / 2) < 1e-12);
+});
+
+test("rewound render and targeting snapshots never move an explorer backward", () => {
+  const scene = new Scene();
+  const renderer = new RemotePlayersRenderer(scene);
+  renderer.update([remotePlayer("remote", 2, 0)], null, 0);
+  renderer.render(0);
+  renderer.update([
+    remotePlayer("remote", 2, 10, {
+      stateSeq: 2,
+      pose: { yaw: Math.PI / 2 },
+    }),
+  ], null, 1_000);
+  renderer.render(1_000 + MULTIPLAYER.syncMs / 2);
+
+  const remote = remoteGroup(scene, "remote");
+  assert.equal(remote.position.x, 5);
+  assert.ok(Math.abs(remote.rotation.y - Math.PI / 4) < 1e-12);
+
+  renderer.render(1_200);
+  assert.equal(remote.position.x, 5);
+  assert.ok(Math.abs(remote.rotation.y - Math.PI / 4) < 1e-12);
+  assert.equal(renderer.snapshots(1_200)[0]?.pose.x, 5);
+  assert.ok(Math.abs((renderer.snapshots(1_200)[0]?.pose.yaw ?? 0) - Math.PI / 4) < 1e-12);
+
+  renderer.render(Number.NaN);
+  assert.equal(remote.position.x, 5);
+  assert.ok(Math.abs(remote.rotation.y - Math.PI / 4) < 1e-12);
+  assert.equal(renderer.snapshots(Number.NaN)[0]?.pose.x, 5);
+
+  assert.equal(renderer.snapshots(1_000 + MULTIPLAYER.syncMs)[0]?.pose.x, 10);
+  assert.equal(renderer.snapshots(1_200)[0]?.pose.x, 10);
 });
 
 test("remote yaw interpolation crosses the pi boundary by the shortest turn", () => {

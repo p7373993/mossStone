@@ -16,6 +16,7 @@ type RemoteVisual = {
   target: PlayerPose;
   startedAtMs: number;
   lastRenderedAtMs: number | null;
+  lastObservedAtMs: number;
   lastRenderedPose: PlayerPose | null;
   animatedAttackSeq: number;
   animatedHurtSeq: number;
@@ -73,14 +74,13 @@ function interpolatedPose(visual: RemoteVisual, nowMs: number): PlayerPose {
   };
 }
 
-function transitionTimestamp(visual: RemoteVisual, nowMs: number): number {
-  const current = visual.lastRenderedAtMs ?? visual.startedAtMs;
-  return Number.isFinite(nowMs) ? Math.max(current, nowMs) : current;
-}
-
-function snapshotTimestamp(visual: RemoteVisual, nowMs: number): number {
-  if (Number.isFinite(nowMs)) return nowMs;
-  return visual.lastRenderedAtMs ?? visual.startedAtMs;
+function monotonicTimestamp(visual: RemoteVisual, nowMs: number): number {
+  const floor = Math.max(
+    visual.startedAtMs,
+    visual.lastRenderedAtMs ?? Number.NEGATIVE_INFINITY,
+    visual.lastObservedAtMs,
+  );
+  return Number.isFinite(nowMs) ? Math.max(floor, nowMs) : floor;
 }
 
 export class RemotePlayersRenderer {
@@ -111,11 +111,12 @@ export class RemotePlayersRenderer {
     for (const player of selected) {
       const existing = this.visuals.get(player.id);
       if (existing) {
-        const transitionAt = transitionTimestamp(existing, nowMs);
+        const transitionAt = monotonicTimestamp(existing, nowMs);
         existing.previous = interpolatedPose(existing, transitionAt);
         existing.target = clonePose(player.pose);
         existing.latest = clonePlayer(player);
         existing.startedAtMs = transitionAt;
+        existing.lastObservedAtMs = transitionAt;
         continue;
       }
 
@@ -143,6 +144,7 @@ export class RemotePlayersRenderer {
         target: clonePose(pose),
         startedAtMs,
         lastRenderedAtMs: null,
+        lastObservedAtMs: startedAtMs,
         lastRenderedPose: null,
         animatedAttackSeq: player.attackSeq,
         animatedHurtSeq: player.hurtSeq,
@@ -154,16 +156,19 @@ export class RemotePlayersRenderer {
     if (this.disposed) return [];
     return [...this.visuals.values()]
       .toSorted((left, right) => left.latest.slot - right.latest.slot)
-      .map((visual) => clonePlayer(
-        visual.latest,
-        interpolatedPose(visual, snapshotTimestamp(visual, nowMs)),
-      ));
+      .map((visual) => {
+        const observedAt = monotonicTimestamp(visual, nowMs);
+        visual.lastObservedAtMs = observedAt;
+        return clonePlayer(visual.latest, interpolatedPose(visual, observedAt));
+      });
   }
 
   render(nowMs: number): void {
     if (this.disposed) return;
     for (const visual of this.visuals.values()) {
-      const pose = interpolatedPose(visual, snapshotTimestamp(visual, nowMs));
+      const renderedAt = monotonicTimestamp(visual, nowMs);
+      visual.lastObservedAtMs = renderedAt;
+      const pose = interpolatedPose(visual, renderedAt);
       visual.group.position.set(pose.x, pose.y, pose.z);
       visual.group.rotation.y = pose.yaw;
 
@@ -181,19 +186,14 @@ export class RemotePlayersRenderer {
         });
         visual.animatedAttackSeq = visual.latest.attackSeq;
         visual.animatedHurtSeq = visual.latest.hurtSeq;
-        if (
-          Number.isFinite(nowMs) &&
-          (visual.lastRenderedAtMs === null || nowMs >= visual.lastRenderedAtMs)
-        ) {
-          visual.lastRenderedAtMs = nowMs;
-          visual.lastRenderedPose = clonePose(pose);
-        }
+        visual.lastRenderedAtMs = renderedAt;
+        visual.lastRenderedPose = clonePose(pose);
         continue;
       }
 
       if (
-        !Number.isFinite(nowMs) ||
-        (visual.lastRenderedAtMs !== null && nowMs <= visual.lastRenderedAtMs)
+        visual.lastRenderedAtMs !== null &&
+        renderedAt <= visual.lastRenderedAtMs
       ) {
         continue;
       }
@@ -201,7 +201,7 @@ export class RemotePlayersRenderer {
       let dt = 0;
       let speed = 0;
       if (visual.lastRenderedAtMs !== null && visual.lastRenderedPose) {
-        dt = (nowMs - visual.lastRenderedAtMs) / 1_000;
+        dt = (renderedAt - visual.lastRenderedAtMs) / 1_000;
         const distance = Math.hypot(
           pose.x - visual.lastRenderedPose.x,
           pose.z - visual.lastRenderedPose.z,
@@ -216,7 +216,7 @@ export class RemotePlayersRenderer {
         attackSeq: visual.latest.attackSeq,
         hurtSeq: visual.latest.hurtSeq,
       });
-      visual.lastRenderedAtMs = nowMs;
+      visual.lastRenderedAtMs = renderedAt;
       visual.lastRenderedPose = clonePose(pose);
     }
   }
