@@ -2,11 +2,7 @@
 
 import {
   Group,
-  IcosahedronGeometry,
-  Mesh,
-  MeshStandardMaterial,
   PerspectiveCamera,
-  PointLight,
   Scene,
   Vector3,
   WebGLRenderer,
@@ -30,6 +26,12 @@ import {
 } from "./multiplayer/contracts";
 import { RemotePlayersRenderer } from "./multiplayer/RemotePlayersRenderer";
 import { ChunkRenderer, type DirtyChunk } from "./rendering/ChunkRenderer";
+import { FirstPersonRig } from "./rendering/FirstPersonRig";
+import {
+  animateGloam,
+  GloamModelFactory,
+  type GloamModel,
+} from "./rendering/GloamModel";
 import { WorldEnvironment } from "./rendering/WorldEnvironment";
 import { CreatureSystem, type CreatureSnapshot } from "./systems/CreatureSystem";
 import {
@@ -964,8 +966,7 @@ export type GameRuntimeOptions = {
 export type RuntimeSaveWarning = "storage-full" | "save-failed";
 
 type CreatureVisual = {
-  group: Group;
-  orb: Mesh;
+  model: GloamModel;
 };
 
 type PrimaryCombatTarget =
@@ -993,21 +994,8 @@ export class GameRuntime {
   private readonly audio = new AudioSystem();
   private readonly saveStore = new SaveStore();
   private readonly creatureRoot = new Group();
-  private readonly creatureGeometry = new IcosahedronGeometry(0.52, 1);
-  private readonly creatureMaterial = new MeshStandardMaterial({
-    color: 0x30464b,
-    emissive: 0x5e9b91,
-    emissiveIntensity: 0.9,
-    flatShading: true,
-    roughness: 0.72,
-  });
-  private readonly creatureFlashMaterial = new MeshStandardMaterial({
-    color: 0xffd8ad,
-    emissive: 0xff8b5c,
-    emissiveIntensity: 1.4,
-    flatShading: true,
-    roughness: 0.6,
-  });
+  private readonly gloamFactory = new GloamModelFactory();
+  private readonly firstPersonRig = new FirstPersonRig();
   private readonly creatureVisuals = new Map<number, CreatureVisual>();
   private readonly listeners = new Set<RuntimeListener>();
   private readonly pressedKeys = new Set<string>();
@@ -1025,6 +1013,7 @@ export class GameRuntime {
   private readonly pendingCombatActionIds = new Set<string>();
   private rawPrimaryDown = false;
   private consumedPrimaryPress = false;
+  private selectedFirstPersonItem: ItemId | null | undefined;
   private saveChain: Promise<void> = Promise.resolve();
   private animationFrame: number | null = null;
   private autosaveTimer: number | null = null;
@@ -1045,9 +1034,8 @@ export class GameRuntime {
     construction.add(() => this.scene.remove(this.creatureRoot));
     construction.add(() => this.creatureVisuals.clear());
     construction.add(() => this.creatureRoot.clear());
-    construction.add(() => this.creatureGeometry.dispose());
-    construction.add(() => this.creatureMaterial.dispose());
-    construction.add(() => this.creatureFlashMaterial.dispose());
+    construction.add(() => this.gloamFactory.dispose());
+    construction.add(() => this.firstPersonRig.dispose());
 
     try {
       this.core = createRuntimeCore({
@@ -1085,6 +1073,8 @@ export class GameRuntime {
       construction.add(() => this.renderer.dispose());
       this.renderer.setClearColor(0x111713, 1);
       this.camera.rotation.order = "YXZ";
+      this.mountFirstPersonRig();
+      this.syncFirstPerson(this.latestSnapshot, 0);
 
       this.controls = this.inputMode === "pointer-lock"
         ? new PointerLockControls(this.camera, this.canvas)
@@ -1190,6 +1180,9 @@ export class GameRuntime {
     const nextInput: Partial<InputState> = { ...input };
     const primaryProvided = typeof input.primary === "boolean";
     const primaryRising = input.primary === true && !this.rawPrimaryDown;
+    const playingPrimaryRising =
+      primaryRising && this.core.getSnapshot().phase === "playing";
+    if (playingPrimaryRising) this.firstPersonRig.swing();
     let target: PrimaryCombatTarget | null = null;
     if ((input.lookDirection && finiteVector(input.lookDirection)) || primaryRising) {
       target = this.resolvePrimaryCombatTarget(this.activeLookDirection, performance.now());
@@ -1200,9 +1193,8 @@ export class GameRuntime {
       if (input.primary) {
         this.rawPrimaryDown = true;
         if (
-          primaryRising &&
-          target?.kind === "pvp" &&
-          this.core.getSnapshot().phase === "playing"
+          playingPrimaryRising &&
+          target?.kind === "pvp"
         ) {
           const actionId = this.options.multiplayerClient?.enqueueCombatAction(target.playerId) ?? null;
           if (actionId) {
@@ -1271,7 +1263,8 @@ export class GameRuntime {
         this.chunks.queueDirty(this.core.consumeDirtyChunks());
         this.chunks.rebuildNext();
         this.chunks.syncDecorations((key) => this.core.isDecorationHarvested(key));
-        this.syncCreatures();
+        this.syncCreatures(elapsed);
+        this.syncFirstPerson(current, elapsed);
         this.remotePlayers.render(now);
         for (const effect of this.core.consumeEffects()) this.audio.play(effect);
 
@@ -1580,6 +1573,23 @@ export class GameRuntime {
     this.camera.position.set(eye.x, eye.y, eye.z);
   }
 
+  private mountFirstPersonRig(): void {
+    this.scene.add(this.camera);
+    this.camera.add(this.firstPersonRig.root);
+  }
+
+  private syncFirstPerson(
+    snapshot: Pick<RuntimeSnapshot, "hotbar" | "selectedSlot">,
+    dt: number,
+  ): void {
+    const selected = snapshot.hotbar[snapshot.selectedSlot]?.item ?? null;
+    if (selected !== this.selectedFirstPersonItem) {
+      this.selectedFirstPersonItem = selected;
+      this.firstPersonRig.setItem(selected);
+    }
+    this.firstPersonRig.update(dt);
+  }
+
   private resize(): void {
     if (this.disposed) return;
     const width = Math.max(1, Math.floor(this.canvas.clientWidth || window.innerWidth));
@@ -1590,28 +1600,34 @@ export class GameRuntime {
     this.camera.updateProjectionMatrix();
   }
 
-  private syncCreatures(): void {
+  private syncCreatures(dt: number): void {
     const alive = new Set<number>();
     for (const creature of this.core.creatureSnapshot()) {
       alive.add(creature.id);
       let visual = this.creatureVisuals.get(creature.id);
       if (!visual) {
-        const group = new Group();
-        const orb = new Mesh(this.creatureGeometry, this.creatureMaterial);
-        const glow = new PointLight(0x70b2a8, 0.42, 4.5, 2);
-        group.add(orb, glow);
-        this.creatureRoot.add(group);
-        visual = { group, orb };
+        const model = this.gloamFactory.create();
+        this.creatureRoot.add(model.root);
+        visual = { model };
         this.creatureVisuals.set(creature.id, visual);
       }
-      visual.group.position.set(creature.position.x, creature.position.y + 0.55, creature.position.z);
-      visual.group.rotation.y += 0.015;
-      visual.orb.material = creature.flash > 0 ? this.creatureFlashMaterial : this.creatureMaterial;
+      visual.model.root.position.set(
+        creature.position.x,
+        creature.position.y,
+        creature.position.z,
+      );
+      visual.model.root.rotation.y = creature.yaw;
+      animateGloam(visual.model, {
+        dt,
+        state: creature.state,
+        animationPhase: creature.animationPhase,
+        flash: creature.flash,
+      });
     }
 
     for (const [id, visual] of this.creatureVisuals) {
       if (alive.has(id)) continue;
-      this.creatureRoot.remove(visual.group);
+      visual.model.root.removeFromParent();
       this.creatureVisuals.delete(id);
     }
   }
@@ -1696,9 +1712,9 @@ export class GameRuntime {
         () => this.scene.remove(this.creatureRoot),
         () => this.creatureVisuals.clear(),
         () => this.creatureRoot.clear(),
-        () => this.creatureGeometry.dispose(),
-        () => this.creatureMaterial.dispose(),
-        () => this.creatureFlashMaterial.dispose(),
+        () => this.firstPersonRig.dispose(),
+        () => this.gloamFactory.dispose(),
+        () => this.scene.remove(this.camera),
         () => this.renderer.dispose(),
         () => this.scene.clear(),
       ],

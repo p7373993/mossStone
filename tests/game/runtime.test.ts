@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Group, Light, PerspectiveCamera, Scene } from "three";
 import { PLAYER_SAFETY, WORLD } from "../../app/game/config";
 import {
   applyRuntimeControlError,
@@ -21,6 +22,11 @@ import {
 } from "../../app/game/GameRuntime";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
+import {
+  GloamModelFactory,
+  type GloamModel,
+} from "../../app/game/rendering/GloamModel";
+import { FirstPersonRig } from "../../app/game/rendering/FirstPersonRig";
 import type {
   CombatEvent,
   RemotePlayer,
@@ -29,6 +35,7 @@ import type {
 } from "../../app/game/multiplayer/contracts";
 import { BLOCK, type InventorySlot, type Vec3 } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
+import type { CreatureSnapshot } from "../../app/game/systems/CreatureSystem";
 import {
   chooseSharedRuntimeRetryLaunch,
   prepareNewSharedLaunch,
@@ -664,6 +671,7 @@ function inputRuntimeHarness(options: {
   core.interaction.decorationCandidate = () => null;
 
   const enqueueCalls: string[] = [];
+  const swingCalls: string[] = [];
   const feedback = initialCombatFeedback();
   const client = {
     getSnapshot: () => ({
@@ -691,6 +699,7 @@ function inputRuntimeHarness(options: {
     consumedPrimaryPress: false,
     pressedKeys: new Set<string>(),
     pendingCombatActionIds: new Set<string>(),
+    firstPersonRig: { swing: () => swingCalls.push("swing") },
     combatFeedback: feedback,
     latestSnapshot: { ...core.getSnapshot(), combatFeedback: feedback } satisfies GameRuntimeSnapshot,
     listeners: new Set<() => void>(),
@@ -702,7 +711,7 @@ function inputRuntimeHarness(options: {
     controls: null,
     queueSave: () => Promise.resolve(),
   });
-  return { runtime, core, target, origin, forwarded, enqueueCalls, client };
+  return { runtime, core, target, origin, forwarded, enqueueCalls, swingCalls, client };
 }
 
 test("PvP targeting requires online local consent and loses tied rays to every local occluder", () => {
@@ -865,6 +874,247 @@ test("pointer input uses the current look while touch can replace it on the same
     lookDirection: { x: 1, y: 0, z: 0 },
   });
   assert.deepEqual(touch.enqueueCalls, [TARGET_PLAYER_ID]);
+});
+
+function runtimeCreature(overrides: Partial<CreatureSnapshot> = {}): CreatureSnapshot {
+  return {
+    id: 17,
+    position: { x: 4, y: 5, z: 6 },
+    health: 4,
+    flash: 0.1,
+    state: "windup",
+    yaw: 1.25,
+    animationPhase: 0.4,
+    ...overrides,
+  };
+}
+
+test("runtime maps Gloam snapshots onto named, animated, light-free shared models", () => {
+  const creatureRoot = new Group();
+  const gloamFactory = new GloamModelFactory();
+  const creatureVisuals = new Map<number, { model: GloamModel }>();
+  let snapshots: CreatureSnapshot[] = [runtimeCreature()];
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    core: { creatureSnapshot: () => snapshots },
+    creatureRoot,
+    gloamFactory,
+    creatureVisuals,
+  });
+  const syncCreatures = (GameRuntime.prototype as unknown as {
+    syncCreatures(this: typeof runtime, dt: number): void;
+  }).syncCreatures;
+
+  syncCreatures.call(runtime, 0.1);
+
+  const model = creatureVisuals.get(17)?.model;
+  assert.ok(model);
+  assert.equal(model.root.parent, creatureRoot);
+  assert.deepEqual(model.root.position.toArray(), [4, 5, 6]);
+  assert.equal(model.root.rotation.y, 1.25);
+  assert.equal(model.root.rotation.x, -0.08);
+  assert.equal(model.parts.hurtGlow.visible, true);
+  assert.ok(model.root.getObjectByName("gloam-body"));
+  assert.ok(model.root.getObjectByName("gloam-eye"));
+  assert.ok(model.root.getObjectByName("gloam-left-claw"));
+  assert.ok(model.root.getObjectByName("gloam-middle-tendril"));
+  let lights = 0;
+  model.root.traverse((object) => {
+    if (object instanceof Light) lights += 1;
+  });
+  assert.equal(lights, 0);
+
+  snapshots = [runtimeCreature({ state: "stagger", animationPhase: 0.25, flash: 0 })];
+  syncCreatures.call(runtime, 0.05);
+  assert.notEqual(model.root.rotation.z, 0);
+  assert.equal(model.parts.hurtGlow.visible, false);
+
+  snapshots = [];
+  syncCreatures.call(runtime, 0.05);
+  assert.equal(model.root.parent, null);
+  assert.equal(creatureVisuals.size, 0);
+  assert.doesNotThrow(() => gloamFactory.create());
+  gloamFactory.dispose();
+});
+
+test("runtime mounts the first-person rig under a scene-owned camera", () => {
+  const scene = new Scene();
+  const camera = new PerspectiveCamera();
+  const firstPersonRig = new FirstPersonRig();
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    scene,
+    camera,
+    firstPersonRig,
+  });
+  const mountFirstPersonRig = (GameRuntime.prototype as unknown as {
+    mountFirstPersonRig(this: typeof runtime): void;
+  }).mountFirstPersonRig;
+
+  mountFirstPersonRig.call(runtime);
+
+  assert.equal(camera.parent, scene);
+  assert.equal(firstPersonRig.root.parent, camera);
+  assert.equal(scene.getObjectByName("first-person-rig"), firstPersonRig.root);
+  firstPersonRig.dispose();
+});
+
+test("runtime caches held-item silhouettes while updating the rig every frame", () => {
+  const firstPersonRig = new FirstPersonRig();
+  const setItems: Array<string | null> = [];
+  const updates: number[] = [];
+  const originalSetItem = firstPersonRig.setItem.bind(firstPersonRig);
+  const originalUpdate = firstPersonRig.update.bind(firstPersonRig);
+  firstPersonRig.setItem = (item) => {
+    setItems.push(item);
+    originalSetItem(item);
+  };
+  firstPersonRig.update = (dt) => {
+    updates.push(dt);
+    originalUpdate(dt);
+  };
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    firstPersonRig,
+    selectedFirstPersonItem: undefined,
+  });
+  const syncFirstPerson = (GameRuntime.prototype as unknown as {
+    syncFirstPerson(
+      this: typeof runtime,
+      snapshot: Pick<GameRuntimeSnapshot, "hotbar" | "selectedSlot">,
+      dt: number,
+    ): void;
+  }).syncFirstPerson;
+  const hotbar: InventorySlot[] = [
+    { item: "stone", count: 1 },
+    { item: "stone_pick", count: 1, durability: 12 },
+    ...Array.from({ length: 6 }, () => null),
+  ];
+
+  syncFirstPerson.call(runtime, { hotbar, selectedSlot: 0 }, 0.1);
+  syncFirstPerson.call(runtime, { hotbar, selectedSlot: 0 }, 0.2);
+  syncFirstPerson.call(runtime, { hotbar, selectedSlot: 1 }, 0.3);
+  syncFirstPerson.call(runtime, { hotbar: Array.from({ length: 8 }, () => null), selectedSlot: 1 }, 0.4);
+
+  assert.deepEqual(setItems, ["stone", "stone_pick", null]);
+  assert.deepEqual(updates, [0.1, 0.2, 0.3, 0.4]);
+  assert.equal(firstPersonRig.parts.heldItem.visible, false);
+  firstPersonRig.dispose();
+});
+
+test("raw playing primary edges swing once for local, Gloam, PvP, and enqueue fallback attempts", () => {
+  const local = inputRuntimeHarness({ online: false });
+  const gloam = inputRuntimeHarness({ online: false });
+  gloam.core.creatureSnapshot = () => [runtimeCreature({
+    position: {
+      x: gloam.origin.x + 2,
+      y: gloam.origin.y - 0.5,
+      z: gloam.origin.z,
+    },
+  })];
+  const pvp = inputRuntimeHarness();
+  const fallback = inputRuntimeHarness({ enqueue: () => null });
+  const paused = inputRuntimeHarness();
+  paused.core.pause();
+  const cases = [local, gloam, pvp, fallback];
+
+  for (const candidate of cases) {
+    GameRuntime.prototype.setInput.call(candidate.runtime, {
+      primary: true,
+      lookDirection: { x: 1, y: 0, z: 0 },
+    });
+    GameRuntime.prototype.setInput.call(candidate.runtime, { primary: true });
+    assert.deepEqual(candidate.swingCalls, ["swing"]);
+  }
+  GameRuntime.prototype.setInput.call(paused.runtime, {
+    primary: true,
+    lookDirection: { x: 1, y: 0, z: 0 },
+  });
+  assert.deepEqual(paused.swingCalls, []);
+
+  GameRuntime.prototype.setInput.call(local.runtime, { primary: false });
+  GameRuntime.prototype.setInput.call(local.runtime, { primary: true });
+  assert.deepEqual(local.swingCalls, ["swing", "swing"]);
+});
+
+test("constructor rollback and normal teardown dispose both model owners exactly once", async () => {
+  const originalFactoryDispose = GloamModelFactory.prototype.dispose;
+  const originalRigDispose = FirstPersonRig.prototype.dispose;
+  let rollbackFactoryDisposals = 0;
+  let rollbackRigDisposals = 0;
+  GloamModelFactory.prototype.dispose = function disposeFactoryForRollback() {
+    rollbackFactoryDisposals += 1;
+    originalFactoryDispose.call(this);
+  };
+  FirstPersonRig.prototype.dispose = function disposeRigForRollback() {
+    rollbackRigDisposals += 1;
+    originalRigDispose.call(this);
+  };
+  try {
+    assert.throws(() => new GameRuntime({} as HTMLCanvasElement, {
+      seed: 9,
+      save: null,
+      onSaveError: () => undefined,
+    }));
+  } finally {
+    GloamModelFactory.prototype.dispose = originalFactoryDispose;
+    FirstPersonRig.prototype.dispose = originalRigDispose;
+  }
+  assert.equal(rollbackFactoryDisposals, 1);
+  assert.equal(rollbackRigDisposals, 1);
+
+  const gloamFactory = new GloamModelFactory();
+  const firstPersonRig = new FirstPersonRig();
+  let factoryDisposals = 0;
+  let rigDisposals = 0;
+  const disposeFactory = gloamFactory.dispose.bind(gloamFactory);
+  const disposeRig = firstPersonRig.dispose.bind(firstPersonRig);
+  gloamFactory.dispose = () => {
+    factoryDisposals += 1;
+    disposeFactory();
+  };
+  firstPersonRig.dispose = () => {
+    rigDisposals += 1;
+    disposeRig();
+  };
+  const scene = new Scene();
+  const camera = new PerspectiveCamera();
+  scene.add(camera);
+  camera.add(firstPersonRig.root);
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    disposed: false,
+    disposePromise: null,
+    core: {
+      cancelPendingWorldAction: () => null,
+    },
+    options: {},
+    multiplayerAdapter: null,
+    animationFrame: null,
+    autosaveTimer: null,
+    queueSave: () => Promise.resolve(),
+    audio: { close: () => Promise.resolve() },
+    controls: null,
+    unsubscribeCore: () => undefined,
+    listeners: new Set(),
+    chunks: { dispose: () => undefined },
+    environment: { dispose: () => undefined },
+    remotePlayers: { dispose: () => undefined },
+    scene,
+    camera,
+    creatureRoot: new Group(),
+    creatureVisuals: new Map(),
+    gloamFactory,
+    firstPersonRig,
+    renderer: { dispose: () => undefined },
+    detachListeners: () => undefined,
+    stopRuntimeLoop: () => undefined,
+  });
+
+  const firstDispose = GameRuntime.prototype.dispose.call(runtime);
+  const secondDispose = GameRuntime.prototype.dispose.call(runtime);
+  assert.equal(firstDispose, secondDispose);
+  await firstDispose;
+
+  assert.equal(factoryDisposals, 1);
+  assert.equal(rigDisposals, 1);
+  assert.equal(firstPersonRig.root.parent, null);
 });
 
 test("rejected optimistic break restores its canonical block and full inventory", () => {
