@@ -14,6 +14,8 @@
 - Raise the multiplayer protocol from `1` to `2`; v1 bodies must fail with `PROTOCOL_MISMATCH`.
 - PvP defaults to off and requires both players to opt in; `P` and an accessible HUD/touch button toggle it.
 - Server-owned PvP constants are range `3.2`, damage `2`, cooldown `750ms`, and combat event TTL `300_000ms`.
+- Every combat action carries an authenticated-player-scoped monotonic `attackSeq`; the slot high-water mark survives event TTL cleanup and prevents replay without an unbounded receipt table.
+- Damage bookkeeping is atomic: an `AFTER INSERT` D1 trigger increments the target `hurt_seq` exactly once in the same transaction as a newly inserted combat event.
 - Never trust client damage, coordinates for another player, colors, names, cooldowns, or health.
 - Keep Gloams local, night-only, and capped at `4`; do not add per-frame D1 monster writes.
 - Reuse Three.js primitives and shared geometry/material; do not add Yuka, three-pathfinding, glTF assets, or per-entity lights.
@@ -217,7 +219,7 @@ assert.deepEqual(parseSyncRequest({
   ackRevision: 3,
   combatAckRevision: 7,
   pvpEnabled: true,
-  combatActions: [{ actionId: VALID_UUID, targetPlayerId: TARGET_UUID }],
+  combatActions: [{ actionId: VALID_UUID, targetPlayerId: TARGET_UUID, attackSeq: 1 }],
 }), {
   ok: true,
   value: {
@@ -226,13 +228,13 @@ assert.deepEqual(parseSyncRequest({
     ackRevision: 3,
     combatAckRevision: 7,
     pvpEnabled: true,
-    combatActions: [{ actionId: VALID_UUID, targetPlayerId: TARGET_UUID }],
+    combatActions: [{ actionId: VALID_UUID, targetPlayerId: TARGET_UUID, attackSeq: 1 }],
   },
 });
 assert.equal(parseSyncRequest({ protocol: 1 }).ok, false);
 ```
 
-Assert negative/fractional ack, non-boolean stance, malformed target IDs, duplicate IDs, more than one combat action, and unknown keys fail. Self-target rejection belongs to the authenticated client/Worker tests because the wire parser does not know the caller ID.
+Assert negative/fractional ack, non-boolean stance, malformed target IDs, missing/zero/fractional `attackSeq`, duplicate IDs, more than one combat action, and unknown keys fail. Self-target rejection belongs to the authenticated client/Worker tests because the wire parser does not know the caller ID.
 
 - [ ] **Step 2: Run contract tests and record RED**
 
@@ -245,7 +247,7 @@ Expected: FAIL because protocol 2 combat fields and constants are absent.
 Use exact wire types:
 
 ```ts
-export type CombatAction = { actionId: string; targetPlayerId: string };
+export type CombatAction = { actionId: string; targetPlayerId: string; attackSeq: number };
 export type CombatEvent = {
   revision: number;
   actionId: string;
@@ -265,7 +267,7 @@ Add `pvpEnabled`, `attackSeq`, `hurtSeq` to `RemotePlayer`; require `combatAckRe
 
 Run: `pnpm db:generate -- --name combat_stance`
 
-Expected: `drizzle/0003_combat_stance.sql` and matching snapshot/journal entries contain only the six slot columns, combat table, foreign key, and two indexes. If Drizzle emits a different numeric prefix because the journal advanced, rename neither file; update this plan checkbox with the generated exact name before commit.
+Expected: `drizzle/0003_combat_stance.sql` and matching snapshot/journal entries contain the six slot columns, combat table, foreign key, and two indexes. Add and inspect an explicit `AFTER INSERT` trigger that increments the active target slot's `hurt_seq`; Drizzle metadata does not model this trigger. If Drizzle emits a different numeric prefix because the journal advanced, rename neither file; update this plan checkbox with the generated exact name before commit.
 
 - [ ] **Step 5: Run contract tests and TypeScript build**
 
@@ -287,6 +289,9 @@ git commit -m "feat: define multiplayer combat protocol"
 **Files:**
 - Modify: `worker/multiplayer.ts`
 - Modify: `tests/game/multiplayer-worker.test.ts`
+- Modify: `app/game/multiplayer/contracts.ts`
+- Modify: `tests/game/multiplayer-contracts.test.ts`
+- Modify: `drizzle/0003_combat_stance.sql`
 
 **Interfaces:**
 - Consumes: Task 3 protocol and schema.
@@ -300,21 +305,21 @@ Create two joined sessions and assert:
 ```ts
 const rejected = await sync(attacker, {
   pvpEnabled: true,
-  combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
 });
 assert.deepEqual(rejected.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
 
 await sync(target, { pvpEnabled: true });
 const accepted = await sync(attacker, {
   pvpEnabled: true,
-  combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
 });
 assert.deepEqual(accepted.acceptedCombatActionIds, [actionId]);
 const damage = await sync(target, { pvpEnabled: true, combatAckRevision: 0 });
 assert.equal(damage.combatEvents[0]!.damage, 2);
 ```
 
-Add independent cases for 3.21-block range rejection, behind-the-attacker rejection, 749ms cooldown rejection, inactive target, same-owner retry success, other-owner action ID collision rejection, simultaneous claim isolation through `last_attack_action_id`, monotonic/clamped ack, and 5-minute cleanup.
+Add independent cases for exact 3.2-block acceptance, 3.21-block rejection, behind-the-attacker rejection, 749ms cooldown rejection, self/nonexistent/inactive targets, same-owner retry success, other-owner action ID collision rejection, stale consent sync rejection, sequential and future-gap `attackSeq` handling, simultaneous claim isolation, atomic one-time `hurt_seq`, ordered multiple events, monotonic/clamped ack, 5-minute cleanup, and retry after cleanup without a second damage event.
 
 - [ ] **Step 2: Run Worker tests and record RED**
 
@@ -334,7 +339,7 @@ const aimed = distance > 0 && ((-Math.sin(attacker.yaw) * dx) + (-Math.cos(attac
   / Math.hypot(dx, dz) >= Math.SQRT1_2;
 ```
 
-Renew pose/stance/acks first. For a new valid attack, conditionally set `last_attack_at_ms`, `last_attack_action_id`, and increment `attack_seq`; insert only when the row still owns that action ID; then increment the target `hurt_seq`. Deduplicate by action id plus attacker/target ownership. Select only events for the authenticated target above its stored ack, ordered by revision. Delete events older than `MULTIPLAYER.combatEventTtlMs` only from an authenticated lease.
+Renew pose/stance/acks first, sequence-gating pose and stance together so stale syncs cannot roll consent back. For a new valid attack require `attackSeq === stored attack_seq + 1`, then conditionally set `last_attack_at_ms`, `last_attack_action_id`, and the supplied `attack_seq`; insert only when the row still owns that exact action and sequence. Treat only the same attacker's current sequence plus matching action id as an idempotent retry; reject old and future-gap sequences. Let the `combat_events` insert trigger increment target `hurt_seq` atomically and exactly once. Select only events for the authenticated target above its stored ack, ordered by revision. Delete events older than `MULTIPLAYER.combatEventTtlMs` only from an authenticated lease; the slot sequence high-water mark continues to reject replay after cleanup.
 
 - [ ] **Step 4: Run Worker and contract suites**
 
@@ -386,7 +391,7 @@ Expected: FAIL with missing combat methods and v2 response parser fields.
 
 - [ ] **Step 3: Implement queue and response parsing**
 
-Store stance and one pending action separately from world actions. Use `crypto.randomUUID()` only inside `enqueueCombatAction`; reject self, offline, non-opted-in, and second pending targets by returning `null`. Parse every combat response field strictly before updating the snapshot. After adapter success, advance combat ack to the returned maximum revision and clear only IDs explicitly accepted/rejected by the server.
+Store stance and one pending action separately from world actions. Use `crypto.randomUUID()` only inside `enqueueCombatAction`; snapshot the pending action's `attackSeq` as `self.attackSeq + 1` and preserve both ID and sequence across retries. Reject self, offline, non-opted-in, and second pending targets by returning `null`. Parse every combat response field strictly before updating the snapshot. After adapter success, advance combat ack to the returned maximum revision and clear only IDs explicitly accepted/rejected by the server.
 
 - [ ] **Step 4: Run client, contract, and Worker tests**
 

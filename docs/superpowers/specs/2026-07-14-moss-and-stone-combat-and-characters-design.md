@@ -88,7 +88,7 @@ sync 요청 추가 필드:
 
 - `combatAckRevision`
 - `pvpEnabled`
-- 최대 한 개의 `combatActions: [{ actionId, targetPlayerId }]`
+- 최대 한 개의 `combatActions: [{ actionId, targetPlayerId, attackSeq }]`. `attackSeq`는 인증된 공격자별로 1씩 증가하며 재시도 시 같은 값을 유지한다.
 
 sync 응답 추가 필드:
 
@@ -100,11 +100,12 @@ sync 응답 추가 필드:
 처리 순서:
 
 1. 인증, body 크기, strict key, UUID/플레이어 id/정수 범위를 검증한다.
-2. pose, 결투 상태, world revision ack와 combat revision ack를 단조 증가로 갱신한다.
+2. pose와 결투 상태를 같은 `state_seq` 순서로 갱신하고, world revision ack와 combat revision ack를 단조 증가로 갱신한다. 오래된 sync는 최신 결투 동의를 되돌릴 수 없다.
 3. 공격이 있으면 갱신된 공격자와 대상 row를 읽어 활성 상태·거리·방향을 계산한다.
-4. 조건을 통과하면 `last_attack_action_id`를 함께 쓰는 조건부 쿨다운 claim과 이벤트 insert를 D1 batch로 실행한다. 동시에 온 요청은 자신이 claim한 action id와 일치할 때만 insert할 수 있고, 같은 action id 재시도는 같은 공격자에게만 멱등 성공한다.
-5. 대상에게 아직 ack되지 않은 이벤트만 revision 순으로 돌려준다.
-6. 전투 이벤트는 5분 뒤 정리한다. 이미 ack된 이벤트를 다시 적용하지 않는다.
+4. `attackSeq === stored attack_seq + 1`인 새 공격만 조건부 쿨다운 claim과 이벤트 insert를 D1 batch로 실행한다. 같은 공격자의 같은 `attackSeq`와 action id 재시도만 멱등 성공하며, 과거·건너뛴 sequence와 다른 소유자의 action id 충돌은 거절한다.
+5. `combat_events` insert의 D1 trigger가 같은 트랜잭션에서 대상 `hurt_seq`를 정확히 한 번 증가시킨다. 이벤트 insert가 충돌로 생략되면 trigger도 실행되지 않는다.
+6. 대상에게 아직 ack되지 않은 이벤트만 revision 순으로 돌려준다.
+7. 전투 이벤트는 5분 뒤 정리한다. 삭제 뒤에도 공격자별 `attack_seq` high-water mark가 남아 같은 공격을 다시 피해로 만들지 못한다.
 
 ## 몬스터 AI와 전투
 
@@ -141,9 +142,9 @@ Gloam은 최대 네 마리와 야간 전용이라는 기존 한계를 유지하�
 
 - 네트워크 예외는 WebGL 루프 밖에서 처리하고 재연결 상태로 흡수한다.
 - 서버는 클라이언트가 보낸 피해량, 위치, 색상, 이름을 신뢰하지 않는다.
-- body 크기 제한, strict JSON keys, bearer token hash, 활성 lease, action UUID와 멱등성 규칙을 유지한다.
+- body 크기 제한, strict JSON keys, bearer token hash, 활성 lease, action UUID와 공격자별 단조 `attackSeq` 멱등성 규칙을 유지한다.
 - 결투 공격은 클릭 시에만 발생하고 서버 쿨다운이 있으므로 일반 pose sync보다 D1 쓰기를 폭증시키지 않는다.
-- 전투 이벤트 TTL과 대상별 ack로 테이블 증가와 재전송을 제한한다.
+- 전투 이벤트 TTL과 대상별 ack로 테이블 증가와 재전송을 제한하고, TTL 이후 replay 방지는 bounded slot high-water mark가 담당한다.
 - 캐릭터 9명과 Gloam 4마리의 geometry/material을 공유하고 개별 PointLight를 만들지 않는다.
 - MOSS & STONE 고유 이름, 비율, 색, 모델을 사용하며 Minecraft 스킨·텍스처·소리·코드를 사용하지 않는다.
 
@@ -153,8 +154,8 @@ Gloam은 최대 네 마리와 야간 전용이라는 기존 한계를 유지하�
 
 - 경사·하강·벽·막다른 길에서 Gloam의 surface-aware 이동
 - 상태 전이, 공격 예고, 범위 이탈 빗나감, 쿨다운, stagger, 실제 피해
-- PvP 계약 strict parsing, protocol 2, 잘못된 combat ack/action 거절
-- D1 양쪽 opt-in, 거리, 시야, 쿨다운, 비활성 대상, action 재시도 소유권, TTL, ack 단조성
+- PvP 계약 strict parsing, protocol 2, 잘못된 combat ack/action/attack sequence 거절
+- D1 양쪽 opt-in, stale sync 동의 순서, 정확한 경계 거리, 시야, 쿨다운, 비활성·자기·없는 대상, action 재시도 소유권, TTL 뒤 replay, atomic hurt trigger, ack 단조성과 다중 이벤트 순서
 - 클라이언트 즉시 sync 예약, 중복 이벤트 방지, 재연결 시 queue 보존
 - 런타임 PvP 피해가 기존 체력·사망·부활·효과에 연결되는지 확인
 - 캐릭터 공유 자원, 9명 상한, 보행/공격/피격 애니메이션, dispose
