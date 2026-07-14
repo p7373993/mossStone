@@ -45,20 +45,35 @@ function jsonRequest(path: string, body: unknown, token?: string): Request {
 
 async function join(db: D1Database, sessionToken?: string): Promise<{ response: Response; body: JoinResponse }> {
   const response = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/join", {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     ...(sessionToken === undefined ? {} : { sessionToken }),
   }), db);
   return { response, body: await response.json() as JoinResponse };
 }
 
 async function sync(db: D1Database, token: string, body: Record<string, unknown>): Promise<{ response: Response; body: SyncResponse }> {
-  const response = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", body, token), db);
+  const response = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
+    ...body,
+    protocol: MULTIPLAYER.protocol,
+    combatAckRevision: body.combatAckRevision ?? 0,
+    pvpEnabled: body.pvpEnabled ?? false,
+  }, token), db);
   return { response, body: await response.json() as SyncResponse };
 }
 
 function assertJsonHeaders(response: Response): void {
   assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
+}
+
+async function atTime<T>(now: number, operation: () => Promise<T>): Promise<T> {
+  const originalNow = Date.now;
+  Date.now = () => now;
+  try {
+    return await operation();
+  } finally {
+    Date.now = originalNow;
+  }
 }
 
 test("join initializes the canonical room, resumes a token and caps active slots", { concurrency: false }, async (t) => {
@@ -97,10 +112,435 @@ test("join initializes the canonical room, resumes a token and caps active slots
   for (let index = 1; index < 10; index += 1) joins.push((await join(db)).body);
   assert.deepEqual(joins.map((entry) => entry.self.slot), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
-  const full = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/join", { protocol: 1 }), db);
+  const full = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/join", { protocol: MULTIPLAYER.protocol }), db);
   assert.equal(full.status, 409);
   assertJsonHeaders(full);
   assert.deepEqual(await full.json(), { code: "ROOM_FULL", active: 10, maxPlayers: 10 });
+});
+
+test("join maps combat defaults and both players must opt in before damage is delivered", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  const initialAttacker = attacker.players.find((player) => player.id === attacker.self.id);
+  assert.deepEqual(
+    initialAttacker && {
+      pvpEnabled: initialAttacker.pvpEnabled,
+      attackSeq: initialAttacker.attackSeq,
+      hurtSeq: initialAttacker.hurtSeq,
+    },
+    { pvpEnabled: false, attackSeq: 0, hurtSeq: 0 },
+  );
+
+  await sync(db, attacker.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 1,
+    ackRevision: 0,
+    combatAckRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 10, y: 20, z: 10, yaw: 0, pitch: 0 },
+  });
+  const actionId = "10101010-1010-4010-8010-101010101010";
+  const rejected = await sync(db, attacker.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(rejected.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+
+  await sync(db, target.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 10, y: 20, z: 8, yaw: Math.PI, pitch: 0 },
+  });
+  const attackerOffId = "11101010-1010-4010-8010-101010101010";
+  const attackerOff = await sync(db, attacker.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 3,
+    ackRevision: 0,
+    pvpEnabled: false,
+    combatActions: [{ actionId: attackerOffId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(attackerOff.body.rejectedCombatActions, [{ actionId: attackerOffId, reason: "NOT_READY" }]);
+  const accepted = await sync(db, attacker.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 4,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(accepted.body.acceptedCombatActionIds, [actionId]);
+  const attackerView = accepted.body.players.find((player) => player.id === attacker.self.id);
+  const targetView = accepted.body.players.find((player) => player.id === target.self.id);
+  assert.equal(attackerView?.attackSeq, 1);
+  assert.equal(targetView?.hurtSeq, 1);
+
+  const damage = await sync(db, target.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 2,
+    ackRevision: 0,
+    combatAckRevision: 0,
+    pvpEnabled: true,
+  });
+  assert.equal(damage.body.combatEvents[0]?.actionId, actionId);
+  assert.equal(damage.body.combatEvents[0]?.damage, MULTIPLAYER.combatDamage);
+});
+
+test("combat uses full 3D range and rejects targets beyond 3.2 blocks", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 20, y: 20, z: 20, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 20, y: 20, z: 16.79, yaw: Math.PI, pitch: 0 },
+  });
+  const horizontalId = "20202020-2020-4020-8020-202020202020";
+  const horizontal = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: horizontalId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(horizontal.body.rejectedCombatActions, [{ actionId: horizontalId, reason: "OUT_OF_RANGE" }]);
+
+  await sync(db, target.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 20, y: 21, z: 16.9, yaw: Math.PI, pitch: 0 },
+  });
+  const verticalId = "21212121-2121-4121-8121-212121212121";
+  const vertical = await sync(db, attacker.self.token, {
+    seq: 3,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(vertical.body.rejectedCombatActions, [{ actionId: verticalId, reason: "OUT_OF_RANGE" }]);
+});
+
+test("combat rejects targets behind the attacker and with zero horizontal separation", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 20, z: 30, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 20, z: 28, yaw: 0, pitch: 0 },
+  });
+  const behindId = "30303030-3030-4030-8030-303030303030";
+  const behind = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 20, z: 30, yaw: Math.PI, pitch: 0 },
+    combatActions: [{ actionId: behindId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(behind.body.rejectedCombatActions, [{ actionId: behindId, reason: "NOT_AIMED" }]);
+
+  await sync(db, target.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 21, z: 30, yaw: 0, pitch: 0 },
+  });
+  const verticalId = "31313131-3131-4131-8131-313131313131";
+  const vertical = await sync(db, attacker.self.token, {
+    seq: 3,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 20, z: 30, yaw: 0, pitch: 0 },
+    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(vertical.body.rejectedCombatActions, [{ actionId: verticalId, reason: "NOT_AIMED" }]);
+});
+
+test("combat rejects 749ms cooldown and accepts the 750ms boundary", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 40, y: 20, z: 40, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 40, y: 20, z: 38, yaw: Math.PI, pitch: 0 },
+  });
+  const startedAt = Date.now();
+  const firstId = "40404040-4040-4040-8040-404040404040";
+  const first = await atTime(startedAt, () => sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: firstId, targetPlayerId: target.self.id }],
+  }));
+  assert.deepEqual(first.body.acceptedCombatActionIds, [firstId]);
+
+  const earlyId = "41414141-4141-4141-8141-414141414141";
+  const early = await atTime(startedAt + 749, () => sync(db, attacker.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: earlyId, targetPlayerId: target.self.id }],
+  }));
+  assert.deepEqual(early.body.rejectedCombatActions, [{ actionId: earlyId, reason: "COOLDOWN" }]);
+
+  const boundaryId = "42424242-4242-4242-8242-424242424242";
+  const boundary = await atTime(startedAt + 750, () => sync(db, attacker.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: boundaryId, targetPlayerId: target.self.id }],
+  }));
+  assert.deepEqual(boundary.body.acceptedCombatActionIds, [boundaryId]);
+});
+
+test("combat rejects an inactive target", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 50, y: 20, z: 50, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 50, y: 20, z: 48, yaw: Math.PI, pitch: 0 },
+  });
+  await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?")
+    .bind(target.self.id)
+    .run();
+  const actionId = "50505050-5050-4050-8050-505050505050";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  });
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "TARGET_GONE" }]);
+});
+
+test("combat retries exact ownership idempotently and rejects action-id ownership collisions", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  const other = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 60, y: 20, z: 60, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 60, y: 20, z: 58, yaw: Math.PI, pitch: 0 },
+  });
+  await sync(db, other.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 61, y: 20, z: 58, yaw: Math.PI, pitch: 0 },
+  });
+  const actionId = "60606060-6060-4060-8060-606060606060";
+  const action = { actionId, targetPlayerId: target.self.id };
+  const accepted = await sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true, combatActions: [action],
+  });
+  assert.deepEqual(accepted.body.acceptedCombatActionIds, [actionId]);
+  const retried = await sync(db, attacker.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true, combatActions: [action],
+  });
+  assert.deepEqual(retried.body.acceptedCombatActionIds, [actionId]);
+
+  const otherAttacker = await sync(db, other.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true, combatActions: [action],
+  });
+  assert.deepEqual(otherAttacker.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+  const otherTarget = await sync(db, attacker.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: other.self.id }],
+  });
+  assert.deepEqual(otherTarget.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+
+  const eventCount = await db.prepare("SELECT COUNT(*) AS count FROM combat_events")
+    .first<{ count: number }>();
+  const sequences = await db.prepare(`
+    SELECT player_id, attack_seq, hurt_seq FROM room_slots WHERE player_id IN (?, ?) ORDER BY player_id
+  `).bind(attacker.self.id, target.self.id).all<{ player_id: string; attack_seq: number; hurt_seq: number }>();
+  assert.equal(eventCount?.count, 1);
+  assert.equal(sequences.results.find((row) => row.player_id === attacker.self.id)?.attack_seq, 1);
+  assert.equal(sequences.results.find((row) => row.player_id === target.self.id)?.hurt_seq, 1);
+});
+
+test("same-millisecond concurrent attacks insert only the exact claimed action", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 70, y: 20, z: 70, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 70, y: 20, z: 68, yaw: Math.PI, pitch: 0 },
+  });
+  const now = Date.now();
+  const actionIds = [
+    "70707070-7070-4070-8070-707070707070",
+    "71717171-7171-4171-8171-717171717171",
+  ];
+  const results = await atTime(now, () => Promise.all(actionIds.map((actionId) => sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+  }))));
+  const accepted = results.flatMap((result) => result.body.acceptedCombatActionIds);
+  const rejected = results.flatMap((result) => result.body.rejectedCombatActions);
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(rejected, [{ actionId: actionIds.find((id) => id !== accepted[0])!, reason: "COOLDOWN" }]);
+  const event = await db.prepare("SELECT action_id FROM combat_events").first<{ action_id: string }>();
+  const slot = await db.prepare(`
+    SELECT last_attack_action_id, attack_seq FROM room_slots WHERE player_id = ?
+  `).bind(attacker.self.id).first<{ last_attack_action_id: string; attack_seq: number }>();
+  const targetSlot = await db.prepare("SELECT hurt_seq FROM room_slots WHERE player_id = ?")
+    .bind(target.self.id)
+    .first<{ hurt_seq: number }>();
+  assert.equal(event?.action_id, accepted[0]);
+  assert.equal(slot?.last_attack_action_id, accepted[0]);
+  assert.equal(slot?.attack_seq, 1);
+  assert.equal(targetSlot?.hurt_seq, 1);
+});
+
+test("combat acknowledgements are target-only, monotonic and clamped", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const firstTarget = (await join(db)).body;
+  const secondTarget = (await join(db)).body;
+  await db.batch([
+    db.prepare(`
+      INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
+      VALUES (?, 'main', ?, ?, 2, ?)
+    `).bind("80808080-8080-4080-8080-808080808080", attacker.self.id, firstTarget.self.id, Date.now()),
+    db.prepare(`
+      INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
+      VALUES (?, 'main', ?, ?, 2, ?)
+    `).bind("81818181-8181-4181-8181-818181818181", attacker.self.id, secondTarget.self.id, Date.now()),
+  ]);
+
+  const clamped = await sync(db, firstTarget.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 999, pvpEnabled: false,
+  });
+  assert.deepEqual(clamped.body.combatEvents, []);
+  await sync(db, firstTarget.self.token, {
+    seq: 2, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  });
+  const secondDelivery = await sync(db, secondTarget.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  });
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 999, pvpEnabled: false,
+  });
+  const ackRows = await db.prepare(`
+    SELECT player_id, combat_ack_revision FROM room_slots WHERE player_id IN (?, ?, ?)
+  `).bind(attacker.self.id, firstTarget.self.id, secondTarget.self.id)
+    .all<{ player_id: string; combat_ack_revision: number }>();
+  const ackByPlayer = new Map(ackRows.results.map((row) => [row.player_id, row.combat_ack_revision]));
+  assert.equal(ackByPlayer.get(firstTarget.self.id), 1);
+  assert.equal(ackByPlayer.get(secondTarget.self.id), 0);
+  assert.equal(ackByPlayer.get(attacker.self.id), 0);
+  assert.deepEqual(secondDelivery.body.combatEvents.map((event) => event.revision), [2]);
+});
+
+test("combat event TTL cleanup requires an authenticated active lease", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const cleaner = (await join(db)).body;
+  const target = (await join(db)).body;
+  const now = Date.now();
+  const actionId = "90909090-9090-4090-8090-909090909090";
+  await db.prepare(`
+    INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
+    VALUES (?, 'main', ?, ?, 2, ?)
+  `).bind(actionId, cleaner.self.id, target.self.id, now - MULTIPLAYER.combatEventTtlMs).run();
+  const boundary = await atTime(now, () => sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  }));
+  assert.deepEqual(boundary.body.combatEvents.map((event) => event.actionId), [actionId]);
+
+  await db.prepare("UPDATE combat_events SET created_at_ms = ? WHERE action_id = ?")
+    .bind(now - MULTIPLAYER.combatEventTtlMs - 1, actionId)
+    .run();
+  await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?")
+    .bind(target.self.id)
+    .run();
+  const unauthorized = await atTime(now, () => sync(db, target.self.token, {
+    seq: 2, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  }));
+  assert.equal(unauthorized.response.status, 401);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 1);
+
+  await atTime(now, () => sync(db, cleaner.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  }));
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 0);
+});
+
+test("join disables PvP and slot reuse resets all combat ownership state", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const original = (await join(db)).body;
+  const oldActionId = "91919191-9191-4191-8191-919191919191";
+  await db.prepare(`
+    UPDATE room_slots SET pvp_enabled = 1, combat_ack_revision = 9, last_attack_at_ms = 123,
+      last_attack_action_id = ?, attack_seq = 4, hurt_seq = 5
+    WHERE player_id = ?
+  `).bind(oldActionId, original.self.id).run();
+  const resumed = (await join(db, original.self.token)).body;
+  const resumedPlayer = resumed.players.find((player) => player.id === original.self.id);
+  assert.equal(resumedPlayer?.pvpEnabled, false);
+  assert.equal(resumedPlayer?.attackSeq, 4);
+  assert.equal(resumedPlayer?.hurtSeq, 5);
+
+  await db.prepare(`
+    INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
+    VALUES (?, 'main', 'old-attacker', ?, 2, ?)
+  `).bind("92929292-9292-4292-8292-929292929292", original.self.id, Date.now()).run();
+  await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?")
+    .bind(original.self.id)
+    .run();
+  const replacement = (await join(db)).body;
+  assert.equal(replacement.self.slot, original.self.slot);
+  assert.notEqual(replacement.self.id, original.self.id);
+  const row = await db.prepare(`
+    SELECT pvp_enabled, combat_ack_revision, last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq
+    FROM room_slots WHERE player_id = ?
+  `).bind(replacement.self.id).first<{
+    pvp_enabled: number;
+    combat_ack_revision: number;
+    last_attack_at_ms: number;
+    last_attack_action_id: string | null;
+    attack_seq: number;
+    hurt_seq: number;
+  }>();
+  assert.deepEqual(row, {
+    pvp_enabled: 0,
+    combat_ack_revision: 0,
+    last_attack_at_ms: 0,
+    last_attack_action_id: null,
+    attack_seq: 0,
+    hurt_seq: 0,
+  });
+  const replacementSync = await sync(db, replacement.self.token, {
+    seq: 1, ackRevision: 0, combatAckRevision: 999, pvpEnabled: false,
+  });
+  assert.deepEqual(replacementSync.body.combatEvents, []);
 });
 
 test("sync authenticates leases, orders poses and applies idempotent expected-block actions", { concurrency: false }, async (t) => {
@@ -109,7 +549,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
   const second = (await join(db)).body;
 
   const unauthorized = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
   }), db);
@@ -121,7 +561,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     .bind(protectedLease, protectedLease, first.self.id)
     .run();
   const posed = await sync(db, first.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: 0,
     pose: { x: 10.5, y: 20, z: 30.5, yaw: 1, pitch: 0.25 },
@@ -136,7 +576,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
   assert.ok((renewedSlot?.updated_at_ms ?? 0) >= protectedLease);
 
   const stale = await sync(db, first.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
     pose: { x: 40, y: 20, z: 40, yaw: 0, pitch: 0 },
@@ -153,7 +593,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     block: BLOCK.AIR,
   };
   const accepted = await sync(db, first.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 3,
     ackRevision: 0,
     actions: [breakAction],
@@ -164,7 +604,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
   assert.equal(accepted.body.edits[0]?.revision, 1);
 
   const replayed = await sync(db, first.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 4,
     ackRevision: 0,
     actions: [breakAction],
@@ -177,7 +617,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
     actionId: "22222222-2222-4222-8222-222222222222",
   };
   const rejected = await sync(db, second.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
     actions: [conflictAction],
@@ -197,9 +637,11 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
 
   await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?").bind(first.self.id).run();
   const expired = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 5,
     ackRevision: 1,
+    combatAckRevision: 0,
+    pvpEnabled: false,
   }, first.self.token), db);
   assert.equal(expired.status, 401);
 });
@@ -216,7 +658,7 @@ test("an action retry stays idempotent when the same token resumes in a new slot
     block: BLOCK.AIR,
   };
   const accepted = await sync(db, original.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
     actions: [action],
@@ -233,7 +675,7 @@ test("an action retry stays idempotent when the same token resumes in a new slot
   assert.notEqual(resumed.self.slot, original.self.slot);
 
   const replayed = await sync(db, resumed.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: 0,
     actions: [action],
@@ -254,9 +696,11 @@ test("sync validates action shape and the canonical procedural baseline", { conc
   assert.notEqual(baseline, BLOCK.AIR);
 
   const forged = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
+    combatAckRevision: 0,
+    pvpEnabled: false,
     actions: [{
       actionId: "33333333-3333-4333-8333-333333333333",
       kind: "place",
@@ -276,7 +720,7 @@ test("sync validates action shape and the canonical procedural baseline", { conc
     block: BLOCK.DIRT,
   };
   const rejected = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: 0,
     actions: [solidCellPlace],
@@ -297,7 +741,7 @@ test("sync validates action shape and the canonical procedural baseline", { conc
     block: BLOCK.AIR,
   };
   const broken = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 3,
     ackRevision: 0,
     actions: [validBreak],
@@ -312,7 +756,7 @@ test("sync validates action shape and the canonical procedural baseline", { conc
     block: BLOCK.AMBER_LAMP,
   };
   const placed = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 4,
     ackRevision: broken.body.revision,
     actions: [validPlace],
@@ -335,7 +779,7 @@ test("sync clamps a session's acknowledged revision monotonically", { concurrenc
     block: BLOCK.AIR,
   };
   const changed = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
     actions: [action],
@@ -343,14 +787,14 @@ test("sync clamps a session's acknowledged revision monotonically", { concurrenc
   assert.equal(changed.body.revision, 1);
 
   const acknowledged = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: 1,
   });
   assert.deepEqual(acknowledged.body.edits, []);
 
   const rewound = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 3,
     ackRevision: 0,
   });
@@ -373,7 +817,7 @@ test("sync garbage-collects expired dedupe events without rewinding canonical re
     block: BLOCK.AIR,
   };
   const first = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: 0,
     actions: [firstAction],
@@ -384,7 +828,7 @@ test("sync garbage-collects expired dedupe events without rewinding canonical re
     .bind(Date.now() - 300_001, firstAction.actionId)
     .run();
   const cleaned = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: 0,
   });
@@ -402,7 +846,7 @@ test("sync garbage-collects expired dedupe events without rewinding canonical re
     block: BLOCK.AIR,
   };
   const second = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 3,
     ackRevision: 1,
     actions: [secondAction],
@@ -444,7 +888,7 @@ test("sync caps distinct edited positions while allowing an existing position to
     block: BLOCK.DIRT,
   };
   const rejected = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 1,
     ackRevision: MULTIPLAYER.maxWorldEdits,
     actions: [overCap],
@@ -475,7 +919,7 @@ test("sync caps distinct edited positions while allowing an existing position to
     block: BLOCK.DIRT,
   };
   const mismatched = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 2,
     ackRevision: MULTIPLAYER.maxWorldEdits,
     actions: [mismatchAtCap],
@@ -496,7 +940,7 @@ test("sync caps distinct edited positions while allowing an existing position to
     block: BLOCK.AIR,
   };
   const accepted = await sync(db, player.self.token, {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     seq: 3,
     ackRevision: MULTIPLAYER.maxWorldEdits,
     actions: [existing],
@@ -517,19 +961,19 @@ test("multiplayer endpoints reject wrong methods, content types and oversized JS
 
   const wrongType = await handleMultiplayerRequest(new Request("https://game.example/api/multiplayer/join", {
     method: "POST",
-    body: JSON.stringify({ protocol: 1 }),
+    body: JSON.stringify({ protocol: MULTIPLAYER.protocol }),
   }), db);
   assert.equal(wrongType.status, 400);
 
   const jsonpType = await handleMultiplayerRequest(new Request("https://game.example/api/multiplayer/join", {
     method: "POST",
     headers: { "content-type": "application/jsonp" },
-    body: JSON.stringify({ protocol: 1 }),
+    body: JSON.stringify({ protocol: MULTIPLAYER.protocol }),
   }), db);
   assert.equal(jsonpType.status, 400);
 
   const oversized = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/join", {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     padding: "x".repeat(2_000),
   }), db);
   assert.equal(oversized.status, 400);
