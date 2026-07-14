@@ -101,6 +101,26 @@ test("KeyP stays blocked until the authoritative combat readiness gate opens", (
   assert.equal(resolveGameShellHotkey("KeyP", { ...active, canPvp: true }), "toggle-pvp");
 });
 
+test("KeyR recovers combat readiness while pointer lock keeps the game active", () => {
+  const active = {
+    view: "playing",
+    phase: "playing",
+    hasError: false,
+    canRecoverCombat: true,
+    repeat: false,
+    target: null,
+  } as const;
+
+  assert.equal(resolveGameShellHotkey("KeyR", active), "recover-pvp");
+  assert.equal(resolveGameShellHotkey("KeyR", { ...active, canRecoverCombat: false }), null);
+  assert.equal(resolveGameShellHotkey("KeyR", { ...active, repeat: true }), null);
+  assert.equal(resolveGameShellHotkey("KeyR", { ...active, phase: "paused" }), null);
+  assert.equal(resolveGameShellHotkey("KeyR", {
+    ...active,
+    target: { tagName: "BUTTON" },
+  }), null);
+});
+
 test("combat readiness recovery moves and synchronizes exactly once only while unready online", () => {
   let returns = 0;
   let syncs = 0;
@@ -153,6 +173,8 @@ test("GameShell wires one external-store duel state and callback into both contr
   assert.match(shell, /const combatReady = multiplayerSnapshot\.combatReady;/);
   assert.match(shell, /const canPvp = hasOnlineSession && combatReady;/);
   assert.match(shell, /const canRecoverCombat = hasOnlineSession[\s\S]{0,220}!combatReady[\s\S]{0,220}snapshot\.phase === "playing"/);
+  assert.match(shell, /canRecoverCombat,[\s\S]{0,160}repeat: event\.repeat/);
+  assert.match(shell, /action === "recover-pvp"[\s\S]{0,120}returnToSpawnForCombat\(\)/);
   assert.doesNotMatch(shell, /useState[^\n]*pvp/i);
 
   const toggleStart = shell.indexOf("const togglePvp = useCallback");

@@ -128,9 +128,10 @@ export function GameHud({
             <button
               type="button"
               className="duel-recovery"
+              aria-keyshortcuts="R"
               aria-describedby="combat-readiness-guidance"
               onClick={onReturnToSpawnForCombat}
-            >시작 지점으로 이동</button>
+            >시작 지점으로 이동 <kbd aria-hidden="true">R</kbd></button>
           </div>
         ) : null}
       </div>

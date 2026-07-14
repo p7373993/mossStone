@@ -136,8 +136,9 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
   assert.match(hud, /id="duel-consent-guidance"[^>]*>양쪽 모두 켜야 공격/);
   assert.match(hud, /결투를 준비하려면 시작 지점으로 이동하세요\./);
   assert.match(hud, /className="duel-recovery"/);
+  assert.match(hud, /aria-keyshortcuts="R"/);
   assert.match(hud, /onClick=\{onReturnToSpawnForCombat\}/);
-  assert.match(hud, />시작 지점으로 이동<\/button>/);
+  assert.match(hud, />시작 지점으로 이동 <kbd[^>]*>R<\/kbd><\/button>/);
   assert.match(hud, /data-target=\{combatFeedback\.target\}/);
 
   for (const [pulse, className] of [

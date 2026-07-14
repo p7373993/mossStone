@@ -25,7 +25,7 @@ import { TouchControls } from "./TouchControls";
 
 export type ShellView = "start" | "ready" | "playing" | "inventory";
 
-export type GameShellHotkeyAction = "inventory" | "pause" | "toggle-pvp" | null;
+export type GameShellHotkeyAction = "inventory" | "pause" | "toggle-pvp" | "recover-pvp" | null;
 
 type CombatReadinessRuntime = {
   returnToSpawnForCombat(): void;
@@ -67,6 +67,7 @@ export function resolveGameShellHotkey(
     phase: RuntimeSnapshot["phase"];
     hasError: boolean;
     canPvp?: boolean;
+    canRecoverCombat?: boolean;
     repeat?: boolean;
     target?: unknown;
   },
@@ -76,6 +77,7 @@ export function resolveGameShellHotkey(
   if (code === "KeyE") return "inventory";
   if (code === "Escape") return "pause";
   if (code === "KeyP" && state.canPvp) return "toggle-pvp";
+  if (code === "KeyR" && state.canRecoverCombat) return "recover-pvp";
   return null;
 }
 
@@ -413,6 +415,7 @@ export function GameShell() {
         phase: runtime.getSnapshot().phase,
         hasError: gameError !== null,
         canPvp,
+        canRecoverCombat,
         repeat: event.repeat,
         target: event.target,
       });
@@ -420,6 +423,10 @@ export function GameShell() {
       event.preventDefault();
       if (action === "toggle-pvp") {
         togglePvp();
+        return;
+      }
+      if (action === "recover-pvp") {
+        returnToSpawnForCombat();
         return;
       }
       if (action === "inventory") {
@@ -431,7 +438,7 @@ export function GameShell() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canPvp, gameError, togglePvp, view]);
+  }, [canPvp, canRecoverCombat, gameError, returnToSpawnForCombat, togglePvp, view]);
 
   const onTouchInput = useCallback((input: Partial<InputState>): void => {
     runtimeRef.current?.setInput(input);
