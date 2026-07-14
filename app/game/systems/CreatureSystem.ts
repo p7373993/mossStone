@@ -9,7 +9,10 @@ const MIN_SPAWN_DISTANCE = 14;
 const MAX_SPAWN_DISTANCE = 24;
 const DETECTION_RANGE = 18;
 const CHASE_SPEED = 2.2;
+const ROAM_SPEED = 0.55;
+const ROAM_TURN_SECONDS = 1.75;
 const MOVEMENT_STEP = 0.25;
+const KNOCKBACK_DISTANCE = 0.6;
 const WINDUP_ENTRY_DISTANCE = 1.65;
 const WINDUP_SECONDS = 0.45;
 const HIT_CONFIRM_DISTANCE = 1.85;
@@ -35,6 +38,9 @@ export type CreatureSnapshot = {
 
 type Creature = CreatureSnapshot & {
   stateTimer: number;
+  roamHeading: number;
+  roamTimer: number;
+  roamTurn: number;
 };
 
 type Drop = { item: ItemId; position: Vec3 };
@@ -59,6 +65,16 @@ function horizontalDistance(a: Vec3, b: Vec3): number {
 
 function spatialDistance(a: Vec3, b: Vec3): number {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+function roamHeading(seed: number, id: number, turn: number): number {
+  let value = (seed ^ Math.imul(id, 0x9e3779b1) ^ Math.imul(turn + 1, 0x85ebca6b)) >>> 0;
+  value ^= value >>> 16;
+  value = Math.imul(value, 0x7feb352d);
+  value ^= value >>> 15;
+  value = Math.imul(value, 0x846ca68b);
+  value ^= value >>> 16;
+  return ((value >>> 0) / 0x1_0000_0000) * Math.PI * 2;
 }
 
 function canStandAt(world: World, x: number, y: number, z: number): boolean {
@@ -112,16 +128,22 @@ export class CreatureSystem {
   private readonly creatures: Creature[] = [];
   private readonly spawnRandom: () => number;
   private readonly dropRandom: () => number;
+  private readonly roamSeed: number;
   private readonly pendingDrops: Drop[] = [];
+  private lastPlayer: Vec3 | null = null;
+  private lastWorld: World | null = null;
   private nextId = 1;
 
   constructor(seed: number) {
     const normalizedSeed = Number.isFinite(seed) ? seed : 0;
     this.spawnRandom = mulberry32(normalizedSeed ^ SPAWN_RANDOM_SALT);
     this.dropRandom = mulberry32(normalizedSeed);
+    this.roamSeed = normalizedSeed >>> 0;
   }
 
   tick(dt: number, context: TickContext): { playerDamage: number; drops: Drop[] } {
+    this.lastPlayer = clonePosition(context.player);
+    this.lastWorld = context.world;
     const drops = this.consumeDrops();
     if (!isNight(context.timeOfDay)) {
       this.creatures.length = 0;
@@ -151,6 +173,7 @@ export class CreatureSystem {
     if (creature.health > 0) {
       creature.state = "stagger";
       creature.stateTimer = STAGGER_SECONDS;
+      this.applyKnockback(creature);
       return true;
     }
 
@@ -199,6 +222,7 @@ export class CreatureSystem {
     if (!Number.isFinite(navigationDistance) || navigationDistance > DETECTION_RANGE) {
       creature.state = "roam";
       creature.stateTimer = 0;
+      this.roam(creature, world, dt);
       return 0;
     }
     if (Number.isFinite(attackDistance) && attackDistance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
@@ -243,7 +267,26 @@ export class CreatureSystem {
     const dx = player.x - creature.position.x;
     const dz = player.z - creature.position.z;
     if (!Number.isFinite(dx) || !Number.isFinite(dz) || Math.hypot(dx, dz) <= EPSILON) return;
-    creature.yaw = Math.atan2(dx, dz);
+    creature.yaw = Math.atan2(-dx, -dz);
+  }
+
+  private roam(creature: Creature, world: World, dt: number): void {
+    let remaining = dt;
+    while (remaining > EPSILON) {
+      if (creature.roamTimer <= EPSILON) {
+        creature.roamTurn += 1;
+        creature.roamHeading = roamHeading(this.roamSeed, creature.id, creature.roamTurn);
+        creature.roamTimer = ROAM_TURN_SECONDS;
+      }
+
+      const duration = Math.min(remaining, creature.roamTimer);
+      const dx = Math.cos(creature.roamHeading) * ROAM_SPEED * duration;
+      const dz = Math.sin(creature.roamHeading) * ROAM_SPEED * duration;
+      creature.yaw = Math.atan2(-dx, -dz);
+      this.moveWithTerrainCandidates(creature, world, dx, dz);
+      remaining = Math.max(0, remaining - duration);
+      creature.roamTimer = Math.max(0, creature.roamTimer - duration);
+    }
   }
 
   private pursue(creature: Creature, player: Vec3, world: World, dt: number): void {
@@ -255,6 +298,17 @@ export class CreatureSystem {
     const travel = Math.min(CHASE_SPEED * dt, distance - WINDUP_ENTRY_DISTANCE);
     const dx = ((player.x - creature.position.x) / distance) * travel;
     const dz = ((player.z - creature.position.z) / distance) * travel;
+    this.moveWithTerrainCandidates(creature, world, dx, dz);
+  }
+
+  private moveWithTerrainCandidates(
+    creature: Creature,
+    world: World,
+    dx: number,
+    dz: number,
+  ): void {
+    const travel = Math.hypot(dx, dz);
+    if (!Number.isFinite(travel) || travel <= EPSILON) return;
     const steps = Math.max(1, Math.ceil(travel / MOVEMENT_STEP));
     const stepX = dx / steps;
     const stepZ = dz / steps;
@@ -262,6 +316,33 @@ export class CreatureSystem {
     for (let step = 0; step < steps; step += 1) {
       const next = this.resolveMovementCandidate(world, creature.position, stepX, stepZ);
       if (next) creature.position = next;
+    }
+  }
+
+  private applyKnockback(creature: Creature): void {
+    if (!this.lastWorld) return;
+    let dx = this.lastPlayer ? creature.position.x - this.lastPlayer.x : Number.NaN;
+    let dz = this.lastPlayer ? creature.position.z - this.lastPlayer.z : Number.NaN;
+    let distance = Math.hypot(dx, dz);
+    if (!Number.isFinite(distance) || distance <= EPSILON) {
+      dx = Math.sin(creature.yaw);
+      dz = Math.cos(creature.yaw);
+      distance = Math.hypot(dx, dz);
+    }
+    if (!Number.isFinite(distance) || distance <= EPSILON) return;
+
+    const steps = Math.max(1, Math.ceil(KNOCKBACK_DISTANCE / MOVEMENT_STEP));
+    const stepX = (dx / distance) * (KNOCKBACK_DISTANCE / steps);
+    const stepZ = (dz / distance) * (KNOCKBACK_DISTANCE / steps);
+    for (let step = 0; step < steps; step += 1) {
+      const next = resolveCreatureSurfaceStep(
+        this.lastWorld,
+        creature.position,
+        creature.position.x + stepX,
+        creature.position.z + stepZ,
+      );
+      if (!next) break;
+      creature.position = next;
     }
   }
 
@@ -318,6 +399,9 @@ export class CreatureSystem {
         yaw: 0,
         animationPhase: 0,
         stateTimer: 0,
+        roamHeading: roamHeading(this.roamSeed, this.nextId, 0),
+        roamTimer: ROAM_TURN_SECONDS,
+        roamTurn: 0,
       });
       this.nextId += 1;
     }

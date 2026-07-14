@@ -117,32 +117,53 @@ test("night boundaries spawn Gloams while daylight and empty terrain do not", ()
   assert.equal(emptyCreatures.snapshot().length, 0);
 });
 
-test("Gloams roam beyond 18 blocks and chase at exactly 2.2 blocks per second inside detection", () => {
+test("Gloams drift slowly on valid terrain beyond 18 blocks without falling off invalid surfaces", () => {
   const world = flatWorld();
   const creatures = new CreatureSystem(23);
   creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
   const before = creatures.snapshot()[0];
   keepOnly(creatures, before.id);
 
-  const outsideDetection = targetToward(before.position, PLAYER, 18.01);
-  creatures.tick(0.5, { timeOfDay: NIGHT, player: outsideDetection, world: World.empty(64, 8, 64) });
+  const outsideDetection = { x: -100, y: before.position.y, z: -100 };
+  creatures.tick(1, { timeOfDay: NIGHT, player: outsideDetection, world });
   const roaming = creatures.snapshot().find(({ id }) => id === before.id);
   assert.ok(roaming);
   assert.equal(roaming.state, "roam");
-  assert.deepEqual(roaming.position, before.position);
+  const roamDistance = Math.hypot(
+    roaming.position.x - before.position.x,
+    roaming.position.z - before.position.z,
+  );
+  assert.ok(roamDistance > 0);
+  assert.ok(roamDistance <= 0.75);
+  assert.ok(Number.isFinite(roaming.yaw));
+  const roamFacingAlignment =
+    (-Math.sin(roaming.yaw) * (roaming.position.x - before.position.x) +
+      -Math.cos(roaming.yaw) * (roaming.position.z - before.position.z)) /
+    roamDistance;
+  assert.ok(roamFacingAlignment > 1 - 1e-12);
 
-  const chaseTarget = targetToward(before.position, PLAYER, 10);
+  const beforeInvalidSurface = roaming.position;
+  creatures.tick(0.5, {
+    timeOfDay: NIGHT,
+    player: outsideDetection,
+    world: World.empty(64, 8, 64),
+  });
+  const terrainBlocked = creatures.snapshot().find(({ id }) => id === before.id);
+  assert.ok(terrainBlocked);
+  assert.deepEqual(terrainBlocked.position, beforeInvalidSurface);
+
+  const chaseTarget = targetToward(terrainBlocked.position, PLAYER, 10);
   const distanceBefore = Math.hypot(
-    before.position.x - chaseTarget.x,
-    before.position.z - chaseTarget.z,
+    terrainBlocked.position.x - chaseTarget.x,
+    terrainBlocked.position.z - chaseTarget.z,
   );
 
   creatures.tick(0.5, { timeOfDay: NIGHT, player: chaseTarget, world });
   const after = creatures.snapshot().find(({ id }) => id === before.id);
   assert.ok(after);
   const travelled = Math.hypot(
-    after.position.x - before.position.x,
-    after.position.z - before.position.z,
+    after.position.x - terrainBlocked.position.x,
+    after.position.z - terrainBlocked.position.z,
   );
   const distanceAfter = Math.hypot(
     after.position.x - chaseTarget.x,
@@ -153,6 +174,102 @@ test("Gloams roam beyond 18 blocks and chase at exactly 2.2 blocks per second in
   assert.ok(Math.abs(distanceBefore - distanceAfter - 1.1) < 1e-9);
   assert.ok(Number.isFinite(after.yaw));
   assert.ok(after.animationPhase > roaming.animationPhase);
+});
+
+test("seeded roaming keeps the same heading schedule across tick partitions", () => {
+  const world = flatWorld();
+  const first = new CreatureSystem(29);
+  const second = new CreatureSystem(29);
+  first.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  second.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  const targetId = first.snapshot()[0].id;
+  const startingPosition = first.snapshot()[0].position;
+  keepOnly(first, targetId);
+  keepOnly(second, targetId);
+  const farPlayer = { x: -100, y: 1, z: -100 };
+
+  first.tick(5, { timeOfDay: NIGHT, player: farPlayer, world });
+  for (let step = 0; step < 50; step += 1) {
+    second.tick(0.1, { timeOfDay: NIGHT, player: farPlayer, world });
+  }
+
+  const whole = first.snapshot().find(({ id }) => id === targetId);
+  const partitioned = second.snapshot().find(({ id }) => id === targetId);
+  assert.ok(whole);
+  assert.ok(partitioned);
+  assert.ok(
+    Math.hypot(
+      whole.position.x - startingPosition.x,
+      whole.position.z - startingPosition.z,
+    ) > 0,
+  );
+  assert.ok(Math.abs(whole.position.x - partitioned.position.x) < 1e-9);
+  assert.ok(Math.abs(whole.position.y - partitioned.position.y) < 1e-9);
+  assert.ok(Math.abs(whole.position.z - partitioned.position.z) < 1e-9);
+  assert.ok(Math.abs(whole.yaw - partitioned.yaw) < 1e-12);
+  assert.equal(whole.state, "roam");
+  assert.equal(partitioned.state, "roam");
+});
+
+test("Gloam yaw points its local negative-Z front toward the player while chasing", () => {
+  const world = flatWorld();
+  const creatures = new CreatureSystem(295);
+  creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  const target = creatures.snapshot()[0];
+  keepOnly(creatures, target.id);
+  const chaseTarget = {
+    x: target.position.x + 6,
+    y: target.position.y,
+    z: target.position.z + 2,
+  };
+
+  creatures.tick(0.1, { timeOfDay: NIGHT, player: chaseTarget, world });
+  const chasing = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(chasing);
+  assert.equal(chasing.state, "chase");
+  const dx = chaseTarget.x - chasing.position.x;
+  const dz = chaseTarget.z - chasing.position.z;
+  const distance = Math.hypot(dx, dz);
+  const localNegativeZ = {
+    x: -Math.sin(chasing.yaw),
+    z: -Math.cos(chasing.yaw),
+  };
+  const alignment = localNegativeZ.x * (dx / distance) + localNegativeZ.z * (dz / distance);
+  assert.ok(alignment > 1 - 1e-12);
+});
+
+test("terrain-safe roaming never crosses a two-block wall", () => {
+  const world = flatWorld();
+  const creatures = new CreatureSystem(30);
+  creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  const target = creatures.snapshot()[0];
+  keepOnly(creatures, target.id);
+  const farPlayer = { x: -100, y: target.position.y, z: -100 };
+
+  creatures.tick(0.01, { timeOfDay: NIGHT, player: farPlayer, world });
+  const moving = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(moving);
+  assert.notDeepEqual(moving.position, target.position);
+  const headingX = -Math.sin(moving.yaw);
+  const headingZ = -Math.cos(moving.yaw);
+  const wallUsesX = Math.abs(headingX) >= Math.abs(headingZ);
+  const direction = wallUsesX ? Math.sign(headingX) || 1 : Math.sign(headingZ) || 1;
+  const coordinate = wallUsesX ? Math.floor(moving.position.x) : Math.floor(moving.position.z);
+  const wallCoordinate = coordinate + (direction > 0 ? 1 : -1);
+  for (let cross = 0; cross < (wallUsesX ? world.depth : world.width); cross += 1) {
+    const x = wallUsesX ? wallCoordinate : cross;
+    const z = wallUsesX ? cross : wallCoordinate;
+    addTwoBlockObstacle(world, x, z);
+  }
+
+  for (let step = 0; step < 200; step += 1) {
+    creatures.tick(0.05, { timeOfDay: NIGHT, player: farPlayer, world });
+    const current = creatures.snapshot().find(({ id }) => id === target.id);
+    assert.ok(current);
+    const axis = wallUsesX ? current.position.x : current.position.z;
+    if (direction > 0) assert.ok(axis < wallCoordinate);
+    else assert.ok(axis >= wallCoordinate + 1);
+  }
 });
 
 test("surface resolution climbs and descends one block but rejects a two-block wall", () => {
@@ -352,23 +469,121 @@ test("moving vertically beyond hit range during windup makes the attack miss", (
   assert.equal(creatures.snapshot()[0].state, "chase");
 });
 
-test("a nonlethal attack staggers a Gloam for at least 0.18 seconds", () => {
+test("a nonlethal attack applies one small knockback away from the player and staggers for 0.18 seconds", () => {
   const world = flatWorld();
   const creatures = new CreatureSystem(49);
   creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
   const target = creatures.snapshot()[0];
   keepOnly(creatures, target.id);
-  const isolatedWorld = World.empty(64, 8, 64);
+  const distanceBefore = Math.hypot(
+    target.position.x - PLAYER.x,
+    target.position.z - PLAYER.z,
+  );
 
   assert.equal(creatures.attack(target.id, 1), true);
-  assert.equal(creatures.snapshot()[0].state, "stagger");
+  const knocked = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(knocked);
+  assert.equal(knocked.state, "stagger");
+  const knockbackDistance = Math.hypot(
+    knocked.position.x - target.position.x,
+    knocked.position.z - target.position.z,
+  );
+  assert.ok(knockbackDistance > 0);
+  assert.ok(knockbackDistance <= 0.75);
+  assert.ok(
+    Math.hypot(knocked.position.x - PLAYER.x, knocked.position.z - PLAYER.z) > distanceBefore,
+  );
+
   assert.equal(
-    creatures.tick(0.17, { timeOfDay: NIGHT, player: target.position, world: isolatedWorld }).playerDamage,
+    creatures.tick(0.17, { timeOfDay: NIGHT, player: PLAYER, world }).playerDamage,
     0,
   );
-  assert.equal(creatures.snapshot()[0].state, "stagger");
-  creatures.tick(0.02, { timeOfDay: NIGHT, player: target.position, world: isolatedWorld });
-  assert.equal(creatures.snapshot()[0].state, "windup");
+  const duringStagger = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(duringStagger);
+  assert.equal(duringStagger.state, "stagger");
+  assert.deepEqual(duringStagger.position, knocked.position);
+
+  creatures.tick(0.02, { timeOfDay: NIGHT, player: PLAYER, world });
+  const afterStagger = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(afterStagger);
+  assert.notEqual(afterStagger.state, "stagger");
+  assert.deepEqual(afterStagger.position, knocked.position);
+});
+
+test("open terrain permits the same knockback that a two-block wall blocks", () => {
+  const world = flatWorld();
+  const openWorld = flatWorld();
+  const creatures = new CreatureSystem(50);
+  const openCreatures = new CreatureSystem(50);
+  creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  openCreatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world: openWorld });
+  const target = creatures.snapshot()[0];
+  const openTarget = openCreatures.snapshot()[0];
+  keepOnly(creatures, target.id);
+  keepOnly(openCreatures, openTarget.id);
+
+  const approach = {
+    x: target.position.x + 8,
+    y: target.position.y,
+    z: target.position.z,
+  };
+  creatures.tick(0.18, { timeOfDay: NIGHT, player: approach, world });
+  openCreatures.tick(0.18, { timeOfDay: NIGHT, player: approach, world: openWorld });
+  const nearBoundary = creatures.snapshot().find(({ id }) => id === target.id);
+  const openNearBoundary = openCreatures.snapshot().find(({ id }) => id === openTarget.id);
+  assert.ok(nearBoundary);
+  assert.ok(openNearBoundary);
+  assert.deepEqual(openNearBoundary.position, nearBoundary.position);
+  const wallX = Math.floor(target.position.x) + 1;
+  assert.ok(nearBoundary.position.x < wallX);
+  assert.ok(wallX - nearBoundary.position.x < 0.25);
+  for (let z = 0; z < world.depth; z += 1) addTwoBlockObstacle(world, wallX, z);
+
+  const playerBehind = {
+    x: nearBoundary.position.x - 8,
+    y: nearBoundary.position.y,
+    z: nearBoundary.position.z,
+  };
+  creatures.tick(0, { timeOfDay: NIGHT, player: playerBehind, world });
+  openCreatures.tick(0, { timeOfDay: NIGHT, player: playerBehind, world: openWorld });
+  const beforeAttack = creatures.snapshot().find(({ id }) => id === target.id);
+  const openBeforeAttack = openCreatures.snapshot().find(({ id }) => id === openTarget.id);
+  assert.ok(beforeAttack);
+  assert.ok(openBeforeAttack);
+  assert.equal(creatures.attack(target.id, 1), true);
+  assert.equal(openCreatures.attack(openTarget.id, 1), true);
+  const afterAttack = creatures.snapshot().find(({ id }) => id === target.id);
+  const openAfterAttack = openCreatures.snapshot().find(({ id }) => id === openTarget.id);
+  assert.ok(afterAttack);
+  assert.ok(openAfterAttack);
+  assert.ok(openAfterAttack.position.x > openBeforeAttack.position.x);
+  assert.deepEqual(afterAttack.position, beforeAttack.position);
+  assert.ok(afterAttack.position.x < wallX);
+});
+
+test("coincident-player knockback falls back opposite the Gloam's facing direction", () => {
+  const world = flatWorld();
+  const creatures = new CreatureSystem(51);
+  creatures.tick(1, { timeOfDay: NIGHT, player: PLAYER, world });
+  const target = creatures.snapshot()[0];
+  keepOnly(creatures, target.id);
+  const playerToTheRight = {
+    x: target.position.x + 8,
+    y: target.position.y,
+    z: target.position.z,
+  };
+  creatures.tick(0.01, { timeOfDay: NIGHT, player: playerToTheRight, world });
+  const facingRight = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(facingRight);
+  assert.ok(-Math.sin(facingRight.yaw) > 1 - 1e-12);
+
+  creatures.tick(0, { timeOfDay: NIGHT, player: facingRight.position, world });
+  const beforeAttack = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(beforeAttack);
+  assert.equal(creatures.attack(target.id, 1), true);
+  const afterAttack = creatures.snapshot().find(({ id }) => id === target.id);
+  assert.ok(afterAttack);
+  assert.ok(afterAttack.position.x < beforeAttack.position.x);
 });
 
 test("attacks reduce six health, expose a temporary flash, and reject invalid hits", () => {
