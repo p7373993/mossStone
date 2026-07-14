@@ -7,7 +7,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { GameRuntime, InputState, RuntimeSaveWarning } from "../game/GameRuntime";
+import { isInteractiveKeyboardTarget } from "../game/GameRuntime";
+import type {
+  GameRuntime,
+  GameRuntimeSnapshot,
+  InputState,
+  RuntimeSaveWarning,
+} from "../game/GameRuntime";
 import { MultiplayerClient } from "../game/multiplayer/MultiplayerClient";
 import { SaveStore } from "../game/persistence/SaveStore";
 import type { GameSaveV1 } from "../game/persistence/saveSchema";
@@ -19,7 +25,7 @@ import { TouchControls } from "./TouchControls";
 
 export type ShellView = "start" | "ready" | "playing" | "inventory";
 
-export type GameShellHotkeyAction = "inventory" | "pause" | null;
+export type GameShellHotkeyAction = "inventory" | "pause" | "toggle-pvp" | null;
 
 export function resolveGameShellHotkey(
   code: string,
@@ -27,17 +33,22 @@ export function resolveGameShellHotkey(
     view: ShellView;
     phase: RuntimeSnapshot["phase"];
     hasError: boolean;
+    canPvp?: boolean;
+    repeat?: boolean;
+    target?: unknown;
   },
 ): GameShellHotkeyAction {
+  if (state.repeat || isInteractiveKeyboardTarget(state.target)) return null;
   if (state.view !== "playing" || state.phase !== "playing" || state.hasError) return null;
   if (code === "KeyE") return "inventory";
   if (code === "Escape") return "pause";
+  if (code === "KeyP" && state.canPvp) return "toggle-pvp";
   return null;
 }
 
 type RuntimeStore = {
   subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => RuntimeSnapshot;
+  getSnapshot: () => GameRuntimeSnapshot;
 };
 
 export type PendingLaunch = {
@@ -51,7 +62,7 @@ type GameError = {
   action: "resume" | "reload-save" | "retry-launch" | "retry-runtime";
 };
 
-const EMPTY_SNAPSHOT: RuntimeSnapshot = {
+const EMPTY_SNAPSHOT: GameRuntimeSnapshot = {
   phase: "menu",
   health: 10,
   hunger: 10,
@@ -63,6 +74,12 @@ const EMPTY_SNAPSHOT: RuntimeSnapshot = {
   message: null,
   breakProgress: 0,
   breakPulse: 0,
+  combatFeedback: {
+    target: "none",
+    hitPulse: 0,
+    missPulse: 0,
+    hurtPulse: 0,
+  },
 };
 
 const subscribeEmpty = () => () => undefined;
@@ -279,6 +296,16 @@ export function GameShell() {
     multiplayerClient.getSnapshot,
     multiplayerClient.getSnapshot,
   );
+  const pvpEnabled = multiplayerSnapshot.pvpEnabled;
+  const canPvp = multiplayerSnapshot.status.state === "online"
+    && multiplayerSnapshot.room !== null
+    && multiplayerSnapshot.self !== null;
+
+  const togglePvp = useCallback((): void => {
+    const current = multiplayerClient.getSnapshot();
+    if (current.status.state !== "online" || !current.room || !current.self) return;
+    multiplayerClient.setPvpEnabled(!multiplayerClient.isPvpEnabled());
+  }, [multiplayerClient]);
 
   const refreshAvailableSave = useCallback(async (): Promise<void> => {
     const request = ++saveCheckGenerationRef.current;
@@ -327,14 +354,21 @@ export function GameShell() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       const runtime = runtimeRef.current;
-      if (!runtime || event.repeat) return;
+      if (!runtime) return;
       const action = resolveGameShellHotkey(event.code, {
         view,
         phase: runtime.getSnapshot().phase,
         hasError: gameError !== null,
+        canPvp,
+        repeat: event.repeat,
+        target: event.target,
       });
       if (!action) return;
       event.preventDefault();
+      if (action === "toggle-pvp") {
+        togglePvp();
+        return;
+      }
       if (action === "inventory") {
         runtime.pause();
         setView("inventory");
@@ -344,7 +378,7 @@ export function GameShell() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [gameError, view]);
+  }, [canPvp, gameError, togglePvp, view]);
 
   const onTouchInput = useCallback((input: Partial<InputState>): void => {
     runtimeRef.current?.setInput(input);
@@ -667,12 +701,23 @@ export function GameShell() {
           multiplayerStatus={multiplayerSnapshot.status}
           snapshot={snapshot}
           warning={overlayActive ? null : saveWarning}
+          pvpEnabled={pvpEnabled}
+          canPvp={canPvp}
+          onTogglePvp={togglePvp}
+          combatFeedback={snapshot.combatFeedback}
           onOpenInventory={openInventory}
           onPause={() => runtimeRef.current?.pause()}
           onSelectSlot={(index) => runtimeRef.current?.selectSlot(index)}
         />
       ) : null}
-      {runtimeStore ? <TouchControls onInput={onTouchInput} /> : null}
+      {runtimeStore ? (
+        <TouchControls
+          onInput={onTouchInput}
+          pvpEnabled={pvpEnabled}
+          canPvp={canPvp}
+          onTogglePvp={togglePvp}
+        />
+      ) : null}
 
       {saveWarning && overlayActive ? (
         <div className="hud-save-warning shell-save-warning" role="status" aria-live="polite">

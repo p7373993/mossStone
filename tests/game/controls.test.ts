@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
   chooseRuntimeRetryLaunch,
@@ -39,6 +40,89 @@ test("only an unobstructed playing view resolves shell game hotkeys", () => {
   assert.equal(resolveGameShellHotkey("Escape", active), "pause");
   assert.equal(resolveGameShellHotkey("Space", active), null);
   assert.equal(resolveGameShellHotkey("KeyE", { ...active, phase: "paused" }), null);
+});
+
+test("KeyP toggles once only during active online gameplay", () => {
+  const active = {
+    view: "playing",
+    phase: "playing",
+    hasError: false,
+    canPvp: true,
+    repeat: false,
+    target: null,
+  } as const;
+
+  assert.equal(resolveGameShellHotkey("KeyP", active), "toggle-pvp");
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, repeat: true }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, view: "inventory" }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, phase: "paused" }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, hasError: true }), null);
+});
+
+test("KeyP ignores offline clients and interactive or editable targets", () => {
+  const active = {
+    view: "playing",
+    phase: "playing",
+    hasError: false,
+    canPvp: true,
+    repeat: false,
+    target: null,
+  } as const;
+
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, canPvp: false }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", {
+    ...active,
+    target: { tagName: "BUTTON" },
+  }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", {
+    ...active,
+    target: { tagName: "DIV", isContentEditable: true },
+  }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", {
+    ...active,
+    target: {
+      tagName: "SPAN",
+      closest: () => ({ tagName: "BUTTON" }),
+    },
+  }), null);
+});
+
+test("GameShell wires one external-store duel state and callback into both control surfaces", async () => {
+  const shell = await readFile(new URL("../../app/components/GameShell.tsx", import.meta.url), "utf8");
+
+  assert.match(shell, /GameRuntimeSnapshot/);
+  assert.match(shell, /getSnapshot: \(\) => GameRuntimeSnapshot/);
+  assert.match(shell, /const EMPTY_SNAPSHOT: GameRuntimeSnapshot = \{[\s\S]{0,500}combatFeedback:/);
+  assert.match(shell, /const pvpEnabled = multiplayerSnapshot\.pvpEnabled;/);
+  assert.match(
+    shell,
+    /const canPvp = multiplayerSnapshot\.status\.state === "online"[\s\S]{0,180}multiplayerSnapshot\.room !== null[\s\S]{0,180}multiplayerSnapshot\.self !== null;/,
+  );
+  assert.doesNotMatch(shell, /useState[^\n]*pvp/i);
+
+  const toggleStart = shell.indexOf("const togglePvp = useCallback");
+  const toggleEnd = shell.indexOf("\n  }, [multiplayerClient]);", toggleStart);
+  assert.ok(toggleStart >= 0 && toggleEnd > toggleStart, "stable duel callback not found");
+  const toggle = shell.slice(toggleStart, toggleEnd);
+  assert.match(toggle, /status\.state !== "online"/);
+  assert.match(toggle, /multiplayerClient\.setPvpEnabled\(!multiplayerClient\.isPvpEnabled\(\)\)/);
+
+  const hudStart = shell.indexOf("<GameHud");
+  const hudEnd = shell.indexOf("/>", hudStart);
+  assert.ok(hudStart >= 0 && hudEnd > hudStart, "GameHud wiring not found");
+  const hud = shell.slice(hudStart, hudEnd);
+  assert.match(hud, /pvpEnabled=\{pvpEnabled\}/);
+  assert.match(hud, /canPvp=\{canPvp\}/);
+  assert.match(hud, /onTogglePvp=\{togglePvp\}/);
+  assert.match(hud, /combatFeedback=\{snapshot\.combatFeedback\}/);
+
+  const touchStart = shell.indexOf("<TouchControls");
+  const touchEnd = shell.indexOf("/>", touchStart);
+  assert.ok(touchStart >= 0 && touchEnd > touchStart, "TouchControls wiring not found");
+  const touch = shell.slice(touchStart, touchEnd);
+  assert.match(touch, /pvpEnabled=\{pvpEnabled\}/);
+  assert.match(touch, /canPvp=\{canPvp\}/);
+  assert.match(touch, /onTogglePvp=\{togglePvp\}/);
 });
 
 test("runtime gameplay keys ignore buttons and editable controls", () => {
