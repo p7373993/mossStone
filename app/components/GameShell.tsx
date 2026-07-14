@@ -27,6 +27,39 @@ export type ShellView = "start" | "ready" | "playing" | "inventory";
 
 export type GameShellHotkeyAction = "inventory" | "pause" | "toggle-pvp" | null;
 
+type CombatReadinessRuntime = {
+  returnToSpawnForCombat(): void;
+};
+
+type CombatReadinessClient = {
+  getSnapshot(): {
+    status: { state: string };
+    room: unknown | null;
+    self: unknown | null;
+    combatReady: boolean;
+  };
+  syncPoseNow(): unknown;
+};
+
+export function recoverCombatReadiness(
+  runtime: CombatReadinessRuntime | null,
+  client: CombatReadinessClient,
+): boolean {
+  if (!runtime) return false;
+  const current = client.getSnapshot();
+  if (
+    current.status.state !== "online" ||
+    !current.room ||
+    !current.self ||
+    current.combatReady
+  ) {
+    return false;
+  }
+  runtime.returnToSpawnForCombat();
+  client.syncPoseNow();
+  return true;
+}
+
 export function resolveGameShellHotkey(
   code: string,
   state: {
@@ -297,15 +330,35 @@ export function GameShell() {
     multiplayerClient.getSnapshot,
   );
   const pvpEnabled = multiplayerSnapshot.pvpEnabled;
-  const canPvp = multiplayerSnapshot.status.state === "online"
+  const hasOnlineSession = multiplayerSnapshot.status.state === "online"
     && multiplayerSnapshot.room !== null
     && multiplayerSnapshot.self !== null;
+  const combatReady = multiplayerSnapshot.combatReady;
+  const canPvp = hasOnlineSession && combatReady;
+  const canRecoverCombat = hasOnlineSession
+    && !combatReady
+    && runtimeStore !== null
+    && view === "playing"
+    && snapshot.phase === "playing"
+    && gameError === null;
 
   const togglePvp = useCallback((): void => {
     const current = multiplayerClient.getSnapshot();
-    if (current.status.state !== "online" || !current.room || !current.self) return;
+    if (
+      current.status.state !== "online" ||
+      !current.room ||
+      !current.self ||
+      !current.combatReady
+    ) {
+      return;
+    }
     multiplayerClient.setPvpEnabled(!multiplayerClient.isPvpEnabled());
   }, [multiplayerClient]);
+
+  const returnToSpawnForCombat = useCallback((): void => {
+    if (!canRecoverCombat) return;
+    recoverCombatReadiness(runtimeRef.current, multiplayerClient);
+  }, [canRecoverCombat, multiplayerClient]);
 
   const refreshAvailableSave = useCallback(async (): Promise<void> => {
     const request = ++saveCheckGenerationRef.current;
@@ -703,7 +756,9 @@ export function GameShell() {
           warning={overlayActive ? null : saveWarning}
           pvpEnabled={pvpEnabled}
           canPvp={canPvp}
+          canRecoverCombat={canRecoverCombat}
           onTogglePvp={togglePvp}
+          onReturnToSpawnForCombat={returnToSpawnForCombat}
           combatFeedback={snapshot.combatFeedback}
           onOpenInventory={openInventory}
           onPause={() => runtimeRef.current?.pause()}
@@ -715,7 +770,9 @@ export function GameShell() {
           onInput={onTouchInput}
           pvpEnabled={pvpEnabled}
           canPvp={canPvp}
+          canRecoverCombat={canRecoverCombat}
           onTogglePvp={togglePvp}
+          onReturnToSpawnForCombat={returnToSpawnForCombat}
         />
       ) : null}
 

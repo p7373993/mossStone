@@ -980,6 +980,30 @@ summary:focus-visible,
   line-height: 1.3;
 }
 
+.duel-readiness {
+  display: grid;
+  max-width: 230px;
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid rgba(229, 154, 74, 0.48);
+  background: rgba(15, 23, 18, 0.92);
+  color: var(--sand);
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: auto;
+}
+
+.duel-recovery {
+  min-height: 44px;
+  padding: 7px 9px;
+  border: 1px solid var(--amber);
+  border-radius: 2px;
+  background: var(--moss);
+  color: var(--cream);
+  font-weight: 750;
+  cursor: pointer;
+}
+
 .hud-inventory-button span {
   margin-left: 7px;
   color: var(--amber);
@@ -1108,7 +1132,8 @@ summary:focus-visible,
   .touch-move,
   .touch-actions,
   .touch-look,
-  .touch-duel-toggle {
+  .touch-duel-toggle,
+  .touch-duel-recovery {
     position: absolute;
     pointer-events: auto;
   }
@@ -1150,6 +1175,19 @@ summary:focus-visible,
     height: 44px;
     min-width: 96px;
     border-color: rgba(229, 154, 74, 0.58);
+    touch-action: manipulation;
+  }
+
+  .touch-duel-recovery {
+    right: var(--safe-right);
+    bottom: calc(var(--safe-bottom) + 316px);
+    width: auto;
+    height: 44px;
+    min-width: 96px;
+    max-width: 148px;
+    border-color: rgba(229, 154, 74, 0.58);
+    background: var(--moss);
+    line-height: 1.2;
     touch-action: manipulation;
   }
 
@@ -1360,6 +1398,10 @@ summary:focus-visible,
   }
 
   .touch-duel-toggle {
+    bottom: calc(var(--safe-bottom) + 280px);
+  }
+
+  .touch-duel-recovery {
     bottom: calc(var(--safe-bottom) + 280px);
   }
 }

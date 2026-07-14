@@ -603,20 +603,25 @@ export class RuntimeCore {
   }
 
   cancelPendingWorldAction(): string | null {
-    const pending = this.pendingWorldAction;
-    if (!pending) return null;
-    this.pendingWorldAction = null;
-    const { action } = pending;
-    this.restorePendingWorldAction(
-      pending,
-      action.x,
-      action.y,
-      action.z,
-      action.expectedBlock,
-    );
-    this.flushDeferredDrops();
+    const actionId = this.rollbackPendingWorldAction();
+    if (!actionId) return null;
     this.publish();
-    return action.actionId;
+    return actionId;
+  }
+
+  returnToSpawnForCombat(): void {
+    const abandonedActionId = this.rollbackPendingWorldAction();
+    if (abandonedActionId) this.onWorldActionAbandoned?.(abandonedActionId);
+    this.player.position = cloneVector(this.respawnPosition);
+    this.player.velocity = { x: 0, y: 0, z: 0 };
+    this.player.grounded = false;
+    this.player.fallDistance = 0;
+    this.input = { ...DEFAULT_INPUT, lookDirection: cloneVector(DEFAULT_INPUT.lookDirection) };
+    this.primaryWasDown = false;
+    this.secondaryWasDown = false;
+    this.accumulator = 0;
+    this.interaction.cancelBreak();
+    this.publish();
   }
 
   setInput(input: Partial<InputState>): void {
@@ -923,6 +928,22 @@ export class RuntimeCore {
     this.interaction.markBlocksDirty([{ x, y, z }]);
   }
 
+  private rollbackPendingWorldAction(): string | null {
+    const pending = this.pendingWorldAction;
+    if (!pending) return null;
+    this.pendingWorldAction = null;
+    const { action } = pending;
+    this.restorePendingWorldAction(
+      pending,
+      action.x,
+      action.y,
+      action.z,
+      action.expectedBlock,
+    );
+    this.flushDeferredDrops();
+    return action.actionId;
+  }
+
   private flushDeferredDrops(): boolean {
     let changed = false;
     const remaining: ItemId[] = [];
@@ -1222,6 +1243,14 @@ export class GameRuntime {
 
   craft(item: ItemId): boolean {
     return !this.disposed && this.core.craft(item);
+  }
+
+  returnToSpawnForCombat(): void {
+    if (this.disposed) return;
+    this.clearInput();
+    this.core.returnToSpawnForCombat();
+    this.positionCamera();
+    this.chunks.queueDirty(this.core.consumeDirtyChunks());
   }
 
   dispose(): Promise<void> {

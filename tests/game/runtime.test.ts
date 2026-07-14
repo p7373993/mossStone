@@ -444,6 +444,106 @@ test("runtime exposes a finite multiplayer pose including yaw and pitch", () => 
   assert.ok(Object.values(pose).every(Number.isFinite));
 });
 
+test("combat readiness recovery returns to the seeded spawn without resetting survival progress", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "stone", count: 7 };
+  inventory[1] = { item: "stone_pick", count: 1, durability: 63 };
+  const save = savedGame({
+    player: {
+      position: { x: 9.5, y: 28, z: 12.5 },
+      velocity: { x: 4, y: -6, z: 2 },
+      health: 6,
+      hunger: 4,
+      selectedSlot: 1,
+      inventory,
+    },
+    timeOfDay: 0.83,
+  });
+  const core = createRuntimeCore({ seed: save.seed, save });
+  const canonical = createRuntimeCore({ seed: save.seed }).player.position;
+  core.player.grounded = true;
+  core.player.fallDistance = 11;
+  core.setInput({
+    forward: 1,
+    sprint: true,
+    primary: true,
+    yaw: Math.PI / 2,
+    lookDirection: { x: 1, y: 0, z: 0 },
+  });
+  const eye = core.player.eyePosition;
+  core.world.setBlock(Math.floor(eye.x) + 2, Math.floor(eye.y), Math.floor(eye.z), BLOCK.STONE);
+  core.step(1 / 60);
+  assert.ok(core.getSnapshot().breakProgress > 0);
+  const timeBeforeRecovery = core.getSnapshot().timeOfDay;
+  let publishes = 0;
+  core.subscribe(() => {
+    publishes += 1;
+  });
+
+  core.returnToSpawnForCombat();
+
+  const recovered = core.createSave(100);
+  assert.deepEqual(recovered.player.position, canonical);
+  assert.deepEqual(recovered.player.velocity, { x: 0, y: 0, z: 0 });
+  assert.equal(core.player.grounded, false);
+  assert.equal(core.player.fallDistance, 0);
+  assert.equal(core.getSnapshot().breakProgress, 0);
+  assert.equal(recovered.player.health, 6);
+  assert.equal(recovered.player.hunger, 4);
+  assert.equal(recovered.player.selectedSlot, 1);
+  assert.deepEqual(recovered.player.inventory, inventory);
+  assert.equal(recovered.timeOfDay, timeBeforeRecovery);
+  assert.equal(core.getSnapshot().phase, "playing");
+  assert.deepEqual(core.getPose(), { ...canonical, yaw: 0, pitch: 0 });
+  assert.equal(publishes, 1);
+});
+
+test("combat readiness recovery abandons and rolls back an optimistic world action", () => {
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+    onWorldActionAbandoned: (actionId) => abandoned.push(actionId),
+  });
+  core.inventory.slots[0] = { item: "stone_pick", count: 1, durability: 75 };
+  const inventoryBefore = core.inventory.snapshot();
+  const target = beginOptimisticBreak(core, actions);
+  assert.notDeepEqual(core.inventory.snapshot(), inventoryBefore);
+
+  core.returnToSpawnForCombat();
+
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: actions[0]!.actionId }), false);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.deepEqual(core.inventory.snapshot(), inventoryBefore);
+});
+
+test("GameRuntime combat recovery refreshes camera and pending dirty chunks once", () => {
+  const events: string[] = [];
+  const runtime = {
+    disposed: false,
+    clearInput: () => events.push("clear-input"),
+    core: {
+      returnToSpawnForCombat: () => events.push("core"),
+      consumeDirtyChunks: () => {
+        events.push("consume-dirty");
+        return [{ x: 2, z: 3 }];
+      },
+    },
+    positionCamera: () => events.push("camera"),
+    chunks: {
+      queueDirty: (chunks: readonly { x: number; z: number }[]) => {
+        events.push(`queue:${chunks[0]?.x},${chunks[0]?.z}`);
+      },
+    },
+  };
+
+  GameRuntime.prototype.returnToSpawnForCombat.call(runtime);
+
+  assert.deepEqual(events, ["clear-input", "core", "camera", "consume-dirty", "queue:2,3"]);
+});
+
 test("runtime adapter acknowledges only action results handled by its current core", () => {
   const resolved: string[] = [];
   const runtime = {

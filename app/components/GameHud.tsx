@@ -22,7 +22,9 @@ type GameHudProps = {
   onSelectSlot: (index: number) => void;
   pvpEnabled?: boolean;
   canPvp?: boolean;
+  canRecoverCombat?: boolean;
   onTogglePvp?: () => void;
+  onReturnToSpawnForCombat?: () => void;
   combatFeedback?: CombatFeedbackView;
 };
 
@@ -92,7 +94,9 @@ export function GameHud({
   onSelectSlot,
   pvpEnabled = false,
   canPvp = false,
+  canRecoverCombat = false,
   onTogglePvp = ignoreTogglePvp,
+  onReturnToSpawnForCombat = ignoreTogglePvp,
   combatFeedback = EMPTY_COMBAT_FEEDBACK,
 }: GameHudProps) {
   const time = formatTime(snapshot.timeOfDay);
@@ -118,6 +122,17 @@ export function GameHud({
           <kbd aria-hidden="true">P</kbd>
         </button>
         <span id="duel-consent-guidance" className="duel-guidance">양쪽 모두 켜야 공격</span>
+        {canRecoverCombat ? (
+          <div className="duel-readiness" role="status">
+            <span id="combat-readiness-guidance">결투를 준비하려면 시작 지점으로 이동하세요.</span>
+            <button
+              type="button"
+              className="duel-recovery"
+              aria-describedby="combat-readiness-guidance"
+              onClick={onReturnToSpawnForCombat}
+            >시작 지점으로 이동</button>
+          </div>
+        ) : null}
       </div>
 
       <div

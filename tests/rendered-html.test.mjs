@@ -120,7 +120,9 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
 
   assert.match(hud, /pvpEnabled\?: boolean/);
   assert.match(hud, /canPvp\?: boolean/);
+  assert.match(hud, /canRecoverCombat\?: boolean/);
   assert.match(hud, /onTogglePvp\?: \(\) => void/);
+  assert.match(hud, /onReturnToSpawnForCombat\?: \(\) => void/);
   assert.match(hud, /combatFeedback\?:/);
   assert.match(hud, /target: "none" \| "gloam" \| "pvp"/);
   assert.match(hud, /pvpEnabled = false/);
@@ -132,6 +134,10 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
   assert.match(hud, /결투 \{pvpEnabled \? "ON" : "OFF"\}/);
   assert.match(hud, /<kbd[^>]*>P<\/kbd>/);
   assert.match(hud, /id="duel-consent-guidance"[^>]*>양쪽 모두 켜야 공격/);
+  assert.match(hud, /결투를 준비하려면 시작 지점으로 이동하세요\./);
+  assert.match(hud, /className="duel-recovery"/);
+  assert.match(hud, /onClick=\{onReturnToSpawnForCombat\}/);
+  assert.match(hud, />시작 지점으로 이동<\/button>/);
   assert.match(hud, /data-target=\{combatFeedback\.target\}/);
 
   for (const [pulse, className] of [
@@ -147,7 +153,9 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
 
   assert.match(touch, /pvpEnabled\?: boolean/);
   assert.match(touch, /canPvp\?: boolean/);
+  assert.match(touch, /canRecoverCombat\?: boolean/);
   assert.match(touch, /onTogglePvp\?: \(\) => void/);
+  assert.match(touch, /onReturnToSpawnForCombat\?: \(\) => void/);
   assert.match(touch, /pvpEnabled = false/);
   assert.match(touch, /canPvp = false/);
   assert.match(touch, /onTogglePvp = ignoreTogglePvp/);
@@ -160,6 +168,9 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
   assert.match(touchToggle, /onClick=\{onTogglePvp\}/);
   assert.match(touchToggle, /결투 \{pvpEnabled \? "ON" : "OFF"\}/);
   assert.doesNotMatch(touchToggle, /onPointer(?:Down|Up|Cancel)|onLostPointerCapture/);
+  assert.match(touch, /className="touch-button touch-duel-recovery"/);
+  assert.match(touch, /aria-label="결투를 준비하려면 시작 지점으로 이동하세요\."/);
+  assert.match(touch, /onClick=\{onReturnToSpawnForCombat\}/);
 
   assert.match(css, /\.crosshair\[data-target="gloam"\][\s\S]{0,100}var\(--health\)/);
   assert.match(css, /\.crosshair\[data-target="pvp"\][\s\S]{0,100}var\(--amber\)/);
@@ -171,6 +182,8 @@ test("duel HUD exposes consent, target, and keyed combat feedback accessibly", a
   assert.match(css, /\.duel-toggle:disabled/);
   assert.match(css, /\.touch-duel-toggle\[aria-pressed="true"\]/);
   assert.match(css, /\.touch-duel-toggle:disabled/);
+  assert.match(css, /\.duel-recovery/);
+  assert.match(css, /\.touch-duel-recovery/);
 
   const reducedMotionStart = css.indexOf("@media (prefers-reduced-motion: reduce)");
   assert.ok(reducedMotionStart >= 0, "reduced-motion media query not found");

@@ -11,7 +11,9 @@ type TouchControlsProps = {
   onInput: (input: Partial<InputState>) => void;
   pvpEnabled?: boolean;
   canPvp?: boolean;
+  canRecoverCombat?: boolean;
   onTogglePvp?: () => void;
+  onReturnToSpawnForCombat?: () => void;
 };
 
 type LookPointer = {
@@ -28,7 +30,9 @@ export function TouchControls({
   onInput,
   pvpEnabled = false,
   canPvp = false,
+  canRecoverCombat = false,
   onTogglePvp = ignoreTogglePvp,
+  onReturnToSpawnForCombat = ignoreTogglePvp,
 }: TouchControlsProps) {
   const directionsRef = useRef(new Map<number, Direction>());
   const actionPointersRef = useRef<Record<HoldAction, Set<number>>>({
@@ -190,15 +194,26 @@ export function TouchControls({
         시점
       </div>
 
-      <button
-        type="button"
-        className={`touch-button touch-duel-toggle${pvpEnabled ? " is-on" : ""}`}
-        aria-pressed={pvpEnabled}
-        disabled={!canPvp}
-        onClick={onTogglePvp}
-      >
-        결투 {pvpEnabled ? "ON" : "OFF"}
-      </button>
+      {canRecoverCombat ? (
+        <button
+          type="button"
+          className="touch-button touch-duel-recovery"
+          aria-label="결투를 준비하려면 시작 지점으로 이동하세요."
+          onClick={onReturnToSpawnForCombat}
+        >
+          시작 지점으로 이동
+        </button>
+      ) : (
+        <button
+          type="button"
+          className={`touch-button touch-duel-toggle${pvpEnabled ? " is-on" : ""}`}
+          aria-pressed={pvpEnabled}
+          disabled={!canPvp}
+          onClick={onTogglePvp}
+        >
+          결투 {pvpEnabled ? "ON" : "OFF"}
+        </button>
+      )}
 
       <div className="touch-actions" role="group" aria-label="행동">
         <button

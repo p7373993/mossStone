@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   chooseRuntimeRetryLaunch,
   presentSaveWarning,
+  recoverCombatReadiness,
   resolveGameShellHotkey,
 } from "../../app/components/GameShell";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
@@ -87,6 +88,57 @@ test("KeyP ignores offline clients and interactive or editable targets", () => {
   }), null);
 });
 
+test("KeyP stays blocked until the authoritative combat readiness gate opens", () => {
+  const active = {
+    view: "playing",
+    phase: "playing",
+    hasError: false,
+    repeat: false,
+    target: null,
+  } as const;
+
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, canPvp: false }), null);
+  assert.equal(resolveGameShellHotkey("KeyP", { ...active, canPvp: true }), "toggle-pvp");
+});
+
+test("combat readiness recovery moves and synchronizes exactly once only while unready online", () => {
+  let returns = 0;
+  let syncs = 0;
+  const runtime = {
+    returnToSpawnForCombat: () => {
+      returns += 1;
+    },
+  };
+  const base = {
+    status: { state: "online" },
+    room: { id: "main" },
+    self: { id: "self" },
+    combatReady: false,
+  };
+  const client = {
+    getSnapshot: () => base,
+    syncPoseNow: () => {
+      syncs += 1;
+      return true;
+    },
+  };
+
+  assert.equal(recoverCombatReadiness(runtime, client), true);
+  assert.equal(returns, 1);
+  assert.equal(syncs, 1);
+  assert.equal(recoverCombatReadiness(null, client), false);
+  assert.equal(recoverCombatReadiness(runtime, {
+    ...client,
+    getSnapshot: () => ({ ...base, combatReady: true }),
+  }), false);
+  assert.equal(recoverCombatReadiness(runtime, {
+    ...client,
+    getSnapshot: () => ({ ...base, status: { state: "offline" } }),
+  }), false);
+  assert.equal(returns, 1);
+  assert.equal(syncs, 1);
+});
+
 test("GameShell wires one external-store duel state and callback into both control surfaces", async () => {
   const shell = await readFile(new URL("../../app/components/GameShell.tsx", import.meta.url), "utf8");
 
@@ -96,8 +148,11 @@ test("GameShell wires one external-store duel state and callback into both contr
   assert.match(shell, /const pvpEnabled = multiplayerSnapshot\.pvpEnabled;/);
   assert.match(
     shell,
-    /const canPvp = multiplayerSnapshot\.status\.state === "online"[\s\S]{0,180}multiplayerSnapshot\.room !== null[\s\S]{0,180}multiplayerSnapshot\.self !== null;/,
+    /const hasOnlineSession = multiplayerSnapshot\.status\.state === "online"[\s\S]{0,180}multiplayerSnapshot\.room !== null[\s\S]{0,180}multiplayerSnapshot\.self !== null;/,
   );
+  assert.match(shell, /const combatReady = multiplayerSnapshot\.combatReady;/);
+  assert.match(shell, /const canPvp = hasOnlineSession && combatReady;/);
+  assert.match(shell, /const canRecoverCombat = hasOnlineSession[\s\S]{0,220}!combatReady[\s\S]{0,220}snapshot\.phase === "playing"/);
   assert.doesNotMatch(shell, /useState[^\n]*pvp/i);
 
   const toggleStart = shell.indexOf("const togglePvp = useCallback");
@@ -105,7 +160,14 @@ test("GameShell wires one external-store duel state and callback into both contr
   assert.ok(toggleStart >= 0 && toggleEnd > toggleStart, "stable duel callback not found");
   const toggle = shell.slice(toggleStart, toggleEnd);
   assert.match(toggle, /status\.state !== "online"/);
+  assert.match(toggle, /!current\.combatReady/);
   assert.match(toggle, /multiplayerClient\.setPvpEnabled\(!multiplayerClient\.isPvpEnabled\(\)\)/);
+
+  const recoveryStart = shell.indexOf("const returnToSpawnForCombat = useCallback");
+  const recoveryEnd = shell.indexOf("\n  }, [", recoveryStart);
+  assert.ok(recoveryStart >= 0 && recoveryEnd > recoveryStart, "stable combat recovery callback not found");
+  const recovery = shell.slice(recoveryStart, recoveryEnd);
+  assert.match(recovery, /recoverCombatReadiness\(runtimeRef\.current, multiplayerClient\)/);
 
   const hudStart = shell.indexOf("<GameHud");
   const hudEnd = shell.indexOf("/>", hudStart);
@@ -113,7 +175,9 @@ test("GameShell wires one external-store duel state and callback into both contr
   const hud = shell.slice(hudStart, hudEnd);
   assert.match(hud, /pvpEnabled=\{pvpEnabled\}/);
   assert.match(hud, /canPvp=\{canPvp\}/);
+  assert.match(hud, /canRecoverCombat=\{canRecoverCombat\}/);
   assert.match(hud, /onTogglePvp=\{togglePvp\}/);
+  assert.match(hud, /onReturnToSpawnForCombat=\{returnToSpawnForCombat\}/);
   assert.match(hud, /combatFeedback=\{snapshot\.combatFeedback\}/);
 
   const touchStart = shell.indexOf("<TouchControls");
@@ -122,7 +186,9 @@ test("GameShell wires one external-store duel state and callback into both contr
   const touch = shell.slice(touchStart, touchEnd);
   assert.match(touch, /pvpEnabled=\{pvpEnabled\}/);
   assert.match(touch, /canPvp=\{canPvp\}/);
+  assert.match(touch, /canRecoverCombat=\{canRecoverCombat\}/);
   assert.match(touch, /onTogglePvp=\{togglePvp\}/);
+  assert.match(touch, /onReturnToSpawnForCombat=\{returnToSpawnForCombat\}/);
 });
 
 test("GameShell keeps GameRuntime behind its dynamic import", async () => {
