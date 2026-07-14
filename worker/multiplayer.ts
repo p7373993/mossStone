@@ -140,18 +140,26 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
 const RENEW_SLOT_SQL = `
 UPDATE room_slots
 SET
-  x = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?3 ELSE x END,
-  y = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?4 ELSE y END,
-  z = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?5 ELSE z END,
-  yaw = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?6 ELSE yaw END,
-  pitch = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?7 ELSE pitch END,
-  state_seq = CASE WHEN state_seq < ?2 THEN ?2 ELSE state_seq END,
+  x = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?3 ELSE x END,
+  y = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?4 ELSE y END,
+  z = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?5 ELSE z END,
+  yaw = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?6 ELSE yaw END,
+  pitch = CASE WHEN ?1 = 1 AND state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?7 ELSE pitch END,
+  state_seq = CASE WHEN state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?2 ELSE state_seq END,
   ack_revision = MAX(ack_revision, MIN(?13, COALESCE((
     SELECT MAX(revision) FROM world_blocks WHERE room_id = ?10
   ), 0))),
-  pvp_enabled = CASE WHEN state_seq < ?2 THEN ?14 ELSE pvp_enabled END,
+  pvp_enabled = CASE WHEN state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 THEN ?14 ELSE pvp_enabled END,
   combat_ack_revision = MAX(combat_ack_revision, MIN(?15, combat_delivered_revision)),
-  combat_pose_trusted = CASE WHEN state_seq < ?2 AND ?16 = 1 THEN 1 ELSE combat_pose_trusted END,
+  combat_pose_trusted = CASE WHEN state_seq < ?2 AND state_seq = ?17
+    AND combat_pose_trusted = ?18 AND ?16 = 1 THEN 1 ELSE combat_pose_trusted END,
   lease_until_ms = MAX(lease_until_ms, ?8),
   updated_at_ms = MAX(updated_at_ms, ?9)
 WHERE room_id = ?10
@@ -394,18 +402,23 @@ function poseContinuityIsPlausible(previous: SlotRow, pose: PlayerPose, now: num
   const elapsedMs = Math.max(0, Math.min(COMBAT_MAX_CONTINUITY_MS, now - previous.updated_at_ms));
   const elapsedSeconds = elapsedMs / 1_000;
   const maximumHorizontal = COMBAT_POSITION_GRACE + PHYSICS.sprintSpeed * elapsedSeconds;
-  const maximumVertical = COMBAT_POSITION_GRACE +
+  const risingSeconds = Math.min(elapsedSeconds, PHYSICS.jumpSpeed / PHYSICS.gravity);
+  const maximumRise = COMBAT_POSITION_GRACE +
+    PHYSICS.jumpSpeed * risingSeconds -
+    PHYSICS.gravity * risingSeconds ** 2 / 2;
+  const maximumFall = COMBAT_POSITION_GRACE +
     PHYSICS.jumpSpeed * elapsedSeconds +
     PHYSICS.gravity * elapsedSeconds ** 2 / 2;
   const horizontalMovement = Math.hypot(pose.x - previous.x, pose.z - previous.z);
-  const verticalMovement = Math.abs(pose.y - previous.y);
+  const verticalMovement = pose.y - previous.y;
   const maximumAngle = Math.min(
     Math.PI,
     COMBAT_ANGLE_GRACE + COMBAT_MAX_ANGULAR_SPEED * elapsedSeconds,
   );
   return !(
     horizontalMovement > maximumHorizontal ||
-    verticalMovement > maximumVertical ||
+    verticalMovement > maximumRise ||
+    -verticalMovement > maximumFall ||
     angleDistance(pose.yaw, previous.yaw) > maximumAngle ||
     Math.abs(pose.pitch - previous.pitch) > maximumAngle
   );
@@ -896,6 +909,8 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       serverPvpEnabled ? 1 : 0,
       parsed.value.combatAckRevision,
       canonicalRespawn ? 1 : 0,
+      previous.state_seq,
+      previous.combat_pose_trusted,
     ),
     db.prepare(`
       DELETE FROM world_events

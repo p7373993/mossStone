@@ -98,6 +98,66 @@ async function trustCombatPose(db: D1Database, ...playerIds: string[]): Promise<
   `).bind(...playerIds).run();
 }
 
+function makeAsyncBarrier(participants: number): () => Promise<void> {
+  let arrivals = 0;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    arrivals += 1;
+    if (arrivals === participants) release();
+    await released;
+  };
+}
+
+function interleavedSyncDatabase(
+  db: D1Database,
+  waitForPreRead: () => Promise<void>,
+  batchDelayMs: number,
+): D1Database {
+  const wrapStatement = (
+    statement: D1PreparedStatement,
+    interceptPreRead: boolean,
+  ): D1PreparedStatement => new Proxy(statement, {
+    get(target, property) {
+      if (property === "bind") {
+        return (...values: unknown[]) => wrapStatement(target.bind(...values), interceptPreRead);
+      }
+      if (property === "first" && interceptPreRead) {
+        return async () => {
+          const row = await target.first();
+          await waitForPreRead();
+          return row;
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (query: string) => wrapStatement(
+          target.prepare(query),
+          query.includes("WHERE room_id = ? AND token_hash = ? AND lease_until_ms > ?"),
+        );
+      }
+      if (property === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          if (batchDelayMs > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, batchDelayMs));
+          }
+          return target.batch(statements);
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 test("join initializes the canonical room, resumes a token and caps active slots", { concurrency: false }, async (t) => {
   const db = await createD1(t);
 
@@ -378,59 +438,99 @@ test("pose continuity uses sprint and gravity envelopes at the sync boundary", {
   const db = await createD1(t);
   const horizontalBoundary = (await join(db)).body;
   const horizontalOver = (await join(db)).body;
-  const verticalBoundary = (await join(db)).body;
-  const verticalOver = (await join(db)).body;
+  const riseBoundary = (await join(db)).body;
+  const riseOver = (await join(db)).body;
+  const fallBoundary = (await join(db)).body;
+  const fallOver = (await join(db)).body;
   const now = Date.now();
   const elapsedSeconds = MULTIPLAYER.syncMs / 1_000;
   const grace = 0.75;
   const maximumHorizontal = grace + PHYSICS.sprintSpeed * elapsedSeconds;
-  const maximumVertical = grace +
+  const risingSeconds = Math.min(elapsedSeconds, PHYSICS.jumpSpeed / PHYSICS.gravity);
+  const maximumRise = grace +
+    PHYSICS.jumpSpeed * risingSeconds -
+    PHYSICS.gravity * risingSeconds ** 2 / 2;
+  const maximumFall = grace +
     PHYSICS.jumpSpeed * elapsedSeconds +
     PHYSICS.gravity * elapsedSeconds ** 2 / 2;
 
-  for (const player of [horizontalBoundary, horizontalOver, verticalBoundary, verticalOver]) {
+  for (const player of [horizontalBoundary, horizontalOver, riseBoundary, riseOver, fallBoundary, fallOver]) {
     await atTime(now, () => sync(db, player.self.token, {
       seq: 1, ackRevision: 0, pvpEnabled: true,
-      pose: { x: 10, y: 5, z: 10, yaw: 0, pitch: 0 },
+      pose: { x: 10, y: 40, z: 10, yaw: 0, pitch: 0 },
     }));
   }
   await trustCombatPose(
     db,
     horizontalBoundary.self.id,
     horizontalOver.self.id,
-    verticalBoundary.self.id,
-    verticalOver.self.id,
+    riseBoundary.self.id,
+    riseOver.self.id,
+    fallBoundary.self.id,
+    fallOver.self.id,
   );
   await atTime(now + MULTIPLAYER.syncMs, () => sync(db, horizontalBoundary.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 10 + maximumHorizontal, y: 5, z: 10, yaw: 0, pitch: 0 },
+    pose: { x: 10 + maximumHorizontal, y: 40, z: 10, yaw: 0, pitch: 0 },
   }));
   await atTime(now + MULTIPLAYER.syncMs, () => sync(db, horizontalOver.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 10 + maximumHorizontal + 0.01, y: 5, z: 10, yaw: 0, pitch: 0 },
+    pose: { x: 10 + maximumHorizontal + 0.01, y: 40, z: 10, yaw: 0, pitch: 0 },
   }));
-  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, verticalBoundary.self.token, {
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, riseBoundary.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 10, y: 5 + maximumVertical, z: 10, yaw: 0, pitch: 0 },
+    pose: { x: 10, y: 40 + maximumRise, z: 10, yaw: 0, pitch: 0 },
   }));
-  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, verticalOver.self.token, {
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, riseOver.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 10, y: 5 + maximumVertical + 0.01, z: 10, yaw: 0, pitch: 0 },
+    pose: { x: 10, y: 40 + maximumRise + 0.01, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, fallBoundary.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 40 - maximumFall, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, fallOver.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 40 - maximumFall - 0.01, z: 10, yaw: 0, pitch: 0 },
   }));
 
   const rows = await db.prepare(`
-    SELECT player_id, pvp_enabled FROM room_slots WHERE player_id IN (?, ?, ?, ?)
+    SELECT player_id, pvp_enabled FROM room_slots WHERE player_id IN (?, ?, ?, ?, ?, ?)
   `).bind(
     horizontalBoundary.self.id,
     horizontalOver.self.id,
-    verticalBoundary.self.id,
-    verticalOver.self.id,
+    riseBoundary.self.id,
+    riseOver.self.id,
+    fallBoundary.self.id,
+    fallOver.self.id,
   ).all<{ player_id: string; pvp_enabled: number }>();
   const pvpByPlayer = new Map(rows.results.map((row) => [row.player_id, row.pvp_enabled]));
   assert.equal(pvpByPlayer.get(horizontalBoundary.self.id), 1);
   assert.equal(pvpByPlayer.get(horizontalOver.self.id), 0);
-  assert.equal(pvpByPlayer.get(verticalBoundary.self.id), 1);
-  assert.equal(pvpByPlayer.get(verticalOver.self.id), 0);
+  assert.equal(pvpByPlayer.get(riseBoundary.self.id), 1);
+  assert.equal(pvpByPlayer.get(riseOver.self.id), 0);
+  assert.equal(pvpByPlayer.get(fallBoundary.self.id), 1);
+  assert.equal(pvpByPlayer.get(fallOver.self.id), 0);
+});
+
+test("pose continuity rejects a ten-block upward teleport across one sync interval", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  const now = Date.now();
+  await atTime(now, () => sync(db, player.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 5, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await trustCombatPose(db, player.self.id);
+
+  await atTime(now + MULTIPLAYER.syncMs, () => sync(db, player.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 15, z: 10, yaw: 0, pitch: 0 },
+  }));
+  const row = await db.prepare("SELECT y, pvp_enabled FROM room_slots WHERE player_id = ?")
+    .bind(player.self.id)
+    .first<{ y: number; pvp_enabled: number }>();
+  assert.deepEqual(row, { y: 5, pvp_enabled: 0 });
 });
 
 test("the canonical runtime respawn is a trusted discontinuity that requires re-opt-in", { concurrency: false }, async (t) => {
@@ -466,6 +566,43 @@ test("the canonical runtime respawn is a trusted discontinuity that requires re-
     .bind(player.self.id)
     .first<{ pvp_enabled: number }>();
   assert.equal(rearmed?.pvp_enabled, 1);
+});
+
+test("concurrent untrusted poses cannot combine a canonical trust transition with arbitrary coordinates", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  const spawn = canonicalSpawnPose();
+  const arbitrary = { x: 20.5, y: 35, z: 20.5, yaw: 0, pitch: 0 };
+  const preReadBarrier = makeAsyncBarrier(2);
+
+  await Promise.all([
+    sync(interleavedSyncDatabase(db, preReadBarrier, 0), player.self.token, {
+      seq: 1, ackRevision: 0, pvpEnabled: true, pose: spawn,
+    }),
+    sync(interleavedSyncDatabase(db, preReadBarrier, 50), player.self.token, {
+      seq: 2, ackRevision: 0, pvpEnabled: true, pose: arbitrary,
+    }),
+  ]);
+
+  const row = await db.prepare(`
+    SELECT x, y, z, state_seq, pvp_enabled, combat_pose_trusted
+    FROM room_slots WHERE player_id = ?
+  `).bind(player.self.id).first<{
+    x: number;
+    y: number;
+    z: number;
+    state_seq: number;
+    pvp_enabled: number;
+    combat_pose_trusted: number;
+  }>();
+  assert.ok(row);
+  assert.equal(row.pvp_enabled, 0);
+  if (row.combat_pose_trusted === 1) {
+    assert.deepEqual(
+      { x: row.x, y: row.y, z: row.z },
+      { x: spawn.x, y: spawn.y, z: spawn.z },
+    );
+  }
 });
 
 test("combat aim includes pitch instead of accepting a horizontal yaw match", { concurrency: false }, async (t) => {
