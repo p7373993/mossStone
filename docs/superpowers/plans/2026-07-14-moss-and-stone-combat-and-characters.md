@@ -6,6 +6,8 @@
 
 **Architecture:** Keep health and monsters in the existing local survival runtime, while D1 validates opt-in player attacks and delivers idempotent damage events. Split deterministic combat logic, network contracts, Worker validation, client delivery, render rigs, and React controls into testable units; integrate them at `GameRuntime`/`GameShell` only after their focused tests pass.
 
+**Post-review hardening:** The deployed implementation must also serialize pose-trust transitions with a D1 compare-and-set, validate directional vertical motion without using lease-only time, clamp combat ACKs to delivered revisions, include pitch and exact voxel LOS, enforce the nearest valid player capsule on the server, align opted-in render/target poses with the server pose, and expose a fail-closed `combatReady` recovery flow for non-canonical saved positions. These are release blockers discovered by independent review, not optional follow-ups.
+
 **Tech Stack:** TypeScript 5.9, React 19, Three.js 0.185, vinext/Cloudflare Workers, D1/SQLite, Drizzle, Node test runner, ESLint. No new runtime dependency.
 
 ## Global Constraints
