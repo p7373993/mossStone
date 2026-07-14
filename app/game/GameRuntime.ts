@@ -18,7 +18,15 @@ import { itemLabel } from "./itemLabels";
 import { SaveStore, SaveStoreError } from "./persistence/SaveStore";
 import { parseGameSave, type GameSaveV1 } from "./persistence/saveSchema";
 import type { MultiplayerAdapter, MultiplayerClient } from "./multiplayer/MultiplayerClient";
-import type { PlayerPose, SyncResponse, WorldAction, WorldEdit as SharedWorldEdit } from "./multiplayer/contracts";
+import { findPvpRayCandidate } from "./multiplayer/combatTargeting";
+import {
+  MULTIPLAYER,
+  type CombatEvent,
+  type PlayerPose,
+  type SyncResponse,
+  type WorldAction,
+  type WorldEdit as SharedWorldEdit,
+} from "./multiplayer/contracts";
 import { RemotePlayersRenderer } from "./multiplayer/RemotePlayersRenderer";
 import { ChunkRenderer, type DirtyChunk } from "./rendering/ChunkRenderer";
 import { WorldEnvironment } from "./rendering/WorldEnvironment";
@@ -110,6 +118,17 @@ export function requestPointerLockSafely(
 }
 
 export type RuntimeListener = () => void;
+
+export type CombatFeedback = Readonly<{
+  target: "none" | "gloam" | "pvp";
+  hitPulse: number;
+  missPulse: number;
+  hurtPulse: number;
+}>;
+
+export type GameRuntimeSnapshot = RuntimeSnapshot & Readonly<{
+  combatFeedback: CombatFeedback;
+}>;
 
 const INTERACTIVE_KEYBOARD_TAGS = new Set([
   "BUTTON",
@@ -370,7 +389,7 @@ export class RuntimeCleanupStack {
 }
 
 export type RuntimeEffect = "break" | "place" | "pickup" | "hurt" | "craft" | "death" | "eat" | "attack";
-type RuntimeDeathCause = "fall" | "void" | "exhaustion" | "danger";
+type RuntimeDeathCause = "fall" | "void" | "exhaustion" | "danger" | "pvp";
 
 export type RuntimeCoreOptions = {
   seed: number;
@@ -419,6 +438,22 @@ function normalizedYaw(value: number): number {
 
 function normalizedSeed(seed: number): number {
   return Number.isSafeInteger(seed) ? seed : 0;
+}
+
+function validCombatEvent(event: CombatEvent): boolean {
+  return (
+    typeof event === "object" &&
+    event !== null &&
+    Number.isSafeInteger(event.revision) &&
+    event.revision > 0 &&
+    typeof event.actionId === "string" &&
+    event.actionId.length > 0 &&
+    typeof event.attackerPlayerId === "string" &&
+    event.attackerPlayerId.length > 0 &&
+    event.damage === MULTIPLAYER.combatDamage &&
+    Number.isSafeInteger(event.createdAtMs) &&
+    event.createdAtMs >= 0
+  );
 }
 
 function validatedSave(save: GameSaveV1 | null | undefined): GameSaveV1 | null {
@@ -474,6 +509,7 @@ export class RuntimeCore {
   private primaryWasDown = false;
   private breakPulse = 0;
   private sharedRevision = 0;
+  private lastCombatRevision = 0;
   private pendingWorldAction: PendingWorldAction | null = null;
   private readonly deferredDrops: ItemId[] = [];
   private readonly onWorldAction: ((action: WorldAction) => void) | null;
@@ -578,6 +614,33 @@ export class RuntimeCore {
     const changed = this.world.applyEdits(fresh);
     this.interaction.markBlocksDirty(changed);
     if (workbenchNearby !== this.interaction.hasWorkbenchNearby(this.player.position)) this.publish();
+  }
+
+  applyCombatEvents(events: readonly CombatEvent[]): number {
+    let lethal = this.phase === "dead" || this.phase === "error";
+    let hurt = false;
+    const ordered = events
+      .filter(validCombatEvent)
+      .toSorted((left, right) => left.revision - right.revision);
+
+    for (const event of ordered) {
+      if (event.revision <= this.lastCombatRevision) continue;
+      this.lastCombatRevision = event.revision;
+      if (lethal) continue;
+
+      const survivalEvent = this.survival.applyAuthoritativeDamage(event.damage);
+      if (survivalEvent === "died") {
+        lethal = true;
+        this.handleDeath("pvp");
+      } else if (survivalEvent === "hurt") {
+        this.effects.push("hurt");
+        hurt = true;
+      }
+    }
+
+    if (hurt && !lethal) this.publish();
+
+    return this.lastCombatRevision;
   }
 
   setSharedTime(timeOfDay: number): void {
@@ -912,6 +975,8 @@ export class RuntimeCore {
         ? "너무 높은 곳에서 떨어졌습니다. 물자의 절반을 잃었습니다."
         : cause === "exhaustion"
           ? "기력이 다했습니다. 물자의 절반을 잃었습니다."
+          : cause === "pvp"
+            ? "결투에서 쓰러졌습니다. 물자의 절반을 잃었습니다."
           : "글룸에게 쓰러졌습니다. 물자의 절반을 잃었습니다.";
     this.setMessage(message, Number.POSITIVE_INFINITY);
     this.publish();
@@ -979,6 +1044,18 @@ type CreatureVisual = {
   orb: Mesh;
 };
 
+type PrimaryCombatTarget =
+  | { kind: "none" }
+  | { kind: "gloam" }
+  | { kind: "pvp"; playerId: string };
+
+const INITIAL_COMBAT_FEEDBACK: CombatFeedback = Object.freeze({
+  target: "none",
+  hitPulse: 0,
+  missPulse: 0,
+  hurtPulse: 0,
+});
+
 export class GameRuntime {
   private readonly core: RuntimeCore;
   private readonly scene = new Scene();
@@ -1015,9 +1092,15 @@ export class GameRuntime {
     yaw: 0,
     lookDirection: { x: 0, y: 0, z: -1 },
   };
+  private activeLookDirection = cloneVector(DEFAULT_INPUT.lookDirection);
   private readonly domListeners = new RuntimeCleanupStack();
   private readonly unsubscribeCore: () => void;
-  private latestSnapshot: RuntimeSnapshot;
+  private latestSnapshot: GameRuntimeSnapshot;
+  private combatFeedback: CombatFeedback = INITIAL_COMBAT_FEEDBACK;
+  private combatRevision = 0;
+  private readonly pendingCombatActionIds = new Set<string>();
+  private rawPrimaryDown = false;
+  private consumedPrimaryPress = false;
   private saveChain: Promise<void> = Promise.resolve();
   private animationFrame: number | null = null;
   private autosaveTimer: number | null = null;
@@ -1053,13 +1136,19 @@ export class GameRuntime {
           ? (actionId) => options.multiplayerClient?.abandonAction(actionId)
           : undefined,
       });
-      this.latestSnapshot = this.core.getSnapshot();
+      this.latestSnapshot = {
+        ...this.core.getSnapshot(),
+        combatFeedback: this.combatFeedback,
+      };
       this.inputMode = resolveRuntimeInputMode(
         options.inputMode,
         typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches,
       );
       this.unsubscribeCore = this.core.subscribe(() => {
-        this.latestSnapshot = this.core.getSnapshot();
+        this.latestSnapshot = {
+          ...this.core.getSnapshot(),
+          combatFeedback: this.combatFeedback,
+        };
         notifyRuntimeListeners([...this.listeners]);
       });
       construction.add(this.unsubscribeCore);
@@ -1102,10 +1191,7 @@ export class GameRuntime {
       if (options.multiplayerClient) {
         const adapter: MultiplayerAdapter = {
           getPose: () => this.getPose(),
-          applySync: (response) => ({
-            handledWorldActionIds: this.applyMultiplayerSync(response),
-            combatRevision: 0,
-          }),
+          applySync: (response) => this.applyMultiplayerSync(response),
         };
         this.multiplayerAdapter = adapter;
         construction.add(() => options.multiplayerClient?.detach(adapter));
@@ -1157,7 +1243,7 @@ export class GameRuntime {
     return () => this.listeners.delete(listener);
   }
 
-  getSnapshot(): RuntimeSnapshot {
+  getSnapshot(): GameRuntimeSnapshot {
     return this.latestSnapshot;
   }
 
@@ -1173,7 +1259,41 @@ export class GameRuntime {
         this.touchLook.lookDirection = cloneVector(input.lookDirection);
       }
     }
-    this.core.setInput(input);
+    if (input.lookDirection && finiteVector(input.lookDirection)) {
+      this.activeLookDirection = cloneVector(input.lookDirection);
+    }
+
+    const nextInput: Partial<InputState> = { ...input };
+    const primaryProvided = typeof input.primary === "boolean";
+    const primaryRising = input.primary === true && !this.rawPrimaryDown;
+    let target: PrimaryCombatTarget | null = null;
+    if ((input.lookDirection && finiteVector(input.lookDirection)) || primaryRising) {
+      target = this.resolvePrimaryCombatTarget(this.activeLookDirection, performance.now());
+      this.updateCombatFeedback({ target: target.kind });
+    }
+
+    if (primaryProvided) {
+      if (input.primary) {
+        this.rawPrimaryDown = true;
+        if (
+          primaryRising &&
+          target?.kind === "pvp" &&
+          this.core.getSnapshot().phase === "playing"
+        ) {
+          const actionId = this.options.multiplayerClient?.enqueueCombatAction(target.playerId) ?? null;
+          if (actionId) {
+            this.pendingCombatActionIds.add(actionId);
+            this.consumedPrimaryPress = true;
+          }
+        }
+      } else {
+        this.rawPrimaryDown = false;
+        this.consumedPrimaryPress = false;
+      }
+      nextInput.primary = input.primary && !this.consumedPrimaryPress;
+    }
+
+    this.core.setInput(nextInput);
   }
 
   selectSlot(index: number): void {
@@ -1214,7 +1334,7 @@ export class GameRuntime {
             },
           },
         );
-        this.core.setInput(frameLook);
+        this.setInput(frameLook);
         if (this.inputMode === "touch") {
           const pitch = Math.asin(Math.max(-1, Math.min(1, frameLook.lookDirection.y)));
           this.camera.rotation.set(pitch, frameLook.yaw, 0, "YXZ");
@@ -1245,8 +1365,67 @@ export class GameRuntime {
     });
   };
 
-  private applyMultiplayerSync(response: SyncResponse): readonly string[] {
-    if (this.disposed) return [];
+  private resolvePrimaryCombatTarget(direction: Vec3, nowMs: number): PrimaryCombatTarget {
+    const origin = this.core.player.eyePosition;
+    const hit = raycastVoxel(this.core.world, origin, direction);
+    const block: BlockPrimaryCandidate | null = hit
+      ? { kind: "block", distance: hit.distance, hit }
+      : null;
+    const creature = findCreatureRayCandidate(
+      this.core.creatureSnapshot(),
+      origin,
+      direction,
+    );
+    const decoration = this.core.interaction.decorationCandidate(origin, direction);
+    const local = resolveNearestPrimaryTarget(block, creature, decoration);
+    const client = this.options.multiplayerClient;
+    const multiplayer = client?.getSnapshot();
+
+    if (
+      client &&
+      multiplayer?.status.state === "online" &&
+      client.isPvpEnabled() &&
+      multiplayer.self?.id
+    ) {
+      const pvp = findPvpRayCandidate(
+        this.remotePlayers.snapshots(nowMs),
+        multiplayer.self.id,
+        origin,
+        direction,
+        local?.distance ?? null,
+      );
+      if (pvp) return { kind: "pvp", playerId: pvp.playerId };
+    }
+
+    return local?.kind === "creature" ? { kind: "gloam" } : { kind: "none" };
+  }
+
+  private updateCombatFeedback(patch: Partial<CombatFeedback>): boolean {
+    const next: CombatFeedback = Object.freeze({
+      ...this.combatFeedback,
+      ...patch,
+    });
+    if (
+      next.target === this.combatFeedback.target &&
+      next.hitPulse === this.combatFeedback.hitPulse &&
+      next.missPulse === this.combatFeedback.missPulse &&
+      next.hurtPulse === this.combatFeedback.hurtPulse
+    ) {
+      return false;
+    }
+    this.combatFeedback = next;
+    this.latestSnapshot = { ...this.latestSnapshot, combatFeedback: next };
+    notifyRuntimeListeners([...this.listeners]);
+    return true;
+  }
+
+  private applyMultiplayerSync(response: SyncResponse): {
+    handledWorldActionIds: readonly string[];
+    combatRevision: number;
+  } {
+    if (this.disposed) {
+      return { handledWorldActionIds: [], combatRevision: this.combatRevision };
+    }
     const handledActionIds: string[] = [];
     const multiplayer = this.options.multiplayerClient?.getSnapshot();
     if (multiplayer?.room) {
@@ -1260,6 +1439,30 @@ export class GameRuntime {
       multiplayer?.self?.id ?? null,
       performance.now(),
     );
+    const previousCombatRevision = this.combatRevision;
+    const phaseBeforeCombat = this.core.getSnapshot().phase;
+    this.combatRevision = this.core.applyCombatEvents(response.combatEvents);
+    let acceptedCombatActions = 0;
+    let rejectedCombatActions = 0;
+    for (const actionId of response.acceptedCombatActionIds) {
+      if (!this.pendingCombatActionIds.delete(actionId)) continue;
+      acceptedCombatActions += 1;
+    }
+    for (const rejected of response.rejectedCombatActions) {
+      if (!this.pendingCombatActionIds.delete(rejected.actionId)) continue;
+      rejectedCombatActions += 1;
+    }
+    const receivedDamage =
+      this.combatRevision > previousCombatRevision &&
+      phaseBeforeCombat !== "dead" &&
+      phaseBeforeCombat !== "error";
+    if (acceptedCombatActions > 0 || rejectedCombatActions > 0 || receivedDamage) {
+      this.updateCombatFeedback({
+        hitPulse: this.combatFeedback.hitPulse + acceptedCombatActions,
+        missPulse: this.combatFeedback.missPulse + rejectedCombatActions,
+        hurtPulse: this.combatFeedback.hurtPulse + Number(receivedDamage),
+      });
+    }
     for (const actionId of response.acceptedActionIds) {
       if (this.core.resolveWorldAction({ accepted: true, actionId })) {
         handledActionIds.push(actionId);
@@ -1271,7 +1474,10 @@ export class GameRuntime {
       }
     }
     this.chunks.queueDirty(this.core.consumeDirtyChunks());
-    return handledActionIds;
+    return {
+      handledWorldActionIds: handledActionIds,
+      combatRevision: this.combatRevision,
+    };
   }
 
   private readonly onControlsLock = (): void => {
@@ -1319,15 +1525,15 @@ export class GameRuntime {
     ) {
       return;
     }
-    if (event.button === 0) this.core.setInput({ primary: true });
-    if (event.button === 2) this.core.setInput({ secondary: true });
+    if (event.button === 0) this.setInput({ primary: true });
+    if (event.button === 2) this.setInput({ secondary: true });
     if (event.button === 0 || event.button === 2) event.preventDefault();
   };
 
   private readonly onMouseUp = (event: MouseEvent): void => {
     if (this.inputMode !== "pointer-lock") return;
-    if (event.button === 0) this.core.setInput({ primary: false });
-    if (event.button === 2) this.core.setInput({ secondary: false });
+    if (event.button === 0) this.setInput({ primary: false });
+    if (event.button === 2) this.setInput({ secondary: false });
   };
 
   private readonly onWheel = (event: WheelEvent): void => {
@@ -1432,6 +1638,8 @@ export class GameRuntime {
 
   private clearInput(): void {
     this.pressedKeys.clear();
+    this.rawPrimaryDown = false;
+    this.consumedPrimaryPress = false;
     this.core.setInput({
       forward: 0,
       right: 0,

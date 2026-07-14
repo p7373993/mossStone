@@ -5,9 +5,12 @@ import {
   applyRuntimeControlError,
   applyRuntimePauseTransition,
   beginRuntimeTeardown,
+  type CombatFeedback,
   createRuntimeCore,
   GameRuntime,
+  type GameRuntimeSnapshot,
   chunkOriginForPosition,
+  type InputState,
   notifyRuntimeListeners,
   persistHiddenRuntime,
   requestPointerLockSafely,
@@ -18,8 +21,13 @@ import {
 } from "../../app/game/GameRuntime";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
 import { centerSkyOnCamera } from "../../app/game/rendering/WorldEnvironment";
-import type { SyncResponse, WorldAction } from "../../app/game/multiplayer/contracts";
-import { BLOCK, type InventorySlot } from "../../app/game/types";
+import type {
+  CombatEvent,
+  RemotePlayer,
+  SyncResponse,
+  WorldAction,
+} from "../../app/game/multiplayer/contracts";
+import { BLOCK, type InventorySlot, type Vec3 } from "../../app/game/types";
 import { itemLabel } from "../../app/game/itemLabels";
 import {
   chooseSharedRuntimeRetryLaunch,
@@ -46,6 +54,124 @@ function savedGame(overrides: Partial<GameSaveV1> = {}): GameSaveV1 {
     ...overrides,
   };
 }
+
+function combatEvent(revision: number, overrides: Partial<CombatEvent> = {}): CombatEvent {
+  return {
+    revision,
+    actionId: `00000000-0000-4000-8000-${revision.toString().padStart(12, "0")}`,
+    attackerPlayerId: "10000000-0000-4000-8000-000000000001",
+    damage: 2,
+    createdAtMs: 1_000 + revision,
+    ...overrides,
+  };
+}
+
+function syncResponse(overrides: Partial<SyncResponse> = {}): SyncResponse {
+  return {
+    protocol: 2,
+    serverTimeMs: 1,
+    leaseUntilMs: 2,
+    players: [],
+    edits: [],
+    revision: 0,
+    acceptedActionIds: [],
+    rejectedActions: [],
+    combatEvents: [],
+    acceptedCombatActionIds: [],
+    rejectedCombatActions: [],
+    ...overrides,
+  };
+}
+
+const SELF_PLAYER_ID = "30000000-0000-4000-8000-000000000001";
+const TARGET_PLAYER_ID = "30000000-0000-4000-8000-000000000002";
+
+function remotePlayer(
+  id: string,
+  pose: RemotePlayer["pose"],
+  overrides: Partial<RemotePlayer> = {},
+): RemotePlayer {
+  return {
+    id,
+    slot: id === SELF_PLAYER_ID ? 0 : 1,
+    name: id === SELF_PLAYER_ID ? "You" : "Rival",
+    color: "#7ccf9a",
+    pose,
+    stateSeq: 1,
+    pvpEnabled: true,
+    attackSeq: 0,
+    hurtSeq: 0,
+    updatedAtMs: 1,
+    ...overrides,
+  };
+}
+
+function initialCombatFeedback(): CombatFeedback {
+  return { target: "none", hitPulse: 0, missPulse: 0, hurtPulse: 0 };
+}
+
+test("authoritative combat revisions sort, dedupe, damage, publish, and acknowledge", () => {
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, health: 10 },
+    }),
+  });
+  let publishes = 0;
+  core.subscribe(() => {
+    publishes += 1;
+  });
+
+  const revision = core.applyCombatEvents([
+    combatEvent(5),
+    combatEvent(4),
+    combatEvent(4, { actionId: "20000000-0000-4000-8000-000000000004" }),
+  ]);
+
+  assert.equal(revision, 5);
+  assert.equal(core.getSnapshot().health, 6);
+  assert.deepEqual(core.consumeEffects(), ["hurt", "hurt"]);
+  assert.equal(publishes, 1);
+
+  assert.equal(core.applyCombatEvents([combatEvent(4), combatEvent(5)]), 5);
+  assert.equal(core.getSnapshot().health, 6);
+  assert.deepEqual(core.consumeEffects(), []);
+  assert.equal(publishes, 1);
+});
+
+test("lethal PvP damage acknowledges later revisions without damaging the reset player", () => {
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: {
+        ...savedGame().player,
+        health: 2,
+        hunger: 3,
+      },
+    }),
+  });
+
+  assert.equal(core.applyCombatEvents([combatEvent(8), combatEvent(7)]), 8);
+  const snapshot = core.getSnapshot();
+  assert.equal(snapshot.phase, "dead");
+  assert.equal(snapshot.health, 10);
+  assert.equal(snapshot.hunger, 10);
+  assert.equal(snapshot.message, "결투에서 쓰러졌습니다. 물자의 절반을 잃었습니다.");
+  assert.deepEqual(core.consumeEffects(), ["death"]);
+
+  assert.equal(core.applyCombatEvents([combatEvent(7), combatEvent(8)]), 8);
+  assert.equal(core.getSnapshot().health, 10);
+});
+
+test("paused inventory state still accepts authoritative PvP damage", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  assert.equal(core.pause(), true);
+
+  assert.equal(core.applyCombatEvents([combatEvent(1)]), 1);
+  assert.equal(core.getSnapshot().phase, "paused");
+  assert.equal(core.getSnapshot().health, 8);
+  assert.deepEqual(core.consumeEffects(), ["hurt"]);
+});
 
 test("runtime chunk origins follow both seeded spawn and saved resume positions", () => {
   const fresh = createRuntimeCore({ seed: 9 });
@@ -314,14 +440,18 @@ test("runtime adapter acknowledges only action results handled by its current co
   const resolved: string[] = [];
   const runtime = {
     disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
     options: {
       multiplayerClient: {
         getSnapshot: () => ({ room: null, self: { id: "self" } }),
       },
     },
     core: {
+      applyCombatEvents: () => 0,
       applySharedEdits: () => undefined,
       consumeDirtyChunks: () => [],
+      getSnapshot: () => ({ phase: "playing" as const }),
       resolveWorldAction: ({ actionId }: { actionId: string }) => {
         resolved.push(actionId);
         return actionId === "handled";
@@ -330,24 +460,20 @@ test("runtime adapter acknowledges only action results handled by its current co
     chunks: { queueDirty: () => undefined },
     remotePlayers: { update: () => undefined },
   };
-  const response: SyncResponse = {
-    protocol: 1,
-    serverTimeMs: 1,
-    leaseUntilMs: 2,
-    players: [],
-    edits: [],
-    revision: 0,
+  const response = syncResponse({
     acceptedActionIds: ["handled", "not-pending"],
-    rejectedActions: [],
-  };
+  });
   const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
-    applyMultiplayerSync(this: typeof runtime, response: SyncResponse): readonly string[];
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
   }).applyMultiplayerSync;
 
-  const handled = applyMultiplayerSync.call(runtime, response);
+  const result = applyMultiplayerSync.call(runtime, response);
 
   assert.deepEqual(resolved, ["handled", "not-pending"]);
-  assert.deepEqual(handled, ["handled"]);
+  assert.deepEqual(result, { handledWorldActionIds: ["handled"], combatRevision: 0 });
 });
 
 test("runtime adapter queues one dirty batch after shared edits and action resolution", () => {
@@ -355,12 +481,15 @@ test("runtime adapter queues one dirty batch after shared edits and action resol
   const dirtyBatches: Array<Array<{ x: number; z: number }>> = [];
   const runtime = {
     disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
     options: {
       multiplayerClient: {
         getSnapshot: () => ({ room: null, self: { id: "self" } }),
       },
     },
     core: {
+      applyCombatEvents: () => 0,
       applySharedEdits: () => events.push("shared-edits"),
       consumeDirtyChunks: () => {
         events.push("consume-dirty");
@@ -370,6 +499,7 @@ test("runtime adapter queues one dirty batch after shared edits and action resol
         events.push("resolve-action");
         return true;
       },
+      getSnapshot: () => ({ phase: "playing" as const }),
     },
     chunks: {
       queueDirty: (dirty: Array<{ x: number; z: number }>) => {
@@ -379,18 +509,15 @@ test("runtime adapter queues one dirty batch after shared edits and action resol
     },
     remotePlayers: { update: () => events.push("remote-players") },
   };
-  const response: SyncResponse = {
-    protocol: 1,
-    serverTimeMs: 1,
-    leaseUntilMs: 2,
-    players: [],
-    edits: [],
+  const response = syncResponse({
     revision: 1,
     acceptedActionIds: ["handled"],
-    rejectedActions: [],
-  };
+  });
   const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
-    applyMultiplayerSync(this: typeof runtime, response: SyncResponse): readonly string[];
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
   }).applyMultiplayerSync;
 
   applyMultiplayerSync.call(runtime, response);
@@ -403,6 +530,306 @@ test("runtime adapter queues one dirty batch after shared edits and action resol
     "consume-dirty",
     "queue-dirty",
   ]);
+});
+
+test("runtime adapter acknowledges combat and pulses accepted, rejected, and incoming hits once", () => {
+  const core = createRuntimeCore({ seed: 9 });
+  const feedback = initialCombatFeedback();
+  let notifications = 0;
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    disposed: false,
+    combatRevision: 0,
+    combatFeedback: feedback,
+    latestSnapshot: { ...core.getSnapshot(), combatFeedback: feedback } satisfies GameRuntimeSnapshot,
+    listeners: new Set([() => {
+      notifications += 1;
+    }]),
+    pendingCombatActionIds: new Set([
+      "40000000-0000-4000-8000-000000000001",
+      "40000000-0000-4000-8000-000000000002",
+    ]),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: { update: () => undefined },
+  });
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+
+  const accepted = applyMultiplayerSync.call(runtime, syncResponse({
+    combatEvents: [combatEvent(3)],
+    acceptedCombatActionIds: ["40000000-0000-4000-8000-000000000001"],
+  }));
+
+  assert.deepEqual(accepted, { handledWorldActionIds: [], combatRevision: 3 });
+  assert.equal(core.getSnapshot().health, 8);
+  assert.deepEqual(runtime.combatFeedback, {
+    target: "none",
+    hitPulse: 1,
+    missPulse: 0,
+    hurtPulse: 1,
+  });
+
+  const rejected = applyMultiplayerSync.call(runtime, syncResponse({
+    combatEvents: [combatEvent(3)],
+    rejectedCombatActions: [{
+      actionId: "40000000-0000-4000-8000-000000000002",
+      reason: "COOLDOWN",
+    }],
+  }));
+
+  assert.deepEqual(rejected, { handledWorldActionIds: [], combatRevision: 3 });
+  assert.equal(core.getSnapshot().health, 8);
+  assert.deepEqual(runtime.combatFeedback, {
+    target: "none",
+    hitPulse: 1,
+    missPulse: 1,
+    hurtPulse: 1,
+  });
+  assert.equal(notifications, 2);
+});
+
+test("combat feedback snapshots stay cached until target-kind or a pulse changes", () => {
+  const feedback = initialCombatFeedback();
+  const coreSnapshot = createRuntimeCore({ seed: 9 }).getSnapshot();
+  let notifications = 0;
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    combatFeedback: feedback,
+    latestSnapshot: { ...coreSnapshot, combatFeedback: feedback } satisfies GameRuntimeSnapshot,
+    listeners: new Set([() => {
+      notifications += 1;
+    }]),
+  });
+  const updateCombatFeedback = (GameRuntime.prototype as unknown as {
+    updateCombatFeedback(
+      this: typeof runtime,
+      patch: Partial<CombatFeedback>,
+    ): boolean;
+  }).updateCombatFeedback;
+  const initialSnapshot = runtime.latestSnapshot;
+
+  assert.equal(updateCombatFeedback.call(runtime, { target: "none" }), false);
+  assert.equal(runtime.latestSnapshot, initialSnapshot);
+  assert.equal(notifications, 0);
+
+  assert.equal(updateCombatFeedback.call(runtime, { target: "pvp" }), true);
+  const targetedSnapshot = runtime.latestSnapshot;
+  assert.notEqual(targetedSnapshot, initialSnapshot);
+  assert.equal(targetedSnapshot.combatFeedback.target, "pvp");
+  assert.equal(notifications, 1);
+
+  assert.equal(updateCombatFeedback.call(runtime, { target: "pvp" }), false);
+  assert.equal(runtime.latestSnapshot, targetedSnapshot);
+  assert.equal(notifications, 1);
+
+  assert.equal(updateCombatFeedback.call(runtime, { hitPulse: 1 }), true);
+  assert.equal(runtime.latestSnapshot.combatFeedback.hitPulse, 1);
+  assert.equal(notifications, 2);
+});
+
+function inputRuntimeHarness(options: {
+  online?: boolean;
+  desiredPvp?: boolean;
+  enqueue?: (targetPlayerId: string) => string | null;
+  targetDistance?: number;
+} = {}) {
+  const core = createRuntimeCore({ seed: 9 });
+  const origin = core.player.eyePosition;
+  const distance = options.targetDistance ?? 2;
+  const target = remotePlayer(TARGET_PLAYER_ID, {
+    x: origin.x + distance + 0.42,
+    y: origin.y - 0.9,
+    z: origin.z,
+    yaw: 0,
+    pitch: 0,
+  });
+  const forwarded: Array<Partial<InputState>> = [];
+  const forwardInput = core.setInput.bind(core);
+  core.setInput = (input: Partial<InputState>): void => {
+    forwarded.push({
+      ...input,
+      ...(input.lookDirection ? { lookDirection: { ...input.lookDirection } } : {}),
+    });
+    forwardInput(input);
+  };
+  core.creatureSnapshot = () => [];
+  core.interaction.decorationCandidate = () => null;
+
+  const enqueueCalls: string[] = [];
+  const feedback = initialCombatFeedback();
+  const client = {
+    getSnapshot: () => ({
+      status: {
+        state: options.online === false ? "reconnecting" : "online",
+        active: 2,
+        maxPlayers: 10,
+      },
+      self: { id: SELF_PLAYER_ID, slot: 0, token: "token" },
+    }),
+    isPvpEnabled: () => options.desiredPvp !== false,
+    enqueueCombatAction: (targetPlayerId: string) => {
+      enqueueCalls.push(targetPlayerId);
+      return options.enqueue
+        ? options.enqueue(targetPlayerId)
+        : `50000000-0000-4000-8000-${enqueueCalls.length.toString().padStart(12, "0")}`;
+    },
+  };
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    disposed: false,
+    inputMode: "touch" as const,
+    touchLook: { yaw: 0, lookDirection: { x: 0, y: 0, z: -1 } },
+    activeLookDirection: { x: 0, y: 0, z: -1 },
+    rawPrimaryDown: false,
+    consumedPrimaryPress: false,
+    pressedKeys: new Set<string>(),
+    pendingCombatActionIds: new Set<string>(),
+    combatFeedback: feedback,
+    latestSnapshot: { ...core.getSnapshot(), combatFeedback: feedback } satisfies GameRuntimeSnapshot,
+    listeners: new Set<() => void>(),
+    options: { multiplayerClient: client },
+    remotePlayers: {
+      snapshots: () => [target],
+    },
+    core,
+    controls: null,
+    queueSave: () => Promise.resolve(),
+  });
+  return { runtime, core, target, origin, forwarded, enqueueCalls, client };
+}
+
+test("PvP targeting requires online local consent and loses tied rays to every local occluder", () => {
+  const base = inputRuntimeHarness();
+  const resolvePrimaryCombatTarget = (GameRuntime.prototype as unknown as {
+    resolvePrimaryCombatTarget(
+      this: typeof base.runtime,
+      direction: Vec3,
+      nowMs: number,
+    ): { kind: CombatFeedback["target"]; playerId?: string };
+  }).resolvePrimaryCombatTarget;
+  const forward = { x: 1, y: 0, z: 0 };
+
+  assert.deepEqual(resolvePrimaryCombatTarget.call(base.runtime, forward, 1), {
+    kind: "pvp",
+    playerId: TARGET_PLAYER_ID,
+  });
+
+  const offline = inputRuntimeHarness({ online: false });
+  assert.deepEqual(resolvePrimaryCombatTarget.call(offline.runtime, forward, 1), { kind: "none" });
+  const optedOut = inputRuntimeHarness({ desiredPvp: false });
+  assert.deepEqual(resolvePrimaryCombatTarget.call(optedOut.runtime, forward, 1), { kind: "none" });
+
+  base.core.creatureSnapshot = () => [{
+    id: 7,
+    position: { x: base.origin.x + 2, y: base.origin.y - 0.5, z: base.origin.z },
+    health: 3,
+    flash: 0,
+    state: "roam",
+    yaw: 0,
+    animationPhase: 0,
+  }];
+  assert.deepEqual(resolvePrimaryCombatTarget.call(base.runtime, forward, 1), { kind: "gloam" });
+
+  base.core.creatureSnapshot = () => [];
+  base.core.interaction.decorationCandidate = () => ({
+    kind: "decoration",
+    key: "tied-berry",
+    distance: 2,
+  });
+  assert.deepEqual(resolvePrimaryCombatTarget.call(base.runtime, forward, 1), { kind: "none" });
+
+  const blocked = inputRuntimeHarness({ targetDistance: 1.5 });
+  const blockX = Math.floor(blocked.origin.x) + 2;
+  blocked.core.world.setBlock(blockX, Math.floor(blocked.origin.y), Math.floor(blocked.origin.z), BLOCK.STONE);
+  assert.deepEqual(resolvePrimaryCombatTarget.call(blocked.runtime, forward, 1), { kind: "none" });
+});
+
+test("a successful PvP enqueue consumes one held primary press and reset paths allow the next", () => {
+  const { runtime, forwarded, enqueueCalls } = inputRuntimeHarness();
+  const setInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof runtime,
+    input: Partial<InputState>,
+  ) => void;
+
+  setInput.call(runtime, { primary: true, lookDirection: { x: 1, y: 0, z: 0 } });
+  assert.deepEqual(enqueueCalls, [TARGET_PLAYER_ID]);
+  assert.equal(forwarded.at(-1)?.primary, false);
+  assert.equal(runtime.rawPrimaryDown, true);
+  assert.equal(runtime.consumedPrimaryPress, true);
+
+  setInput.call(runtime, { primary: true });
+  assert.deepEqual(enqueueCalls, [TARGET_PLAYER_ID]);
+  assert.equal(forwarded.at(-1)?.primary, false);
+
+  setInput.call(runtime, { primary: false });
+  assert.equal(runtime.rawPrimaryDown, false);
+  assert.equal(runtime.consumedPrimaryPress, false);
+  setInput.call(runtime, { primary: true });
+  assert.equal(enqueueCalls.length, 2);
+
+  assert.equal(GameRuntime.prototype.pause.call(runtime), true);
+  assert.equal(runtime.rawPrimaryDown, false);
+  assert.equal(runtime.consumedPrimaryPress, false);
+  assert.equal(forwarded.at(-1)?.primary, false);
+});
+
+test("enqueue failure forwards local primary while held repeats do not enqueue again", () => {
+  const { runtime, forwarded, enqueueCalls } = inputRuntimeHarness({ enqueue: () => null });
+  const setInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof runtime,
+    input: Partial<InputState>,
+  ) => void;
+
+  setInput.call(runtime, { primary: true, lookDirection: { x: 1, y: 0, z: 0 } });
+  assert.equal(forwarded.at(-1)?.primary, true);
+  assert.equal(runtime.consumedPrimaryPress, false);
+  setInput.call(runtime, { primary: true });
+  assert.equal(forwarded.at(-1)?.primary, true);
+  assert.equal(enqueueCalls.length, 1);
+});
+
+test("paused input never initiates a PvP attack even though paused players can be damaged", () => {
+  const { runtime, core, enqueueCalls } = inputRuntimeHarness();
+  assert.equal(core.pause(), true);
+  const setInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof runtime,
+    input: Partial<InputState>,
+  ) => void;
+
+  setInput.call(runtime, { primary: true, lookDirection: { x: 1, y: 0, z: 0 } });
+
+  assert.deepEqual(enqueueCalls, []);
+  assert.equal(runtime.consumedPrimaryPress, false);
+});
+
+test("pointer input uses the current look while touch can replace it on the same primary edge", () => {
+  const pointer = inputRuntimeHarness();
+  pointer.runtime.inputMode = "pointer-lock";
+  const pointerSetInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof pointer.runtime,
+    input: Partial<InputState>,
+  ) => void;
+  pointerSetInput.call(pointer.runtime, { lookDirection: { x: 1, y: 0, z: 0 } });
+  pointerSetInput.call(pointer.runtime, { primary: true });
+  assert.deepEqual(pointer.enqueueCalls, [TARGET_PLAYER_ID]);
+
+  const touch = inputRuntimeHarness();
+  const touchSetInput = GameRuntime.prototype.setInput as unknown as (
+    this: typeof touch.runtime,
+    input: Partial<InputState>,
+  ) => void;
+  touchSetInput.call(touch.runtime, {
+    primary: true,
+    lookDirection: { x: 1, y: 0, z: 0 },
+  });
+  assert.deepEqual(touch.enqueueCalls, [TARGET_PLAYER_ID]);
 });
 
 test("rejected optimistic break restores its canonical block and full inventory", () => {
