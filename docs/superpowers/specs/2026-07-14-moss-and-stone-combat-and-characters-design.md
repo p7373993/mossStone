@@ -69,6 +69,7 @@ D1이 양쪽 결투 동의, 활성 lease, 거리, 시야 방향, 공격 쿨다�
 - `pvp_enabled INTEGER NOT NULL DEFAULT 0`
 - `combat_ack_revision INTEGER NOT NULL DEFAULT 0`
 - `last_attack_at_ms INTEGER NOT NULL DEFAULT 0`
+- `last_attack_action_id TEXT`
 - `attack_seq INTEGER NOT NULL DEFAULT 0`
 - `hurt_seq INTEGER NOT NULL DEFAULT 0`
 
@@ -101,7 +102,7 @@ sync 응답 추가 필드:
 1. 인증, body 크기, strict key, UUID/플레이어 id/정수 범위를 검증한다.
 2. pose, 결투 상태, world revision ack와 combat revision ack를 단조 증가로 갱신한다.
 3. 공격이 있으면 갱신된 공격자와 대상 row를 읽어 활성 상태·거리·방향을 계산한다.
-4. 조건을 통과하면 조건부 쿨다운 claim과 이벤트 insert를 D1 batch로 실행한다. 같은 action id 재시도는 같은 공격자에게만 멱등 성공한다.
+4. 조건을 통과하면 `last_attack_action_id`를 함께 쓰는 조건부 쿨다운 claim과 이벤트 insert를 D1 batch로 실행한다. 동시에 온 요청은 자신이 claim한 action id와 일치할 때만 insert할 수 있고, 같은 action id 재시도는 같은 공격자에게만 멱등 성공한다.
 5. 대상에게 아직 ack되지 않은 이벤트만 revision 순으로 돌려준다.
 6. 전투 이벤트는 5분 뒤 정리한다. 이미 ack된 이벤트를 다시 적용하지 않는다.
 
