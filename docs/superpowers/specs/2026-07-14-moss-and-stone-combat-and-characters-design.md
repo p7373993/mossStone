@@ -1,0 +1,178 @@
+# MOSS & STONE 전투·캐릭터 업데이트 설계
+
+## 목표
+
+기존 Sites 전용 10인 공용 방에 합의형 PvP를 추가하고, 밤 몬스터가 실제 지형을 따라 플레이어를 추적·공격하도록 고친다. 다른 플레이어와 몬스터는 MOSS & STONE 고유의 저폴리 모델과 읽기 쉬운 전투 애니메이션으로 표현한다. 기존 공개 URL, D1 공용 월드, 개인 인벤토리·체력·사망·부활 흐름은 유지한다.
+
+사용자는 이 후속 작업에서 추가 질문 없이 가장 좋은 방향으로 계속 진행하라고 명시했다. 따라서 아래 선택은 별도의 승인 대기 없이 구현 승인된 설계로 취급한다.
+
+## 현재 문제의 원인
+
+- 몬스터는 14~24블록 밖에서 생성되어 첫 접촉까지 최소 약 7초가 걸린다.
+- 이동은 현재 높이에서 X/Z 셀만 검사한다. 다음 지형이 한 칸 높으면 막히고, 낮아지면 공중에 남아 플레이어와의 3차원 접촉 거리를 충족하지 못한다.
+- 공격은 0.9블록 접촉 즉시 피해만 주므로 예고·공격 동작·명확한 피격 피드백이 없다.
+- 원격 플레이어는 머리와 몸통 두 상자뿐이며 보행, 공격, 피격, 결투 준비 상태를 표현하지 않는다.
+- 현재 멀티플레이 프로토콜은 pose와 블록 이벤트만 공유하며 플레이어 간 전투 이벤트가 없다.
+
+## 조사와 라이브러리 결정
+
+검토한 대안은 다음과 같다.
+
+1. `yuka`는 상태 기반 AI, steering, navmesh를 제공하는 MIT 라이브러리다. npm 0.7.8은 약 1MB unpacked이고 레지스트리 최종 수정 시점이 2022년이라, 최대 네 몬스터의 간단한 상태 머신을 위해 추가하기에는 범위와 유지보수 위험이 크다.
+2. `three-pathfinding` 1.3.0은 MIT이며 navmesh 경로 탐색에 적합하지만, 공식 설명대로 Blender/Recast 등에서 미리 만든 정적 navmesh가 필요하다. 플레이 중 블록을 놓고 부수는 procedural voxel 월드에는 navmesh 재생성 비용과 복잡성이 맞지 않는다.
+3. 이미 설치된 Three.js의 `Group`, `Object3D`, 공유 geometry/material은 계층형 캐릭터와 관절 애니메이션에 충분하다.
+
+결론은 새 런타임 의존성을 추가하지 않는 것이다. 몬스터 수가 최대 네 마리이고 월드의 지표면 조회 API가 이미 있으므로, 작은 명시적 상태 머신과 1블록 step-up/step-down 해석기를 직접 구현한다. 모델은 기존 Three.js primitive와 공유 자원을 조합한다.
+
+참고 자료:
+
+- Three.js `Group`: https://threejs.org/docs/pages/Group.html
+- Three.js `Object3D`: https://threejs.org/docs/pages/Object3D.html
+- Yuka: https://github.com/Mugen87/yuka
+- three-pathfinding: https://github.com/donmccurdy/three-pathfinding
+- Cloudflare D1 prepared statements/batch: https://developers.cloudflare.com/d1/worker-api/d1-database/#batch
+
+## 접근법 비교
+
+### A. 전투를 전부 클라이언트에서 처리
+
+구현은 가장 작고 반응도 빠르지만 공격 거리 조작, 같은 이벤트의 중복 적용, 재접속 시 재적용을 막기 어렵다. 공용 URL에서 쓰기에는 약하다.
+
+### B. D1 검증 이벤트 + 로컬 생존 상태 (선택)
+
+D1이 양쪽 결투 동의, 활성 lease, 거리, 시야 방향, 공격 쿨다운과 action id를 검증한다. 검증된 피해 이벤트만 대상에게 전달하고, 대상은 기존 `SurvivalSystem`에 정확히 한 번 적용한다. 현재 HTTP polling 구조를 보존하면서 우발 공격과 명백한 조작을 막고, 공격 직후에만 즉시 sync를 요청해 지연을 줄일 수 있다.
+
+이 방식은 경쟁 게임 수준의 치트 방지는 아니다. 브라우저 소유자가 자신의 클라이언트를 변조하면 피해 적용을 무시할 수 있다. 하지만 친구 10명이 쓰는 Sites 단일 방에는 비용·지연·복잡성 균형이 가장 좋다.
+
+### C. 체력·몬스터를 모두 서버 권위 상태로 이전
+
+가장 강한 일관성을 제공하지만 1.25초 HTTP polling에서 이동·공격 반응이 둔해지고, 모든 몬스터 tick과 체력 변화를 D1에 쓰면 부하가 급증한다. 별도 실시간 서버 없이 Sites 안에서 끝내려는 요구와 맞지 않는다.
+
+## PvP 경험
+
+- 기본값은 `결투 OFF`다. 키보드 `P` 또는 HUD/터치 버튼으로 전환한다.
+- 공격자와 대상이 모두 `결투 ON`이고 온라인 lease가 유효할 때만 공격 후보가 된다.
+- 왼쪽 클릭/공격 버튼의 광선에 가장 가까운 결투 플레이어가 있고, 그 앞을 더 가까운 블록이 가리지 않을 때 PvP 공격을 보낸다. 그렇지 않으면 기존 채굴·몬스터 공격을 수행한다.
+- 서버 검증은 최대 3.2블록, 전방 시야 원뿔, 750ms 쿨다운, 자기 자신이 아닌 활성 대상을 요구한다.
+- 한 번의 타격은 체력 2를 깎는다. 장비를 신뢰해야 하는 가변 피해는 이번 범위에서 제외한다.
+- 공격을 큐에 넣으면 현재 sync가 끝난 직후 즉시 한 번 더 sync한다. 일반 pose polling은 1.25초를 유지한다.
+- 공격자는 즉시 휘두름과 조준점 히트 마커를 보고, 서버 거절 시 짧은 빗나감 피드백을 받는다.
+- 대상은 revision 순서의 피해 이벤트를 기존 체력에 한 번만 적용한다. 체력이 0이면 기존 사망/부활 화면을 쓰되 원인을 `결투`로 표시한다.
+- 다른 탐험가 모델 발밑에는 `결투 ON`일 때만 얇은 호박색 링을 표시한다.
+
+## 멀티플레이 계약과 D1 모델
+
+프로토콜은 호환되지 않는 필드가 추가되므로 `2`로 올린다.
+
+`room_slots` 추가 필드:
+
+- `pvp_enabled INTEGER NOT NULL DEFAULT 0`
+- `combat_ack_revision INTEGER NOT NULL DEFAULT 0`
+- `last_attack_at_ms INTEGER NOT NULL DEFAULT 0`
+- `attack_seq INTEGER NOT NULL DEFAULT 0`
+- `hurt_seq INTEGER NOT NULL DEFAULT 0`
+
+`combat_events`:
+
+- `revision INTEGER PRIMARY KEY AUTOINCREMENT`
+- `action_id TEXT NOT NULL UNIQUE`
+- `room_id TEXT NOT NULL`
+- `attacker_player_id TEXT NOT NULL`
+- `target_player_id TEXT NOT NULL`
+- `damage INTEGER NOT NULL CHECK(damage = 2)`
+- `created_at_ms INTEGER NOT NULL`
+- 대상·revision 및 room·created_at 인덱스
+
+sync 요청 추가 필드:
+
+- `combatAckRevision`
+- `pvpEnabled`
+- 최대 한 개의 `combatActions: [{ actionId, targetPlayerId }]`
+
+sync 응답 추가 필드:
+
+- 각 `RemotePlayer`의 `pvpEnabled`, `attackSeq`, `hurtSeq`
+- 자신을 대상으로 한 `combatEvents`
+- `acceptedCombatActionIds`
+- 사유가 `NOT_READY | OUT_OF_RANGE | NOT_AIMED | COOLDOWN | TARGET_GONE`인 `rejectedCombatActions`
+
+처리 순서:
+
+1. 인증, body 크기, strict key, UUID/플레이어 id/정수 범위를 검증한다.
+2. pose, 결투 상태, world revision ack와 combat revision ack를 단조 증가로 갱신한다.
+3. 공격이 있으면 갱신된 공격자와 대상 row를 읽어 활성 상태·거리·방향을 계산한다.
+4. 조건을 통과하면 조건부 쿨다운 claim과 이벤트 insert를 D1 batch로 실행한다. 같은 action id 재시도는 같은 공격자에게만 멱등 성공한다.
+5. 대상에게 아직 ack되지 않은 이벤트만 revision 순으로 돌려준다.
+6. 전투 이벤트는 5분 뒤 정리한다. 이미 ack된 이벤트를 다시 적용하지 않는다.
+
+## 몬스터 AI와 전투
+
+Gloam은 최대 네 마리와 야간 전용이라는 기존 한계를 유지하되 다음 상태를 가진다.
+
+- `roam`: 플레이어가 18블록 안에 없으면 짧게 배회한다.
+- `chase`: 플레이어를 향해 초당 2.2블록으로 접근한다.
+- `windup`: 1.65블록 안에서 0.45초 동안 몸을 웅크리고 눈빛을 밝힌다.
+- `recover`: 타격 후 0.9초 동안 다시 공격하지 않는다.
+- `stagger`: 플레이어에게 맞으면 0.18초 멈추고 뒤로 밀린다.
+
+이동 후보마다 현재 지표면, 한 칸 위, 한 칸 아래 순으로 두 칸 높이의 빈 공간과 발밑 solid를 검사한다. 따라서 한 블록 단차는 오르내리되 두 블록 벽, 닫힌 공간, 월드 경계는 통과하지 않는다. 직접 경로가 막히면 X/Z 축 분리와 좌우 우회 후보를 순서대로 시도한다. 네 마리 제한에서는 전역 A* 없이도 매 tick 비용이 작고, 블록 수정에 즉시 반응한다.
+
+공격은 windup이 끝날 때 대상이 1.85블록 이내면 피해 1을 준다. 범위를 벗어나면 빗나가고 다시 추적한다. snapshot은 `state`, `yaw`, `animationPhase`, `health`, `flash`를 제공해 로직과 렌더링을 분리한다.
+
+## 캐릭터와 몬스터 모델
+
+`ExplorerModel`은 머리, 몸통, 상·하 팔, 상·하 다리, 배낭, 작은 가슴 램프를 계층형 Group으로 만든다. 슬롯별 의상 색은 유지하되 피부·장갑·가방·램프 재질을 분리한다. 팔과 다리는 보행 속도에 따라 반대 위상으로 흔들리고, 머리는 pitch를 따르며, `attackSeq` 변화에는 오른팔 휘두름, `hurtSeq` 변화에는 짧은 뒤로 젖힘과 발광을 적용한다. geometry는 모델 전체에서 공유하고 슬롯별 재질만 캐시한다.
+
+`GloamModel`은 faceted 몸체, 밝은 단일 눈, 두 발톱과 세 촉수로 구성한다. 추적 중에는 앞쪽으로 기울고, windup에는 수축, 공격 순간에는 팽창·발톱 전개, stagger에는 흔들림을 적용한다. PointLight는 몬스터마다 만들지 않고 emissive 재질로 빛을 표현해 최대 광원 수를 늘리지 않는다.
+
+혼자 플레이해도 모델링 개선이 보이도록 카메라 아래에 작은 장갑 낀 손과 현재 선택 아이템의 단순 실루엣을 표시한다. 공격·채굴 때 손이 내려갔다 돌아오는 1인칭 애니메이션을 넣는다.
+
+## UI와 피드백
+
+- HUD에 `결투 OFF/ON · P` 버튼과 양쪽 동의가 필요하다는 짧은 도움말을 추가한다.
+- 조준점은 공격 가능한 Gloam/결투 플레이어 위에서 색이 바뀐다.
+- 서버 승인 타격은 짧은 X형 히트 마커, 피격은 화면 가장자리 펄스와 기존 hurt 사운드를 사용한다.
+- 몬스터 windup은 눈·몸 색과 자세로 최소 0.45초 미리 보인다.
+- 네트워크 재연결 중에는 결투 공격을 보내지 않고 기존 로컬 생존 게임은 계속한다.
+- 결투 토글은 버튼과 키 모두 제공하며 `aria-pressed`와 명확한 상태 텍스트를 쓴다.
+
+## 오류·보안·자원 경계
+
+- 네트워크 예외는 WebGL 루프 밖에서 처리하고 재연결 상태로 흡수한다.
+- 서버는 클라이언트가 보낸 피해량, 위치, 색상, 이름을 신뢰하지 않는다.
+- body 크기 제한, strict JSON keys, bearer token hash, 활성 lease, action UUID와 멱등성 규칙을 유지한다.
+- 결투 공격은 클릭 시에만 발생하고 서버 쿨다운이 있으므로 일반 pose sync보다 D1 쓰기를 폭증시키지 않는다.
+- 전투 이벤트 TTL과 대상별 ack로 테이블 증가와 재전송을 제한한다.
+- 캐릭터 9명과 Gloam 4마리의 geometry/material을 공유하고 개별 PointLight를 만들지 않는다.
+- MOSS & STONE 고유 이름, 비율, 색, 모델을 사용하며 Minecraft 스킨·텍스처·소리·코드를 사용하지 않는다.
+
+## 테스트와 완료 조건
+
+### RED 단위/통합 테스트
+
+- 경사·하강·벽·막다른 길에서 Gloam의 surface-aware 이동
+- 상태 전이, 공격 예고, 범위 이탈 빗나감, 쿨다운, stagger, 실제 피해
+- PvP 계약 strict parsing, protocol 2, 잘못된 combat ack/action 거절
+- D1 양쪽 opt-in, 거리, 시야, 쿨다운, 비활성 대상, action 재시도 소유권, TTL, ack 단조성
+- 클라이언트 즉시 sync 예약, 중복 이벤트 방지, 재연결 시 queue 보존
+- 런타임 PvP 피해가 기존 체력·사망·부활·효과에 연결되는지 확인
+- 캐릭터 공유 자원, 9명 상한, 보행/공격/피격 애니메이션, dispose
+- Gloam model 상태 애니메이션과 dispose
+- HUD 결투 버튼과 접근성 상태
+
+### 전체 검증
+
+- 전체 game test, rendered HTML test, ESLint, production build, `git diff --check`
+- 브라우저에서 단일 플레이어 야간 몬스터 공격과 시각 피드백 확인
+- 두 세션으로 결투 OFF 거절, 양쪽 ON 승인, 피해·사망 흐름, 2/10 표시 확인
+- console error, unhandled rejection, WebGL 자원 누수 확인
+- 독립 리뷰에서 Critical/Important 문제 없음
+- 기존 Sites 프로젝트에 새 버전을 저장·공개 배포하고 같은 URL에서 최종 확인
+
+## 이번 범위에서 제외
+
+- 치트 방지 경쟁전·랭크·킬 통계
+- 몬스터의 전역 서버 권위 동기화
+- 외부 WebSocket/Socket.IO/Colyseus 서버
+- 정적 navmesh 또는 glTF 캐릭터 asset 파이프라인
+- 원거리 무기, 방어구, 가변 무기 피해
