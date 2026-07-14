@@ -200,6 +200,53 @@ test("damage observes hurt cooldown, emits death once, and reset clears state", 
   assert.equal(survival.damage(1, 10.65), "hurt");
 });
 
+test("authoritative damage applies every valid hit in one batch and clamps lethal damage", () => {
+  const survival = new SurvivalSystem({ health: 6, hunger: 10 });
+
+  assert.equal(survival.applyAuthoritativeDamage(2), "hurt");
+  assert.equal(survival.health, 4);
+  assert.equal(survival.applyAuthoritativeDamage(2), "hurt");
+  assert.equal(survival.health, 2);
+  assert.equal(survival.applyAuthoritativeDamage(20), "died");
+  assert.equal(survival.health, 0);
+  assert.equal(survival.applyAuthoritativeDamage(2), null);
+  assert.equal(survival.health, 0);
+});
+
+test("authoritative damage rejects invalid amounts without mutating health", () => {
+  const survival = new SurvivalSystem({ health: 6, hunger: 10 });
+
+  for (const amount of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+    assert.equal(survival.applyAuthoritativeDamage(amount), null);
+    assert.equal(survival.health, 6);
+  }
+});
+
+test("authoritative damage bypasses but does not change the normal hurt gate", () => {
+  const survival = new SurvivalSystem({ health: 10, hunger: 10 });
+
+  assert.equal(survival.damage(1, 10), "hurt");
+  assert.equal(survival.applyAuthoritativeDamage(2), "hurt");
+  assert.equal(survival.applyAuthoritativeDamage(2), "hurt");
+  assert.equal(survival.health, 5);
+
+  assert.equal(survival.damage(1, 10.64), null);
+  assert.equal(survival.health, 5);
+  assert.equal(survival.damage(1, 10.65), "hurt");
+  assert.equal(survival.health, 4);
+});
+
+test("normal damage can still land immediately after authoritative damage", () => {
+  const survival = new SurvivalSystem({ health: 10, hunger: 10 });
+
+  assert.equal(survival.applyAuthoritativeDamage(2), "hurt");
+  assert.equal(survival.damage(1, 0), "hurt");
+  assert.equal(survival.health, 7);
+  assert.equal(survival.damage(1, 0.64), null);
+  assert.equal(survival.damage(1, 0.65), "hurt");
+  assert.equal(survival.health, 6);
+});
+
 test("death removes half of stackable supplies but preserves tools", () => {
   const inventory = new InventorySystem();
   inventory.add("stone", 9);

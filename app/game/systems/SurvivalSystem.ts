@@ -64,6 +64,12 @@ export class SurvivalSystem {
     return this.health === 0 ? "died" : "hurt";
   }
 
+  applyAuthoritativeDamage(amount: number): SurvivalEvent {
+    if (!Number.isFinite(amount) || amount <= 0 || this.health <= 0) return null;
+    this.health = Math.max(0, this.health - amount);
+    return this.health === 0 ? "died" : "hurt";
+  }
+
   eat(item: ItemId): SurvivalEvent {
     if (item !== "redberry" || this.health <= 0 || this.hunger >= SURVIVAL.maxHunger) return null;
     this.hunger = Math.min(SURVIVAL.maxHunger, this.hunger + 3);
