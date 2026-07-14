@@ -1,31 +1,24 @@
+import { Group, type Scene } from "three";
 import {
-  BoxGeometry,
-  Group,
-  Mesh,
-  MeshStandardMaterial,
-  type Scene,
-} from "three";
+  animateExplorer,
+  ExplorerModelFactory,
+  type ExplorerModel,
+} from "../rendering/ExplorerModel";
 import { MULTIPLAYER, type PlayerPose, type RemotePlayer } from "./contracts";
 
-const SLOT_COLORS = [
-  "#d8a657",
-  "#7fb069",
-  "#6daedb",
-  "#c77dff",
-  "#e76f51",
-  "#2a9d8f",
-  "#f4a261",
-  "#8ecae6",
-  "#b8c0ff",
-  "#e9c46a",
-] as const;
+const INITIAL_ANIMATION_SETTLE_SECONDS = 1;
 
 type RemoteVisual = {
   group: Group;
-  head: Mesh;
+  model: ExplorerModel;
+  latest: RemotePlayer;
   previous: PlayerPose;
   target: PlayerPose;
   startedAtMs: number;
+  lastRenderedAtMs: number | null;
+  lastRenderedPose: PlayerPose | null;
+  animatedAttackSeq: number;
+  animatedHurtSeq: number;
 };
 
 function clonePose(pose: PlayerPose): PlayerPose {
@@ -35,6 +28,21 @@ function clonePose(pose: PlayerPose): PlayerPose {
     z: pose.z,
     yaw: pose.yaw,
     pitch: pose.pitch,
+  };
+}
+
+function clonePlayer(player: RemotePlayer, pose: PlayerPose = player.pose): RemotePlayer {
+  return {
+    id: player.id,
+    slot: player.slot,
+    name: player.name,
+    color: player.color,
+    pose: clonePose(pose),
+    stateSeq: player.stateSeq,
+    pvpEnabled: player.pvpEnabled,
+    attackSeq: player.attackSeq,
+    hurtSeq: player.hurtSeq,
+    updatedAtMs: player.updatedAtMs,
   };
 }
 
@@ -52,7 +60,9 @@ function lerpAngle(from: number, to: number, amount: number): number {
 }
 
 function interpolatedPose(visual: RemoteVisual, nowMs: number): PlayerPose {
-  const elapsed = Number.isFinite(nowMs) ? nowMs - visual.startedAtMs : 0;
+  const elapsed = Number.isFinite(nowMs) && Number.isFinite(visual.startedAtMs)
+    ? nowMs - visual.startedAtMs
+    : 0;
   const amount = Math.max(0, Math.min(1, elapsed / MULTIPLAYER.syncMs));
   return {
     x: lerp(visual.previous.x, visual.target.x, amount),
@@ -63,11 +73,19 @@ function interpolatedPose(visual: RemoteVisual, nowMs: number): PlayerPose {
   };
 }
 
+function transitionTimestamp(visual: RemoteVisual, nowMs: number): number {
+  const current = visual.lastRenderedAtMs ?? visual.startedAtMs;
+  return Number.isFinite(nowMs) ? Math.max(current, nowMs) : current;
+}
+
+function snapshotTimestamp(visual: RemoteVisual, nowMs: number): number {
+  if (Number.isFinite(nowMs)) return nowMs;
+  return visual.lastRenderedAtMs ?? visual.startedAtMs;
+}
+
 export class RemotePlayersRenderer {
   private readonly root = new Group();
-  private readonly bodyGeometry = new BoxGeometry(0.62, 1.08, 0.34);
-  private readonly headGeometry = new BoxGeometry(0.5, 0.5, 0.5);
-  private readonly materials = new Map<number, MeshStandardMaterial>();
+  private readonly modelFactory = new ExplorerModelFactory();
   private readonly visuals = new Map<string, RemoteVisual>();
   private disposed = false;
 
@@ -93,40 +111,113 @@ export class RemotePlayersRenderer {
     for (const player of selected) {
       const existing = this.visuals.get(player.id);
       if (existing) {
-        existing.previous = interpolatedPose(existing, nowMs);
+        const transitionAt = transitionTimestamp(existing, nowMs);
+        existing.previous = interpolatedPose(existing, transitionAt);
         existing.target = clonePose(player.pose);
-        existing.startedAtMs = nowMs;
+        existing.latest = clonePlayer(player);
+        existing.startedAtMs = transitionAt;
         continue;
       }
 
-      const material = this.materialForSlot(player.slot);
+      const pose = clonePose(player.pose);
+      const model = this.modelFactory.create(player.slot);
+      animateExplorer(model, {
+        dt: INITIAL_ANIMATION_SETTLE_SECONDS,
+        speed: 0,
+        pitch: pose.pitch,
+        pvpEnabled: player.pvpEnabled,
+        attackSeq: player.attackSeq,
+        hurtSeq: player.hurtSeq,
+      });
       const group = new Group();
       group.name = `remote-player-${player.id}`;
       group.userData.playerId = player.id;
-      const body = new Mesh(this.bodyGeometry, material);
-      body.position.y = 0.64;
-      const head = new Mesh(this.headGeometry, material);
-      head.position.y = 1.45;
-      group.add(body, head);
+      group.add(model.root);
       this.root.add(group);
-      const pose = clonePose(player.pose);
+      const startedAtMs = Number.isFinite(nowMs) ? nowMs : 0;
       this.visuals.set(player.id, {
         group,
-        head,
+        model,
+        latest: clonePlayer(player),
         previous: pose,
         target: clonePose(pose),
-        startedAtMs: nowMs,
+        startedAtMs,
+        lastRenderedAtMs: null,
+        lastRenderedPose: null,
+        animatedAttackSeq: player.attackSeq,
+        animatedHurtSeq: player.hurtSeq,
       });
     }
+  }
+
+  snapshots(nowMs: number): readonly RemotePlayer[] {
+    if (this.disposed) return [];
+    return [...this.visuals.values()]
+      .toSorted((left, right) => left.latest.slot - right.latest.slot)
+      .map((visual) => clonePlayer(
+        visual.latest,
+        interpolatedPose(visual, snapshotTimestamp(visual, nowMs)),
+      ));
   }
 
   render(nowMs: number): void {
     if (this.disposed) return;
     for (const visual of this.visuals.values()) {
-      const pose = interpolatedPose(visual, nowMs);
+      const pose = interpolatedPose(visual, snapshotTimestamp(visual, nowMs));
       visual.group.position.set(pose.x, pose.y, pose.z);
       visual.group.rotation.y = pose.yaw;
-      visual.head.rotation.x = pose.pitch;
+
+      const sequenceChanged =
+        visual.latest.attackSeq !== visual.animatedAttackSeq ||
+        visual.latest.hurtSeq !== visual.animatedHurtSeq;
+      if (sequenceChanged) {
+        animateExplorer(visual.model, {
+          dt: 0,
+          speed: 0,
+          pitch: pose.pitch,
+          pvpEnabled: visual.latest.pvpEnabled,
+          attackSeq: visual.latest.attackSeq,
+          hurtSeq: visual.latest.hurtSeq,
+        });
+        visual.animatedAttackSeq = visual.latest.attackSeq;
+        visual.animatedHurtSeq = visual.latest.hurtSeq;
+        if (
+          Number.isFinite(nowMs) &&
+          (visual.lastRenderedAtMs === null || nowMs >= visual.lastRenderedAtMs)
+        ) {
+          visual.lastRenderedAtMs = nowMs;
+          visual.lastRenderedPose = clonePose(pose);
+        }
+        continue;
+      }
+
+      if (
+        !Number.isFinite(nowMs) ||
+        (visual.lastRenderedAtMs !== null && nowMs <= visual.lastRenderedAtMs)
+      ) {
+        continue;
+      }
+
+      let dt = 0;
+      let speed = 0;
+      if (visual.lastRenderedAtMs !== null && visual.lastRenderedPose) {
+        dt = (nowMs - visual.lastRenderedAtMs) / 1_000;
+        const distance = Math.hypot(
+          pose.x - visual.lastRenderedPose.x,
+          pose.z - visual.lastRenderedPose.z,
+        );
+        speed = dt > 0 && Number.isFinite(distance) ? distance / dt : 0;
+      }
+      animateExplorer(visual.model, {
+        dt,
+        speed,
+        pitch: pose.pitch,
+        pvpEnabled: visual.latest.pvpEnabled,
+        attackSeq: visual.latest.attackSeq,
+        hurtSeq: visual.latest.hurtSeq,
+      });
+      visual.lastRenderedAtMs = nowMs;
+      visual.lastRenderedPose = clonePose(pose);
     }
   }
 
@@ -136,23 +227,6 @@ export class RemotePlayersRenderer {
     this.scene.remove(this.root);
     this.visuals.clear();
     this.root.clear();
-    this.bodyGeometry.dispose();
-    this.headGeometry.dispose();
-    for (const material of this.materials.values()) material.dispose();
-    this.materials.clear();
-  }
-
-  private materialForSlot(slot: number): MeshStandardMaterial {
-    const normalizedSlot = Number.isInteger(slot) && slot >= 1 && slot <= SLOT_COLORS.length ? slot : 1;
-    const existing = this.materials.get(normalizedSlot);
-    if (existing) return existing;
-    const material = new MeshStandardMaterial({
-      color: SLOT_COLORS[normalizedSlot - 1],
-      roughness: 0.78,
-      metalness: 0,
-      flatShading: true,
-    });
-    this.materials.set(normalizedSlot, material);
-    return material;
+    this.modelFactory.dispose();
   }
 }
