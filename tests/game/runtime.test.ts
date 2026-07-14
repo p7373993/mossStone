@@ -1366,7 +1366,7 @@ test("death drops half of supplies, resets survival, and respawns at the seeded 
   assert.equal(respawned.player.position.z, Math.floor(WORLD.size / 2) + 0.5);
 });
 
-test("lethal Gloam contact reports the danger cause in Korean", () => {
+test("lethal Gloam contact telegraphs before reporting the danger cause in Korean", () => {
   const initial = createRuntimeCore({ seed: 9 });
   const nightSave = initial.createSave(1);
   nightSave.timeOfDay = 0.8;
@@ -1380,6 +1380,14 @@ test("lethal Gloam contact reports the danger cause in Korean", () => {
   core.player.velocity = { x: 0, y: 0, z: 0 };
   core.step(1 / 60);
 
+  assert.equal(core.getSnapshot().phase, "playing");
+  assert.equal(core.getSnapshot().health, 1);
+  assert.equal(core.creatureSnapshot()[0]?.state, "windup");
+  for (let frame = 0; frame < 26; frame += 1) core.step(1 / 60);
+  assert.equal(core.getSnapshot().phase, "playing");
+  assert.equal(core.getSnapshot().health, 1);
+
+  core.step(2 / 60);
   assert.equal(core.getSnapshot().phase, "dead");
   assert.equal(core.getSnapshot().message, "글룸에게 쓰러졌습니다. 물자의 절반을 잃었습니다.");
 });

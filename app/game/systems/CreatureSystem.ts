@@ -7,26 +7,34 @@ const MAX_CREATURES = 4;
 const MAX_SPAWN_ATTEMPTS = 256;
 const MIN_SPAWN_DISTANCE = 14;
 const MAX_SPAWN_DISTANCE = 24;
-const DETECTION_LOSS_BUFFER = 5;
-const PURSUIT_SPEED = 1.8;
+const DETECTION_RANGE = 18;
+const CHASE_SPEED = 2.2;
 const MOVEMENT_STEP = 0.25;
-const CONTACT_DISTANCE = 0.9;
-const CONTACT_COOLDOWN = 1.1;
+const WINDUP_ENTRY_DISTANCE = 1.65;
+const WINDUP_SECONDS = 0.45;
+const HIT_CONFIRM_DISTANCE = 1.85;
+const RECOVER_SECONDS = 0.9;
+const STAGGER_SECONDS = 0.18;
 const HEALTH = 6;
 const HIT_FLASH_SECONDS = 0.18;
 const AMBER_DROP_CHANCE = 0.4;
 const SPAWN_RANDOM_SALT = 0x6a09e667;
 const EPSILON = 1e-10;
 
+export type CreatureState = "roam" | "chase" | "windup" | "recover" | "stagger";
+
 export type CreatureSnapshot = {
   id: number;
   position: Vec3;
   health: number;
   flash: number;
+  state: CreatureState;
+  yaw: number;
+  animationPhase: number;
 };
 
 type Creature = CreatureSnapshot & {
-  contactCooldown: number;
+  stateTimer: number;
 };
 
 type Drop = { item: ItemId; position: Vec3 };
@@ -49,6 +57,40 @@ function horizontalDistance(a: Vec3, b: Vec3): number {
   return Math.hypot(a.x - b.x, a.z - b.z);
 }
 
+function canStandAt(world: World, x: number, y: number, z: number): boolean {
+  if (
+    x < 0 ||
+    y < 1 ||
+    z < 0 ||
+    x >= world.width ||
+    y + 1 >= world.height ||
+    z >= world.depth
+  ) {
+    return false;
+  }
+  return (
+    blockDefinition(world.getBlock(x, y - 1, z)).solid &&
+    !blockDefinition(world.getBlock(x, y, z)).solid &&
+    !blockDefinition(world.getBlock(x, y + 1, z)).solid
+  );
+}
+
+export function resolveCreatureSurfaceStep(
+  world: World,
+  from: Vec3,
+  x: number,
+  z: number,
+): Vec3 | null {
+  if (!Number.isFinite(from.y) || !Number.isFinite(x) || !Number.isFinite(z)) return null;
+  const cellX = Math.floor(x);
+  const cellZ = Math.floor(z);
+  const baseY = Math.floor(from.y);
+  for (const y of [baseY, baseY + 1, baseY - 1]) {
+    if (canStandAt(world, cellX, y, cellZ)) return { x, y, z };
+  }
+  return null;
+}
+
 function validSurfaceY(world: World, x: number, z: number): number | null {
   if (x < 0 || z < 0 || x >= world.width || z >= world.depth) return null;
   for (let y = world.height - 2; y >= 0; y -= 1) {
@@ -60,22 +102,6 @@ function validSurfaceY(world: World, x: number, z: number): number | null {
     }
   }
   return null;
-}
-
-function canOccupy(world: World, position: Vec3): boolean {
-  if (
-    position.x < 0 ||
-    position.y < 0 ||
-    position.z < 0 ||
-    position.x >= world.width ||
-    position.y >= world.height ||
-    position.z >= world.depth
-  ) {
-    return false;
-  }
-  return !blockDefinition(
-    world.getBlock(Math.floor(position.x), Math.floor(position.y), Math.floor(position.z)),
-  ).solid;
 }
 
 export class CreatureSystem {
@@ -102,19 +128,8 @@ export class CreatureSystem {
     let playerDamage = 0;
     for (const creature of this.creatures) {
       creature.flash = Math.max(0, creature.flash - elapsed);
-      creature.contactCooldown = Math.max(0, creature.contactCooldown - elapsed);
-      this.pursue(creature, context.player, context.world, elapsed);
-      if (
-        Math.hypot(
-          creature.position.x - context.player.x,
-          creature.position.y - context.player.y,
-          creature.position.z - context.player.z,
-        ) <= CONTACT_DISTANCE &&
-        creature.contactCooldown <= EPSILON
-      ) {
-        playerDamage += 1;
-        creature.contactCooldown = CONTACT_COOLDOWN;
-      }
+      creature.animationPhase += elapsed;
+      playerDamage += this.updateCreature(creature, context.player, context.world, elapsed);
     }
 
     this.fillSpawnCap(context.player, context.world);
@@ -129,7 +144,11 @@ export class CreatureSystem {
     const creature = this.creatures[index];
     creature.health = Math.max(0, creature.health - damage);
     creature.flash = HIT_FLASH_SECONDS;
-    if (creature.health > 0) return true;
+    if (creature.health > 0) {
+      creature.state = "stagger";
+      creature.stateTimer = STAGGER_SECONDS;
+      return true;
+    }
 
     this.creatures.splice(index, 1);
     if (this.dropRandom() < AMBER_DROP_CHANCE) {
@@ -139,26 +158,92 @@ export class CreatureSystem {
   }
 
   snapshot(): CreatureSnapshot[] {
-    return this.creatures.map(({ id, position, health, flash }) => ({
+    return this.creatures.map(({ id, position, health, flash, state, yaw, animationPhase }) => ({
       id,
       position: clonePosition(position),
       health,
       flash,
+      state,
+      yaw,
+      animationPhase,
     }));
+  }
+
+  private updateCreature(creature: Creature, player: Vec3, world: World, dt: number): number {
+    const distance = horizontalDistance(creature.position, player);
+    if (creature.state === "windup") {
+      this.facePlayer(creature, player);
+      creature.stateTimer = Math.max(0, creature.stateTimer - dt);
+      if (creature.stateTimer > EPSILON) return 0;
+      if (Number.isFinite(distance) && distance <= HIT_CONFIRM_DISTANCE + EPSILON) {
+        creature.state = "recover";
+        creature.stateTimer = RECOVER_SECONDS;
+        return 1;
+      }
+      this.enterActiveState(creature, player);
+      return 0;
+    }
+
+    if (creature.state === "recover" || creature.state === "stagger") {
+      creature.stateTimer = Math.max(0, creature.stateTimer - dt);
+      if (creature.stateTimer > EPSILON) return 0;
+      this.enterActiveState(creature, player);
+      return 0;
+    }
+
+    if (!Number.isFinite(distance) || distance > DETECTION_RANGE) {
+      creature.state = "roam";
+      creature.stateTimer = 0;
+      return 0;
+    }
+    if (distance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+      this.beginWindup(creature, player);
+      return 0;
+    }
+
+    creature.state = "chase";
+    creature.stateTimer = 0;
+    this.pursue(creature, player, world, dt);
+    if (horizontalDistance(creature.position, player) <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+      this.beginWindup(creature, player);
+    }
+    return 0;
+  }
+
+  private enterActiveState(creature: Creature, player: Vec3): void {
+    const distance = horizontalDistance(creature.position, player);
+    if (!Number.isFinite(distance) || distance > DETECTION_RANGE) {
+      creature.state = "roam";
+      creature.stateTimer = 0;
+    } else if (distance <= WINDUP_ENTRY_DISTANCE + EPSILON) {
+      this.beginWindup(creature, player);
+    } else {
+      creature.state = "chase";
+      creature.stateTimer = 0;
+      this.facePlayer(creature, player);
+    }
+  }
+
+  private beginWindup(creature: Creature, player: Vec3): void {
+    creature.state = "windup";
+    creature.stateTimer = WINDUP_SECONDS;
+    this.facePlayer(creature, player);
+  }
+
+  private facePlayer(creature: Creature, player: Vec3): void {
+    const dx = player.x - creature.position.x;
+    const dz = player.z - creature.position.z;
+    if (!Number.isFinite(dx) || !Number.isFinite(dz) || Math.hypot(dx, dz) <= EPSILON) return;
+    creature.yaw = Math.atan2(dx, dz);
   }
 
   private pursue(creature: Creature, player: Vec3, world: World, dt: number): void {
     if (dt <= 0) return;
     const distance = horizontalDistance(creature.position, player);
-    if (
-      !Number.isFinite(distance) ||
-      distance <= CONTACT_DISTANCE ||
-      distance > MAX_SPAWN_DISTANCE + DETECTION_LOSS_BUFFER
-    ) {
-      return;
-    }
+    if (!Number.isFinite(distance) || distance <= WINDUP_ENTRY_DISTANCE) return;
 
-    const travel = Math.min(PURSUIT_SPEED * dt, distance - CONTACT_DISTANCE);
+    this.facePlayer(creature, player);
+    const travel = Math.min(CHASE_SPEED * dt, distance - WINDUP_ENTRY_DISTANCE);
     const dx = ((player.x - creature.position.x) / distance) * travel;
     const dz = ((player.z - creature.position.z) / distance) * travel;
     const steps = Math.max(1, Math.ceil(travel / MOVEMENT_STEP));
@@ -166,11 +251,29 @@ export class CreatureSystem {
     const stepZ = dz / steps;
 
     for (let step = 0; step < steps; step += 1) {
-      const nextX = { ...creature.position, x: creature.position.x + stepX };
-      if (canOccupy(world, nextX)) creature.position.x = nextX.x;
-      const nextZ = { ...creature.position, z: creature.position.z + stepZ };
-      if (canOccupy(world, nextZ)) creature.position.z = nextZ.z;
+      const next = this.resolveMovementCandidate(world, creature.position, stepX, stepZ);
+      if (next) creature.position = next;
     }
+  }
+
+  private resolveMovementCandidate(world: World, from: Vec3, dx: number, dz: number): Vec3 | null {
+    const candidates: Array<readonly [number, number]> = [
+      [from.x + dx, from.z + dz],
+      [from.x + dx, from.z],
+      [from.x, from.z + dz],
+      [from.x - dz, from.z + dx],
+      [from.x + dz, from.z - dx],
+    ];
+    const seen = new Set<string>();
+    for (const [x, z] of candidates) {
+      if (Math.hypot(x - from.x, z - from.z) <= EPSILON) continue;
+      const key = `${x},${z}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const resolved = resolveCreatureSurfaceStep(world, from, x, z);
+      if (resolved) return resolved;
+    }
+    return null;
   }
 
   private fillSpawnCap(player: Vec3, world: World): void {
@@ -202,7 +305,10 @@ export class CreatureSystem {
         position,
         health: HEALTH,
         flash: 0,
-        contactCooldown: 0,
+        state: "roam",
+        yaw: 0,
+        animationPhase: 0,
+        stateTimer: 0,
       });
       this.nextId += 1;
     }
