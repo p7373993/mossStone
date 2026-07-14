@@ -1102,7 +1102,10 @@ export class GameRuntime {
       if (options.multiplayerClient) {
         const adapter: MultiplayerAdapter = {
           getPose: () => this.getPose(),
-          applySync: (response) => this.applyMultiplayerSync(response),
+          applySync: (response) => ({
+            handledWorldActionIds: this.applyMultiplayerSync(response),
+            combatRevision: 0,
+          }),
         };
         this.multiplayerAdapter = adapter;
         construction.add(() => options.multiplayerClient?.detach(adapter));

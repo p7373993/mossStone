@@ -8,12 +8,16 @@ import {
 } from "../../app/game/multiplayer/MultiplayerClient";
 import {
   MULTIPLAYER,
+  type CombatEvent,
   type JoinResponse,
   type SyncResponse,
   type WorldAction,
 } from "../../app/game/multiplayer/contracts";
 
 const SESSION_TOKEN = "A".repeat(43);
+const SELF_ID = "00000000-0000-4000-8000-000000000001";
+const TARGET_ID = "00000000-0000-4000-8000-000000000002";
+const OTHER_TARGET_ID = "00000000-0000-4000-8000-000000000003";
 
 class FakeClock implements MultiplayerClock {
   nowValue = 121_000;
@@ -78,16 +82,19 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function joinResponse(overrides: Partial<JoinResponse> = {}): JoinResponse {
   return {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     room: { id: "main", seed: 37, epochMs: 1_000, maxPlayers: 10 },
-    self: { id: "self", slot: 1, token: SESSION_TOKEN },
+    self: { id: SELF_ID, slot: 1, token: SESSION_TOKEN },
     players: [{
-      id: "self",
+      id: SELF_ID,
       slot: 1,
       name: "탐험가 01",
       color: "#d8a657",
       pose: { x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 },
       stateSeq: 4,
+      pvpEnabled: false,
+      attackSeq: 0,
+      hurtSeq: 0,
       updatedAtMs: 120_000,
     }],
     edits: [],
@@ -102,7 +109,7 @@ function joinResponse(overrides: Partial<JoinResponse> = {}): JoinResponse {
 
 function syncResponse(overrides: Partial<SyncResponse> = {}): SyncResponse {
   return {
-    protocol: 1,
+    protocol: MULTIPLAYER.protocol,
     serverTimeMs: 122_250,
     leaseUntilMs: 142_250,
     players: joinResponse().players,
@@ -110,6 +117,40 @@ function syncResponse(overrides: Partial<SyncResponse> = {}): SyncResponse {
     revision: 0,
     acceptedActionIds: [],
     rejectedActions: [],
+    combatEvents: [],
+    acceptedCombatActionIds: [],
+    rejectedCombatActions: [],
+    ...overrides,
+  };
+}
+
+function applied(
+  handledWorldActionIds: readonly string[] = [],
+  combatRevision = 0,
+): { handledWorldActionIds: readonly string[]; combatRevision: number } {
+  return { handledWorldActionIds, combatRevision };
+}
+
+function targetPlayer(overrides: Partial<JoinResponse["players"][number]> = {}): JoinResponse["players"][number] {
+  return {
+    ...joinResponse().players[0]!,
+    id: TARGET_ID,
+    slot: 2,
+    name: "탐험가 02",
+    color: "#7fb069",
+    pose: { x: 48.5, y: 24, z: 46.5, yaw: Math.PI, pitch: 0 },
+    pvpEnabled: true,
+    ...overrides,
+  };
+}
+
+function combatEvent(overrides: Partial<CombatEvent> = {}): CombatEvent {
+  return {
+    revision: 1,
+    actionId: "00000000-0000-4000-8000-000000000101",
+    attackerPlayerId: TARGET_ID,
+    damage: 2,
+    createdAtMs: 122_000,
     ...overrides,
   };
 }
@@ -138,7 +179,7 @@ test("join publishes the canonical shared room and persists only the server toke
   assert.ok(clock.nowCalls > 0);
   assert.equal(tokenStore.value, SESSION_TOKEN);
   assert.equal(requests[0]?.input, "/api/multiplayer/join");
-  assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), { protocol: 1 });
+  assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), { protocol: MULTIPLAYER.protocol });
   assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
 });
 
@@ -155,7 +196,7 @@ test("a full room publishes full and retries join after five seconds", async () 
   assert.deepEqual(client.getSnapshot().status, { state: "full", active: 10, maxPlayers: 10 });
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   });
   assert.deepEqual(clock.delays(), [MULTIPLAYER.retryMs]);
 });
@@ -195,7 +236,7 @@ test("an invalid persisted token is ignored so join can recover", async () => {
 
   await client.join();
 
-  assert.deepEqual(requestBody, { protocol: 1 });
+  assert.deepEqual(requestBody, { protocol: MULTIPLAYER.protocol });
   assert.equal(client.getSnapshot().status.state, "online");
 });
 
@@ -220,7 +261,7 @@ test("join rejects a malformed server session token", async () => {
     clock: new FakeClock(),
     tokenStore: new FakeTokenStore(),
     fetch: async () => jsonResponse(joinResponse({
-      self: { id: "self", slot: 1, token: "server-token" },
+      self: { id: SELF_ID, slot: 1, token: "server-token" },
     })),
   });
 
@@ -322,7 +363,7 @@ test("throwing clearTimeout never escapes start or stop", async () => {
 
   assert.doesNotThrow(() => client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   }));
   assert.equal(client.getSnapshot().status.state, "reconnecting");
   assert.doesNotThrow(() => client.stop());
@@ -345,7 +386,7 @@ test("a stale timer cannot erase a reactivated generation's reservation", async 
   client.stop();
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   });
 
   assert.equal(clock.timers.size, 2);
@@ -374,7 +415,7 @@ test("a same-generation stale timer cannot start an obsolete request", async () 
 
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   });
 
   assert.equal(clock.timers.size, 2);
@@ -465,7 +506,7 @@ test("start and repeated join share one pending join flight", async (context) =>
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
     applySync: (response) => {
       applications.push(response);
-      return [];
+      return applied();
     },
   });
   const repeatedJoin = client.join();
@@ -511,7 +552,7 @@ test("detach removes only the matching adapter while lease polling stays active"
   });
   const adapter = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   };
   await client.join();
   client.start(adapter);
@@ -540,11 +581,11 @@ test("detaching a stale adapter preserves its active replacement", async () => {
   });
   const first = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   };
   const replacement = {
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0.5, pitch: -0.25 }),
-    applySync: () => [],
+    applySync: () => applied(),
   };
   await client.join();
   client.start(first);
@@ -594,7 +635,7 @@ test("start replacement waits for the active sync flight before sending the next
   await client.join();
   client.start({
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   });
 
   const firstFlight = clock.runNext();
@@ -608,7 +649,7 @@ test("start replacement waits for the active sync flight before sending the next
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0.5, pitch: -0.25 }),
     applySync: (response) => {
       replacementApplications.push(response);
-      return [];
+      return applied();
     },
   });
 
@@ -700,7 +741,7 @@ test("an old stopped flight cannot clear a newer abandoned-action tombstone", as
   await client.join();
   client.start({
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
-    applySync: () => [],
+    applySync: () => applied(),
   });
   client.enqueueAction(action);
   const newFlight = clock.runNext();
@@ -750,7 +791,7 @@ test("an old stopped flight cannot clear a newer abandoned-action tombstone", as
     getPose: () => ({ x: 9, y: 8, z: 7, yaw: 0, pitch: 0 }),
     applySync: (response) => {
       replayed.push(...response.acceptedActionIds);
-      return [];
+      return applied();
     },
   });
   assert.deepEqual(replayed, []);
@@ -789,12 +830,13 @@ test("completed action results received while detached replay until a new adapte
             y: rejected.y,
             z: rejected.z,
             block: 2,
+            reason: "BLOCK_MISMATCH",
           }],
         })),
   });
   const detached = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
-    applySync: () => [] as string[],
+    applySync: () => applied(),
   };
   await client.join();
   client.start(detached);
@@ -809,18 +851,19 @@ test("completed action results received while detached replay until a new adapte
     getPose: detached.getPose,
     applySync: (response) => {
       replayed.push(response);
-      return response.acceptedActionIds;
+      return applied(response.acceptedActionIds);
     },
   });
   assert.deepEqual(replayed.at(-1)?.acceptedActionIds, [accepted.actionId]);
   assert.deepEqual(replayed.at(-1)?.rejectedActions.map(({ actionId }) => actionId), [rejected.actionId]);
+  assert.equal(replayed.at(-1)?.rejectedActions[0]?.reason, "BLOCK_MISMATCH");
 
   const afterPartialAck: SyncResponse[] = [];
   client.start({
     getPose: detached.getPose,
     applySync: (response) => {
       afterPartialAck.push(response);
-      return response.rejectedActions.map(({ actionId }) => actionId);
+      return applied(response.rejectedActions.map(({ actionId }) => actionId));
     },
   });
   assert.deepEqual(afterPartialAck.at(-1)?.acceptedActionIds, []);
@@ -834,7 +877,7 @@ test("completed action results received while detached replay until a new adapte
     getPose: detached.getPose,
     applySync: (response) => {
       afterAck.push(response);
-      return [];
+      return applied();
     },
   });
   assert.deepEqual(afterAck.at(-1)?.acceptedActionIds, []);
@@ -886,7 +929,7 @@ test("abandonAction removes queued work and ignores a later in-flight completion
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
     applySync: (response) => {
       replayed.push(...response.acceptedActionIds);
-      return response.acceptedActionIds;
+      return applied(response.acceptedActionIds);
     },
   });
   assert.deepEqual(replayed, []);
@@ -921,7 +964,7 @@ test("sync sends only the canonical protocol fields and contains timer callback 
   await client.join();
   client.start({
     getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0, roomId: "caller-room" }) as never,
-    applySync: () => [],
+    applySync: () => applied(),
   });
   client.enqueueAction(action);
 
@@ -932,8 +975,16 @@ test("sync sends only the canonical protocol fields and contains timer callback 
   assert.equal(new Headers(syncRequest?.init?.headers).get("authorization"), `Bearer ${SESSION_TOKEN}`);
   const body = JSON.parse(String(syncRequest?.init?.body)) as Record<string, unknown>;
   assert.equal(JSON.stringify(body).includes("roomId"), false);
-  assert.deepEqual(Object.keys(body).sort(), ["ackRevision", "actions", "pose", "protocol", "seq"]);
-  assert.equal(body.protocol, 1);
+  assert.deepEqual(Object.keys(body).sort(), [
+    "ackRevision",
+    "actions",
+    "combatAckRevision",
+    "pose",
+    "protocol",
+    "pvpEnabled",
+    "seq",
+  ]);
+  assert.equal(body.protocol, MULTIPLAYER.protocol);
   assert.equal(body.ackRevision, 0);
   assert.equal(body.seq, 5);
   assert.deepEqual(clock.delays(), [MULTIPLAYER.syncMs]);
@@ -966,7 +1017,7 @@ test("an adapter stop during sync prevents late publication and scheduling", asy
     applySync: () => {
       applications += 1;
       if (applications === 2) client.stop();
-      return [];
+      return applied();
     },
   });
 
@@ -976,6 +1027,445 @@ test("an adapter stop during sync prevents late publication and scheduling", asy
   assert.equal(client.getSnapshot(), before);
   assert.equal(publications, 0);
   assert.equal(clock.timers.size, 0);
+});
+
+test("duel stance is reactive and replaces the normal poll with one immediate reservation", async () => {
+  const clock = new FakeClock();
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse()),
+  });
+  await client.join();
+  const before = client.getSnapshot();
+  let publications = 0;
+  client.subscribe(() => publications += 1);
+
+  client.setPvpEnabled(true);
+
+  assert.equal(client.isPvpEnabled(), true);
+  assert.equal(client.getSnapshot().pvpEnabled, true);
+  assert.notEqual(client.getSnapshot(), before);
+  assert.equal(publications, 1);
+  assert.deepEqual(clock.delays(), [0]);
+
+  client.setPvpEnabled(true);
+  assert.equal(publications, 1);
+  assert.deepEqual(clock.delays(), [0]);
+});
+
+test("combat enqueue validates both duelists and sends one world and combat action together", async () => {
+  const clock = new FakeClock();
+  const self = { ...joinResponse().players[0]!, attackSeq: 7 };
+  const target = targetPlayer();
+  const optedOut = targetPlayer({ id: OTHER_TARGET_ID, slot: 3, pvpEnabled: false });
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      return requests.length === 1
+        ? jsonResponse(joinResponse({ players: [self, target, optedOut] }))
+        : jsonResponse(syncResponse({ players: [self, target, optedOut] }));
+    },
+  });
+  await client.join();
+
+  assert.equal(client.enqueueCombatAction(TARGET_ID), null);
+  client.setPvpEnabled(true);
+  assert.equal(client.enqueueCombatAction(SELF_ID), null);
+  assert.equal(client.enqueueCombatAction("00000000-0000-4000-8000-000000000099"), null);
+  assert.equal(client.enqueueCombatAction(OTHER_TARGET_ID), null);
+
+  const worldAction: WorldAction = {
+    actionId: "00000000-0000-4000-8000-000000000201",
+    kind: "break",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 1,
+    block: 0,
+  };
+  client.enqueueAction(worldAction);
+  const actionId = client.enqueueCombatAction(TARGET_ID);
+  assert.match(actionId ?? "", /^[0-9a-f-]{36}$/i);
+  assert.equal(client.enqueueCombatAction(TARGET_ID), null);
+
+  await clock.runNext();
+
+  const body = JSON.parse(String(requests[1]?.init?.body)) as Record<string, unknown>;
+  assert.equal(body.pvpEnabled, true);
+  assert.equal(body.combatAckRevision, 0);
+  assert.deepEqual(body.actions, [worldAction]);
+  assert.deepEqual(body.combatActions, [{ actionId, targetPlayerId: TARGET_ID, attackSeq: 8 }]);
+});
+
+test("an intent arriving in flight reserves one zero-delay follow-up without a concurrent fetch", async (context) => {
+  const clock = new FakeClock();
+  const players = [joinResponse().players[0]!, targetPlayer()];
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let resolveFirstSync!: (response: Response) => void;
+  const firstSyncResponse = new Promise<Response>((resolve) => {
+    resolveFirstSync = resolve;
+  });
+  let actionId: string | null = null;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (requests.length === 1) return jsonResponse(joinResponse({ players }));
+      if (requests.length === 2) return firstSyncResponse;
+      return jsonResponse(syncResponse({
+        players: [{ ...players[0]!, attackSeq: 1 }, players[1]!],
+        acceptedCombatActionIds: actionId ? [actionId] : [],
+      }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+  client.setPvpEnabled(true);
+
+  const firstFlight = clock.runNext();
+  context.after(async () => {
+    resolveFirstSync(jsonResponse(syncResponse({ players })));
+    await firstFlight;
+  });
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+
+  actionId = client.enqueueCombatAction(TARGET_ID);
+  assert.ok(actionId);
+  assert.equal(requests.length, 2);
+  assert.equal(clock.timers.size, 0);
+
+  resolveFirstSync(jsonResponse(syncResponse({
+    players,
+  })));
+  await firstFlight;
+
+  assert.deepEqual(clock.delays(), [0]);
+  assert.equal(requests.length, 2);
+  await clock.runNext();
+  const body = JSON.parse(String(requests[2]?.init?.body)) as { combatActions?: unknown };
+  assert.deepEqual(body.combatActions, [{ actionId, targetPlayerId: TARGET_ID, attackSeq: 1 }]);
+});
+
+test("a failed sync and rejoin preserve the exact pending combat action and newer desired stance", async () => {
+  const clock = new FakeClock();
+  const firstPlayers = [{ ...joinResponse().players[0]!, attackSeq: 7 }, targetPlayer()];
+  const resumedPlayers = [
+    { ...joinResponse().players[0]!, attackSeq: 8, pvpEnabled: false },
+    targetPlayer(),
+  ];
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let syncRequests = 0;
+  let actionId: string | null = null;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") {
+        return jsonResponse(joinResponse({ players: requests.length === 1 ? firstPlayers : resumedPlayers }));
+      }
+      syncRequests += 1;
+      if (syncRequests === 1) throw new Error("response lost after submission");
+      return jsonResponse(syncResponse({
+        players: resumedPlayers,
+        acceptedCombatActionIds: actionId ? [actionId] : [],
+      }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+  client.setPvpEnabled(true);
+  actionId = client.enqueueCombatAction(TARGET_ID);
+  assert.ok(actionId);
+
+  await clock.runNext();
+  const firstBody = JSON.parse(String(requests[1]?.init?.body)) as { combatActions: unknown };
+  assert.deepEqual(firstBody.combatActions, [{ actionId, targetPlayerId: TARGET_ID, attackSeq: 8 }]);
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+
+  await clock.runNext();
+  assert.equal(client.isPvpEnabled(), true);
+  assert.equal(client.getSnapshot().pvpEnabled, true);
+  assert.deepEqual(clock.delays(), [0]);
+
+  await clock.runNext();
+  const retryBody = JSON.parse(String(requests[3]?.init?.body)) as { combatActions: unknown };
+  assert.deepEqual(retryBody.combatActions, firstBody.combatActions);
+  assert.notEqual(client.enqueueCombatAction(TARGET_ID), null);
+});
+
+test("accepted and rejected combat results clear only after successful adapter delivery", async () => {
+  for (const outcome of ["accepted", "rejected"] as const) {
+    const clock = new FakeClock();
+    const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+    let actionId: string | null = null;
+    let adapterShouldThrow = true;
+    const selfAttackSeq = outcome === "accepted" ? 1 : 0;
+    const initialPlayers = [joinResponse().players[0]!, targetPlayer()];
+    const resolvedPlayers = [{ ...initialPlayers[0]!, attackSeq: selfAttackSeq }, initialPlayers[1]!];
+    let joins = 0;
+    const client = new MultiplayerClient({
+      clock,
+      tokenStore: new FakeTokenStore(),
+      fetch: async (input, init) => {
+        requests.push({ input, init });
+        if (input === "/api/multiplayer/join") {
+          joins += 1;
+          return jsonResponse(joinResponse({ players: joins === 1 ? initialPlayers : resolvedPlayers }));
+        }
+        return jsonResponse(syncResponse({
+          players: resolvedPlayers,
+          acceptedCombatActionIds: outcome === "accepted" && actionId ? [actionId] : [],
+          rejectedCombatActions: outcome === "rejected" && actionId
+            ? [{ actionId, reason: "COOLDOWN" }]
+            : [],
+        }));
+      },
+    });
+    await client.join();
+    client.start({
+      getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+      applySync: (response) => {
+        const hasResolution = response.acceptedCombatActionIds.length > 0 ||
+          response.rejectedCombatActions.length > 0;
+        if (hasResolution && adapterShouldThrow) {
+          adapterShouldThrow = false;
+          throw new Error("combat feedback failed");
+        }
+        return applied();
+      },
+    });
+    client.setPvpEnabled(true);
+    actionId = client.enqueueCombatAction(TARGET_ID);
+    assert.ok(actionId, outcome);
+
+    await clock.runNext();
+    const firstBody = JSON.parse(String(requests[1]?.init?.body)) as { combatActions: unknown };
+    assert.equal(client.getSnapshot().status.state, "reconnecting", outcome);
+    await clock.runNext();
+    await clock.runNext();
+
+    const retryBody = JSON.parse(String(requests[3]?.init?.body)) as { combatActions: unknown };
+    assert.deepEqual(retryBody.combatActions, firstBody.combatActions, outcome);
+    assert.notEqual(client.enqueueCombatAction(TARGET_ID), null, outcome);
+  }
+});
+
+test("combat ack advances only after adapter success and stale revisions are not delivered again", async () => {
+  const clock = new FakeClock();
+  const eventFour = combatEvent({ revision: 4, actionId: "00000000-0000-4000-8000-000000000104" });
+  const eventFive = combatEvent({ revision: 5, actionId: "00000000-0000-4000-8000-000000000105" });
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let syncRequests = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") return jsonResponse(joinResponse());
+      syncRequests += 1;
+      return jsonResponse(syncRequests === 1
+        ? syncResponse({ combatEvents: [eventFour] })
+        : syncRequests === 2
+          ? syncResponse({ combatEvents: [eventFour, eventFive] })
+          : syncResponse());
+    },
+  });
+  const delivered: number[][] = [];
+  let appliedRevision = 0;
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.combatEvents.length > 0) {
+        delivered.push(response.combatEvents.map(({ revision }) => revision));
+        appliedRevision = response.combatEvents.at(-1)!.revision;
+      }
+      return applied([], appliedRevision);
+    },
+  });
+
+  await clock.runNext();
+  await clock.runNext();
+  const secondBody = JSON.parse(String(requests[2]?.init?.body)) as { combatAckRevision: number };
+  assert.equal(secondBody.combatAckRevision, 4);
+  assert.deepEqual(delivered, [[4], [5]]);
+
+  await clock.runNext();
+  const thirdBody = JSON.parse(String(requests[3]?.init?.body)) as { combatAckRevision: number };
+  assert.equal(thirdBody.combatAckRevision, 5);
+});
+
+test("an adapter throw leaves combat ack unadvanced for the retry after rejoin", async () => {
+  const clock = new FakeClock();
+  const incoming = combatEvent({ revision: 9, actionId: "00000000-0000-4000-8000-000000000109" });
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let syncRequests = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") return jsonResponse(joinResponse());
+      syncRequests += 1;
+      return jsonResponse(syncRequests === 1
+        ? syncResponse({ combatEvents: [incoming] })
+        : syncResponse());
+    },
+  });
+  let shouldThrow = true;
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.combatEvents.length > 0 && shouldThrow) {
+        shouldThrow = false;
+        throw new Error("runtime application failed");
+      }
+      return applied();
+    },
+  });
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  await clock.runNext();
+  await clock.runNext();
+
+  const retryBody = JSON.parse(String(requests[3]?.init?.body)) as { combatAckRevision: number };
+  assert.equal(retryBody.combatAckRevision, 0);
+});
+
+test("protocol 2 join parsing rejects unknown nested and top-level keys", async () => {
+  const valid = joinResponse();
+  const malformed = [
+    { ...valid, unexpected: true },
+    { ...valid, room: { ...valid.room, unexpected: true } },
+    { ...valid, self: { ...valid.self, unexpected: true } },
+    { ...valid, players: [{ ...valid.players[0]!, unexpected: true }] },
+  ];
+
+  for (const response of malformed) {
+    const client = new MultiplayerClient({
+      clock: new FakeClock(),
+      tokenStore: new FakeTokenStore(),
+      fetch: async () => jsonResponse(response),
+    });
+    await assert.doesNotReject(client.join());
+    assert.equal(client.getSnapshot().status.state, "reconnecting");
+  }
+});
+
+test("strict combat response parsing rejects malformed metadata before snapshot mutation", async () => {
+  const base = syncResponse({ revision: 8, serverTimeMs: 130_000 });
+  const firstEvent = combatEvent({
+    revision: 1,
+    actionId: "00000000-0000-4000-8000-000000000111",
+  });
+  const secondEvent = combatEvent({
+    revision: 2,
+    actionId: "00000000-0000-4000-8000-000000000112",
+  });
+  const resolutionId = "00000000-0000-4000-8000-000000000113";
+  const malformed: Array<{ name: string; response: unknown }> = [
+    { name: "top-level key", response: { ...base, unexpected: true } },
+    {
+      name: "player key",
+      response: { ...base, players: [{ ...base.players[0]!, unexpected: true }] },
+    },
+    {
+      name: "player stance",
+      response: { ...base, players: [{ ...base.players[0]!, pvpEnabled: "true" }] },
+    },
+    {
+      name: "event key",
+      response: { ...base, combatEvents: [{ ...firstEvent, unexpected: true }] },
+    },
+    {
+      name: "event order",
+      response: { ...base, combatEvents: [secondEvent, firstEvent] },
+    },
+    {
+      name: "duplicate event action",
+      response: {
+        ...base,
+        combatEvents: [firstEvent, { ...secondEvent, actionId: firstEvent.actionId }],
+      },
+    },
+    {
+      name: "duplicate accepted id",
+      response: { ...base, acceptedCombatActionIds: [resolutionId, resolutionId] },
+    },
+    {
+      name: "unsubmitted resolution",
+      response: { ...base, acceptedCombatActionIds: [resolutionId] },
+    },
+    {
+      name: "resolution overlap",
+      response: {
+        ...base,
+        acceptedCombatActionIds: [resolutionId],
+        rejectedCombatActions: [{ actionId: resolutionId, reason: "NOT_READY" }],
+      },
+    },
+    {
+      name: "rejection reason",
+      response: {
+        ...base,
+        rejectedCombatActions: [{ actionId: resolutionId, reason: "INVALID" }],
+      },
+    },
+  ];
+
+  for (const candidate of malformed) {
+    const clock = new FakeClock();
+    let requests = 0;
+    const client = new MultiplayerClient({
+      clock,
+      tokenStore: new FakeTokenStore(),
+      fetch: async () => jsonResponse(requests++ === 0
+        ? joinResponse({ revision: 7, serverTimeMs: 129_000 })
+        : candidate.response),
+    });
+    await client.join();
+    const before = client.getSnapshot();
+
+    await assert.doesNotReject(clock.runNext(), candidate.name);
+
+    const after = client.getSnapshot();
+    assert.equal(after.status.state, "reconnecting", candidate.name);
+    assert.equal(after.revision, before.revision, candidate.name);
+    assert.equal(after.serverTimeMs, before.serverTimeMs, candidate.name);
+    assert.deepEqual(after.players, before.players, candidate.name);
+  }
+});
+
+test("stop cancels a reserved immediate duel sync", async () => {
+  const clock = new FakeClock();
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async () => jsonResponse(joinResponse()),
+  });
+  await client.join();
+  client.setPvpEnabled(true);
+  assert.deepEqual(clock.delays(), [0]);
+
+  client.stop();
+
+  assert.equal(clock.timers.size, 0);
+  assert.equal(clock.cleared.length, 2);
 });
 
 test("network status labels stay exact", () => {
