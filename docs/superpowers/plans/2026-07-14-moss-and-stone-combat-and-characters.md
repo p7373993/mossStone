@@ -43,6 +43,7 @@
 **Files:**
 - Modify: `app/game/systems/CreatureSystem.ts`
 - Modify: `tests/game/creature.test.ts`
+- Modify: `tests/game/runtime.test.ts` (only the existing lethal-Gloam contact case)
 
 **Interfaces:**
 - Produces: `CreatureState = "roam" | "chase" | "windup" | "recover" | "stagger"`.
@@ -68,6 +69,8 @@ assert.equal(creatures.snapshot()[0]!.state, "recover");
 ```
 
 Also assert that moving out to `1.86` blocks during windup causes zero damage, one-block descent updates Y, a two-block wall is not crossed, and `attack()` enters `stagger` for at least `0.18s`.
+
+Update the existing runtime lethal-contact test before production code so it first proves no death during the `0.45s` windup, then advances just beyond the windup and proves the existing Korean danger death flow still occurs. No other runtime test or production runtime behavior changes in this task.
 
 - [ ] **Step 2: Run the focused test and record RED**
 
@@ -104,7 +107,7 @@ Expected: all selected tests PASS.
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add -- app/game/systems/CreatureSystem.ts tests/game/creature.test.ts
+git add -- app/game/systems/CreatureSystem.ts tests/game/creature.test.ts tests/game/runtime.test.ts
 git commit -m "feat: make gloams pursue and attack"
 ```
 
