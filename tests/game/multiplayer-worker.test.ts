@@ -138,7 +138,7 @@ test("join maps combat defaults and both players must opt in before damage is de
     ackRevision: 0,
     combatAckRevision: 0,
     pvpEnabled: true,
-    pose: { x: 10, y: 20, z: 10, yaw: 0, pitch: 0 },
+    pose: { x: 10, y: 35, z: 10, yaw: 0, pitch: 0 },
   });
   const actionId = "10101010-1010-4010-8010-101010101010";
   const rejected = await sync(db, attacker.self.token, {
@@ -155,7 +155,7 @@ test("join maps combat defaults and both players must opt in before damage is de
     seq: 1,
     ackRevision: 0,
     pvpEnabled: true,
-    pose: { x: 10, y: 20, z: 8, yaw: Math.PI, pitch: 0 },
+    pose: { x: 10, y: 35, z: 8, yaw: Math.PI, pitch: 0 },
   });
   const attackerOffId = "11101010-1010-4010-8010-101010101010";
   const attackerOff = await sync(db, attacker.self.token, {
@@ -166,9 +166,15 @@ test("join maps combat defaults and both players must opt in before damage is de
     combatActions: [{ actionId: attackerOffId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(attackerOff.body.rejectedCombatActions, [{ actionId: attackerOffId, reason: "NOT_READY" }]);
-  const accepted = await sync(db, attacker.self.token, {
+  await sync(db, attacker.self.token, {
     protocol: MULTIPLAYER.protocol,
     seq: 4,
+    ackRevision: 0,
+    pvpEnabled: true,
+  });
+  const accepted = await sync(db, attacker.self.token, {
+    protocol: MULTIPLAYER.protocol,
+    seq: 5,
     ackRevision: 0,
     pvpEnabled: true,
     combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
@@ -210,6 +216,196 @@ test("stale stance-only sync cannot roll back newer PvP consent", { concurrency:
   assert.equal(remote?.stateSeq, 2);
   assert.equal(remote?.pvpEnabled, true);
   assert.deepEqual(row, { state_seq: 2, pvp_enabled: 1 });
+});
+
+test("combat cannot use a same-request teleport and turn to manufacture a hit", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 10, yaw: Math.PI, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 30, y: 35, z: 30, yaw: Math.PI, pitch: 0 },
+  });
+
+  const actionId = "12121212-1212-4212-8212-121212121212";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    pose: { x: 30, y: 35, z: 32, yaw: 0, pitch: 0 },
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+
+  assert.deepEqual(result.body.acceptedCombatActionIds, []);
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 0);
+});
+
+test("PvP-on pose continuity rejects a teleport staged one request before an attack", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  const now = Date.now();
+  await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 10, y: 35, z: 10, yaw: 0, pitch: 0 },
+  }));
+  await atTime(now, () => sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 30, y: 35, z: 30, yaw: Math.PI, pitch: 0 },
+  }));
+  await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 30, y: 35, z: 32, yaw: 0, pitch: 0 },
+  }));
+
+  const actionId = "15151515-1515-4515-8515-151515151515";
+  const result = await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 3,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  }));
+
+  assert.deepEqual(result.body.acceptedCombatActionIds, []);
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+  const reanchored = await db.prepare("SELECT x, y, z, pvp_enabled FROM room_slots WHERE player_id = ?")
+    .bind(attacker.self.id)
+    .first<{ x: number; y: number; z: number; pvp_enabled: number }>();
+  assert.deepEqual(reanchored, { x: 30, y: 35, z: 32, pvp_enabled: 0 });
+
+  await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+  }));
+  const recoveryId = "18181818-1818-4818-8818-181818181818";
+  const recovered = await atTime(now + MULTIPLAYER.combatCooldownMs, () => sync(db, attacker.self.token, {
+    seq: 5,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: recoveryId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  }));
+  assert.deepEqual(recovered.body.acceptedCombatActionIds, [recoveryId]);
+});
+
+test("combat aim includes pitch instead of accepting a horizontal yaw match", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 40, y: 30, z: 40, yaw: 0, pitch: -Math.PI / 2 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 40, y: 32, z: 39, yaw: Math.PI, pitch: 0 },
+  });
+
+  const actionId = "13131313-1313-4313-8313-131313131313";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+});
+
+test("combat line of sight uses canonical D1 block edits", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 50.5, y: 30, z: 50.5, yaw: 0, pitch: -0.35 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 50.5, y: 30, z: 48.5, yaw: Math.PI, pitch: 0 },
+  });
+  await db.prepare(`
+    INSERT INTO world_blocks (room_id, x, y, z, block, revision, updated_by, updated_at_ms)
+    VALUES ('main', 50, 31, 49, ?, 1, ?, ?)
+  `).bind(BLOCK.STONE, attacker.self.id, Date.now()).run();
+
+  const actionId = "14141414-1414-4414-8414-141414141414";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+});
+
+test("combat line of sight checks the client raycast's x-first corner cell", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 60.5, y: 35, z: 60.5, yaw: Math.PI / 4, pitch: -0.25 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 58.5, y: 35, z: 58.5, yaw: -3 * Math.PI / 4, pitch: 0 },
+  });
+  await db.prepare(`
+    INSERT INTO world_blocks (room_id, x, y, z, block, revision, updated_by, updated_at_ms)
+    VALUES ('main', 59, 36, 60, ?, 1, ?, ?)
+  `).bind(BLOCK.STONE, attacker.self.id, Date.now()).run();
+
+  const actionId = "19191910-1919-4919-8919-191919191910";
+  const result = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+
+  assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+});
+
+test("combat line of sight uses procedural blocks and D1 air overrides", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 2.5, y: 20, z: 31.5, yaw: 0, pitch: -0.35 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 2.5, y: 20, z: 29.5, yaw: Math.PI, pitch: 0 },
+  });
+
+  assert.notEqual(canonicalTerrain.blockAt(2, 21, 30), BLOCK.AIR);
+  const blockedId = "16161616-1616-4616-8616-161616161616";
+  const blocked = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: blockedId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+  assert.deepEqual(blocked.body.rejectedCombatActions, [{ actionId: blockedId, reason: "NOT_AIMED" }]);
+
+  await db.prepare(`
+    INSERT INTO world_blocks (room_id, x, y, z, block, revision, updated_by, updated_at_ms)
+    VALUES ('main', 2, 21, 30, ?, 1, ?, ?)
+  `).bind(BLOCK.AIR, attacker.self.id, Date.now()).run();
+  const clearedId = "17171717-1717-4717-8717-171717171717";
+  const cleared = await sync(db, attacker.self.token, {
+    seq: 3,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: clearedId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+  assert.deepEqual(cleared.body.acceptedCombatActionIds, [clearedId]);
 });
 
 test("combat uses full 3D range and rejects targets beyond 3.2 blocks", { concurrency: false }, async (t) => {
@@ -276,7 +472,7 @@ test("combat rejects targets behind the attacker and with zero horizontal separa
     seq: 1,
     ackRevision: 0,
     pvpEnabled: true,
-    pose: { x: 30, y: 20, z: 30, yaw: 0, pitch: 0 },
+    pose: { x: 30, y: 20, z: 30, yaw: Math.PI, pitch: 0 },
   });
   await sync(db, target.self.token, {
     seq: 1,
@@ -289,7 +485,6 @@ test("combat rejects targets behind the attacker and with zero horizontal separa
     seq: 2,
     ackRevision: 0,
     pvpEnabled: true,
-    pose: { x: 30, y: 20, z: 30, yaw: Math.PI, pitch: 0 },
     combatActions: [{ actionId: behindId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(behind.body.rejectedCombatActions, [{ actionId: behindId, reason: "NOT_AIMED" }]);
@@ -305,7 +500,6 @@ test("combat rejects targets behind the attacker and with zero horizontal separa
     seq: 3,
     ackRevision: 0,
     pvpEnabled: true,
-    pose: { x: 30, y: 20, z: 30, yaw: 0, pitch: 0 },
     combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(vertical.body.rejectedCombatActions, [{ actionId: verticalId, reason: "NOT_AIMED" }]);
@@ -481,11 +675,11 @@ test("combat attack sequences advance once and reject old or future-gap values",
   const target = (await join(db)).body;
   await sync(db, attacker.self.token, {
     seq: 1, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 72, y: 20, z: 72, yaw: 0, pitch: 0 },
+    pose: { x: 72, y: 35, z: 72, yaw: 0, pitch: 0 },
   });
   await sync(db, target.self.token, {
     seq: 1, ackRevision: 0, pvpEnabled: true,
-    pose: { x: 72, y: 20, z: 70, yaw: Math.PI, pitch: 0 },
+    pose: { x: 72, y: 35, z: 70, yaw: Math.PI, pitch: 0 },
   });
   const now = Date.now();
   const firstId = "73737373-7373-4373-8373-737373737373";
@@ -647,10 +841,11 @@ test("combat acknowledgements are target-only, monotonic and clamped", { concurr
   const clamped = await sync(db, firstTarget.self.token, {
     seq: 1, ackRevision: 0, combatAckRevision: 999, pvpEnabled: false,
   });
-  assert.deepEqual(clamped.body.combatEvents, []);
-  await sync(db, firstTarget.self.token, {
-    seq: 2, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
+  assert.deepEqual(clamped.body.combatEvents.map((event) => event.revision), [1]);
+  const acknowledged = await sync(db, firstTarget.self.token, {
+    seq: 2, ackRevision: 0, combatAckRevision: 1, pvpEnabled: false,
   });
+  assert.deepEqual(acknowledged.body.combatEvents, []);
   const secondDelivery = await sync(db, secondTarget.self.token, {
     seq: 1, ackRevision: 0, combatAckRevision: 0, pvpEnabled: false,
   });
@@ -658,13 +853,26 @@ test("combat acknowledgements are target-only, monotonic and clamped", { concurr
     seq: 1, ackRevision: 0, combatAckRevision: 999, pvpEnabled: false,
   });
   const ackRows = await db.prepare(`
-    SELECT player_id, combat_ack_revision FROM room_slots WHERE player_id IN (?, ?, ?)
+    SELECT player_id, combat_ack_revision, combat_delivered_revision
+    FROM room_slots WHERE player_id IN (?, ?, ?)
   `).bind(attacker.self.id, firstTarget.self.id, secondTarget.self.id)
-    .all<{ player_id: string; combat_ack_revision: number }>();
-  const ackByPlayer = new Map(ackRows.results.map((row) => [row.player_id, row.combat_ack_revision]));
-  assert.equal(ackByPlayer.get(firstTarget.self.id), 1);
-  assert.equal(ackByPlayer.get(secondTarget.self.id), 0);
-  assert.equal(ackByPlayer.get(attacker.self.id), 0);
+    .all<{ player_id: string; combat_ack_revision: number; combat_delivered_revision: number }>();
+  const ackByPlayer = new Map(ackRows.results.map((row) => [row.player_id, row]));
+  assert.deepEqual(ackByPlayer.get(firstTarget.self.id), {
+    player_id: firstTarget.self.id,
+    combat_ack_revision: 1,
+    combat_delivered_revision: 1,
+  });
+  assert.deepEqual(ackByPlayer.get(secondTarget.self.id), {
+    player_id: secondTarget.self.id,
+    combat_ack_revision: 0,
+    combat_delivered_revision: 2,
+  });
+  assert.deepEqual(ackByPlayer.get(attacker.self.id), {
+    player_id: attacker.self.id,
+    combat_ack_revision: 0,
+    combat_delivered_revision: 0,
+  });
   assert.deepEqual(secondDelivery.body.combatEvents.map((event) => event.revision), [2]);
 });
 
@@ -706,7 +914,8 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   const original = (await join(db)).body;
   const oldActionId = "91919191-9191-4191-8191-919191919191";
   await db.prepare(`
-    UPDATE room_slots SET pvp_enabled = 1, combat_ack_revision = 9, last_attack_at_ms = 123,
+    UPDATE room_slots SET pvp_enabled = 1, combat_ack_revision = 9, combat_delivered_revision = 9,
+      last_attack_at_ms = 123,
       last_attack_action_id = ?, attack_seq = 4, hurt_seq = 5
     WHERE player_id = ?
   `).bind(oldActionId, original.self.id).run();
@@ -727,11 +936,13 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   assert.equal(replacement.self.slot, original.self.slot);
   assert.notEqual(replacement.self.id, original.self.id);
   const row = await db.prepare(`
-    SELECT pvp_enabled, combat_ack_revision, last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq
+    SELECT pvp_enabled, combat_ack_revision, combat_delivered_revision,
+      last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq
     FROM room_slots WHERE player_id = ?
   `).bind(replacement.self.id).first<{
     pvp_enabled: number;
     combat_ack_revision: number;
+    combat_delivered_revision: number;
     last_attack_at_ms: number;
     last_attack_action_id: string | null;
     attack_seq: number;
@@ -740,6 +951,7 @@ test("join disables PvP and slot reuse resets all combat ownership state", { con
   assert.deepEqual(row, {
     pvp_enabled: 0,
     combat_ack_revision: 0,
+    combat_delivered_revision: 0,
     last_attack_at_ms: 0,
     last_attack_action_id: null,
     attack_seq: 0,

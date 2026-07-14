@@ -1,0 +1,1 @@
+ALTER TABLE `room_slots` ADD `combat_delivered_revision` integer DEFAULT 0 NOT NULL;
