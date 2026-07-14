@@ -361,12 +361,14 @@ git commit -m "feat: validate pvp attacks in d1"
 **Files:**
 - Modify: `app/game/multiplayer/MultiplayerClient.ts`
 - Modify: `tests/game/multiplayer-client.test.ts`
+- Modify: `app/game/GameRuntime.ts` (adapter return-shape compatibility only; combat application remains Task 6)
 
 **Interfaces:**
 - Consumes: Task 3 contracts.
 - Produces: `setPvpEnabled(enabled: boolean): void`, `enqueueCombatAction(targetPlayerId: string): string | null`, `isPvpEnabled(): boolean`.
 - Changes adapter to `applySync(response: SyncResponse): { handledWorldActionIds: readonly string[]; combatRevision: number }`.
 - Guarantees: one in-flight request, an immediate follow-up sync after stance/attack change, retry-safe attack queue, and ack advance only after runtime applies events.
+- Adds reactive `MultiplayerSnapshot.pvpEnabled`; delayed server self metadata never overwrites a newer local desired stance.
 
 - [ ] **Step 1: Write failing scheduler and retry tests**
 
@@ -374,14 +376,18 @@ Use the fake clock/fetch harness to assert:
 
 ```ts
 client.setPvpEnabled(true);
+assert.deepEqual(clock.delays(), [0]);
+await clock.runNext();
 assert.equal(requests.length, 1);
 client.enqueueCombatAction(TARGET_UUID);
 resolveCurrentSync(successWithNoCombat());
+assert.deepEqual(clock.delays(), [0]);
+await clock.runNext();
 assert.equal(requests.length, 2);
 assert.equal(parsedBody(requests[1]).combatActions.length, 1);
 ```
 
-Assert a rejected fetch retains the exact action ID, accepted response removes it, `combatAckRevision` remains unchanged when adapter application throws, duplicate combat revisions apply once, and `stop()` cancels reserved immediate timers.
+Assert enqueue rejects local-off/self/offline/non-opted/second-pending targets; a rejected fetch or rejoin retains the exact action ID, target and `attackSeq`; an intent arriving during a request reserves exactly one 0ms follow-up without concurrent fetch; one world and one combat action can coexist; accepted/rejected results clear only the action submitted by that flight and only after successful adapter delivery; `combatAckRevision` remains unchanged when adapter application throws; duplicate combat revisions apply once; malformed combat metadata leaves the prior snapshot intact; and `stop()` cancels reserved immediate timers.
 
 - [ ] **Step 2: Run client tests and record RED**
 
@@ -391,7 +397,7 @@ Expected: FAIL with missing combat methods and v2 response parser fields.
 
 - [ ] **Step 3: Implement queue and response parsing**
 
-Store stance and one pending action separately from world actions. Use `crypto.randomUUID()` only inside `enqueueCombatAction`; snapshot the pending action's `attackSeq` as `self.attackSeq + 1` and preserve both ID and sequence across retries. Reject self, offline, non-opted-in, and second pending targets by returning `null`. Parse every combat response field strictly before updating the snapshot. After adapter success, advance combat ack to the returned maximum revision and clear only IDs explicitly accepted/rejected by the server.
+Store desired stance and one pending action separately from world actions and expose stance in the immutable snapshot so external-store subscribers rerender. Use `crypto.randomUUID()` only inside `enqueueCombatAction`; snapshot the pending action's `attackSeq` as `self.attackSeq + 1` and preserve the entire object across retries/rejoin. Reject local-off, self, offline, non-opted-in, and second pending targets by returning `null`. A change during an active request sets an immediate-reservation flag consumed by `finally`; never recurse or start a second fetch. Parse every protocol-2 field, nested key set, ordered event revision, and resolution ID relationship strictly before mutating state. Deliver only revisions above the local ack. After adapter success, validate and advance its returned combat revision, then clear only IDs explicitly accepted/rejected for that flight. A delayed response never overwrites the newer local desired stance.
 
 - [ ] **Step 4: Run client, contract, and Worker tests**
 
@@ -402,7 +408,7 @@ Expected: all selected tests PASS.
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add -- app/game/multiplayer/MultiplayerClient.ts tests/game/multiplayer-client.test.ts
+git add -- app/game/multiplayer/MultiplayerClient.ts tests/game/multiplayer-client.test.ts app/game/GameRuntime.ts
 git commit -m "feat: sync duel stance and combat events"
 ```
 
@@ -413,17 +419,24 @@ git commit -m "feat: sync duel stance and combat events"
 **Files:**
 - Create: `app/game/multiplayer/combatTargeting.ts`
 - Create: `tests/game/combat-targeting.test.ts`
+- Modify: `app/game/multiplayer/RemotePlayersRenderer.ts`
+- Modify: `tests/game/remote-players.test.ts`
+- Modify: `app/game/systems/SurvivalSystem.ts`
+- Modify: `tests/game/survival.test.ts`
 - Modify: `app/game/GameRuntime.ts`
 - Modify: `tests/game/runtime.test.ts`
 
 **Interfaces:**
 - Produces: `findPvpRayCandidate(players, selfId, origin, direction, blockDistance): { playerId: string; distance: number } | null`.
 - Produces on `RuntimeCore`: `applyCombatEvents(events: readonly CombatEvent[]): number` returning highest applied revision.
+- Produces on renderer: minimal `snapshots(nowMs): readonly RemotePlayer[]` using the existing interpolated poses; Task 7 preserves it while replacing visuals.
+- Produces `SurvivalSystem.applyAuthoritativeDamage()` so separately approved PvP revisions bypass only the local 650ms hurt gate.
+- Defines cached `CombatFeedback { target: "none" | "gloam" | "pvp"; hitPulse: number; missPulse: number; hurtPulse: number }` owned by the runtime.
 - GameRuntime consumes Task 5 client methods and suppresses the same primary press from mining when it becomes a PvP attack.
 
 - [ ] **Step 1: Write failing targeting tests**
 
-Assert nearest capsule selection, non-opted players ignored, self ignored, target behind ray ignored, maximum 3.2 range, block at a smaller distance occludes, and invalid vectors return null:
+Assert nearest capsule selection, non-opted players ignored, self ignored, target behind ray ignored, maximum 3.2 range, block/Gloam/decoration at a tied or smaller distance occludes, and invalid vectors return null. The capsule's total height is 1.8: center `y + 0.9`, radius `0.42`, vertical segment half-height `0.48`.
 
 ```ts
 assert.deepEqual(findPvpRayCandidate(players, "self", eye, forward, 10), {
@@ -435,7 +448,7 @@ assert.equal(findPvpRayCandidate(players, "self", eye, forward, 2.3), null);
 
 - [ ] **Step 2: Write failing runtime damage tests**
 
-Apply revisions `[4, 4, 5]` and assert health drops exactly `4`, returned revision is `5`, hurt effects are emitted, stale revisions do nothing, lethal damage uses death cause `pvp`, and respawn restores the existing survival values.
+Apply revisions `[4, 4, 5]` in one poll and assert health drops exactly `4` despite the normal local hurt gate, returned revision is `5`, hurt effects are emitted, stale revisions do nothing, lethal damage uses death cause `pvp`, later events in that batch are acknowledged without damaging the reset player, and respawn restores the existing survival values.
 
 - [ ] **Step 3: Run focused tests and record RED**
 
@@ -445,9 +458,9 @@ Expected: FAIL with missing targeting module and combat application method.
 
 - [ ] **Step 4: Implement pure targeting and runtime application**
 
-Approximate each explorer as a vertical capsule centered at pose `(x, y + 0.9, z)` with radius `0.42` and half-height `0.9`. Compare the ray candidate distance with `blockDistance`. Track `lastCombatRevision` in `RuntimeCore`; process sorted fresh events through `SurvivalSystem.damage(event.damage)`, emit `hurt`, and invoke `handleDeath("pvp")` once when health reaches zero.
+Approximate each explorer as a vertical capsule centered at pose `(x, y + 0.9, z)` with radius `0.42` and vertical segment half-height `0.48`. Compare the ray candidate with all nearer/tied local interaction distances. Track `lastCombatRevision` in `RuntimeCore`; sort/dedupe fresh events, process them through `SurvivalSystem.applyAuthoritativeDamage(event.damage)`, emit `hurt`, and invoke `handleDeath("pvp")` once when health reaches zero. A lethal event ends damage application for the batch but the returned ack still advances through the later validated revisions.
 
-At the `GameRuntime.setInput` primary rising edge, compute block distance with the existing voxel raycast, ask the remote renderer for its current player snapshots, enqueue the candidate, and pass `primary: false` to the core for that held press. Release clears the consumed flag.
+At the `GameRuntime.setInput` primary rising edge, compute existing block/Gloam/decoration interaction distances, ask the remote renderer for interpolated snapshots, enqueue the candidate only if it is strictly nearer, and pass `primary: false` to the core for that held press. Mouse input must route through this same method instead of bypassing it. Release, pause, or clear-input resets raw/consumed primary refs. Enqueue failure preserves normal local play.
 
 - [ ] **Step 5: Run runtime and targeting suites**
 
@@ -458,7 +471,7 @@ Expected: all selected tests PASS.
 - [ ] **Step 6: Commit**
 
 ```powershell
-git add -- app/game/multiplayer/combatTargeting.ts tests/game/combat-targeting.test.ts app/game/GameRuntime.ts tests/game/runtime.test.ts
+git add -- app/game/multiplayer/combatTargeting.ts tests/game/combat-targeting.test.ts app/game/multiplayer/RemotePlayersRenderer.ts tests/game/remote-players.test.ts app/game/systems/SurvivalSystem.ts tests/game/survival.test.ts app/game/GameRuntime.ts tests/game/runtime.test.ts
 git commit -m "feat: connect pvp hits to survival"
 ```
 
@@ -474,7 +487,7 @@ git commit -m "feat: connect pvp hits to survival"
 
 **Interfaces:**
 - Consumes: Task 1 snapshots, Task 2 factories, Task 3 remote metadata, Task 6 targeting.
-- Produces on renderer: `snapshots(nowMs): readonly RemotePlayer[]`, animated model interpolation, shortest-yaw rotation, and full disposal.
+- Preserves Task 6 renderer `snapshots(nowMs)` while adding animated model interpolation, shortest-yaw rotation, and full disposal.
 - GameRuntime owns one `GloamModelFactory` and one `FirstPersonRig` and updates them per frame.
 
 - [ ] **Step 1: Write failing renderer integration tests**
@@ -493,7 +506,7 @@ Expected: FAIL while the old head/body and orb renderers remain.
 
 - [ ] **Step 4: Integrate model factories**
 
-Replace per-player head/body construction with `ExplorerModelFactory`; compute speed from interpolated position delta and call `animateExplorer` each render. Replace Gloam orb/PointLight code with `GloamModelFactory`, using snapshot state/phase/flash/yaw. Attach `FirstPersonRig.root` to the camera, update selected item from the runtime snapshot, and remove all legacy creature geometry/material/light ownership.
+Replace per-player head/body construction with `ExplorerModelFactory`; seed initial combat counters without false first-frame animation, compute speed from interpolated position delta with first/non-monotonic-time guards, and call `animateExplorer` each render. Replace Gloam orb/PointLight code with one `GloamModelFactory`, using snapshot state/phase/flash/yaw and removing dead groups without disposing shared resources. Attach `FirstPersonRig.root` to the camera, update its selected item only when the item changes, and route every primary rising edge through one swing path. Remove all legacy creature geometry/material/light ownership. Constructor rollback and normal teardown each dispose owned factories/rig exactly once; never call `forceContextLoss()` during normal teardown.
 
 - [ ] **Step 5: Run render-focused tests**
 
@@ -524,6 +537,7 @@ git commit -m "feat: render animated explorers and gloams"
 - `GameHud` consumes `pvpEnabled`, `canPvp`, `onTogglePvp`, `combatFeedback`.
 - `TouchControls` consumes the same toggle callback and exposes an `aria-pressed` button.
 - `GameShell` owns no duplicate PvP state; it subscribes to `MultiplayerClient` and calls `setPvpEnabled`.
+- `GameShell` derives stance/connectivity from the multiplayer external-store snapshot and consumes cached runtime `CombatFeedback`; no per-frame React state is added.
 
 - [ ] **Step 1: Write failing rendered/accessibility tests**
 
@@ -551,7 +565,7 @@ Render:
 </button>
 ```
 
-Use a `160ms` CSS hit-marker animation, `220ms` hurt-edge animation, amber target reticle state, and a compact touch placement that does not overlap jump/attack. The P key must call the same client method as the button and must not toggle while reconnecting.
+Use a `160ms` CSS hit-marker animation, `220ms` hurt-edge animation, amber target reticle state, reduced-motion handling, and a compact touch placement proven not to overlap jump/attack/hotbar/look regions. Key pulse counters so repeated events restart CSS without timers. Fold `P` into the existing global key listener, ignore repeats and interactive targets, call the same stable client callback as both buttons, and do not toggle while reconnecting. Derive UI state from existing external stores rather than mirroring props in React state.
 
 - [ ] **Step 4: Run UI and runtime suites**
 
