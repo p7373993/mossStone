@@ -299,9 +299,9 @@ test("runtime teardown preserves the reusable canvas WebGL context", async () =>
   for (const release of [
     "chunks.dispose()",
     "environment.dispose()",
-    "creatureGeometry.dispose()",
-    "creatureMaterial.dispose()",
-    "creatureFlashMaterial.dispose()",
+    "remotePlayers.dispose()",
+    "firstPersonRig.dispose()",
+    "gloamFactory.dispose()",
     "renderer.dispose()",
   ]) {
     assert.ok(runtime.includes(release), `missing resource release: ${release}`);
