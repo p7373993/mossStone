@@ -146,7 +146,7 @@ test("join maps combat defaults and both players must opt in before damage is de
     seq: 2,
     ackRevision: 0,
     pvpEnabled: true,
-    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(rejected.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
 
@@ -163,7 +163,7 @@ test("join maps combat defaults and both players must opt in before damage is de
     seq: 3,
     ackRevision: 0,
     pvpEnabled: false,
-    combatActions: [{ actionId: attackerOffId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: attackerOffId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(attackerOff.body.rejectedCombatActions, [{ actionId: attackerOffId, reason: "NOT_READY" }]);
   const accepted = await sync(db, attacker.self.token, {
@@ -171,7 +171,7 @@ test("join maps combat defaults and both players must opt in before damage is de
     seq: 4,
     ackRevision: 0,
     pvpEnabled: true,
-    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(accepted.body.acceptedCombatActionIds, [actionId]);
   const attackerView = accepted.body.players.find((player) => player.id === attacker.self.id);
@@ -190,6 +190,28 @@ test("join maps combat defaults and both players must opt in before damage is de
   assert.equal(damage.body.combatEvents[0]?.damage, MULTIPLAYER.combatDamage);
 });
 
+test("stale stance-only sync cannot roll back newer PvP consent", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const player = (await join(db)).body;
+  await sync(db, player.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+  });
+  const stale = await sync(db, player.self.token, {
+    seq: 1,
+    ackRevision: 0,
+    pvpEnabled: false,
+  });
+  const remote = stale.body.players.find((candidate) => candidate.id === player.self.id);
+  const row = await db.prepare("SELECT state_seq, pvp_enabled FROM room_slots WHERE player_id = ?")
+    .bind(player.self.id)
+    .first<{ state_seq: number; pvp_enabled: number }>();
+  assert.equal(remote?.stateSeq, 2);
+  assert.equal(remote?.pvpEnabled, true);
+  assert.deepEqual(row, { state_seq: 2, pvp_enabled: 1 });
+});
+
 test("combat uses full 3D range and rejects targets beyond 3.2 blocks", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const attacker = (await join(db)).body;
@@ -204,29 +226,44 @@ test("combat uses full 3D range and rejects targets beyond 3.2 blocks", { concur
     seq: 1,
     ackRevision: 0,
     pvpEnabled: true,
+    pose: { x: 20, y: 20, z: 16.8, yaw: Math.PI, pitch: 0 },
+  });
+  const exactId = "19191919-1919-4919-8919-191919191919";
+  const exact = await sync(db, attacker.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
+    combatActions: [{ actionId: exactId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  });
+  assert.deepEqual(exact.body.acceptedCombatActionIds, [exactId]);
+
+  await sync(db, target.self.token, {
+    seq: 2,
+    ackRevision: 0,
+    pvpEnabled: true,
     pose: { x: 20, y: 20, z: 16.79, yaw: Math.PI, pitch: 0 },
   });
   const horizontalId = "20202020-2020-4020-8020-202020202020";
   const horizontal = await sync(db, attacker.self.token, {
-    seq: 2,
+    seq: 3,
     ackRevision: 0,
     pvpEnabled: true,
-    combatActions: [{ actionId: horizontalId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: horizontalId, targetPlayerId: target.self.id, attackSeq: 2 }],
   });
   assert.deepEqual(horizontal.body.rejectedCombatActions, [{ actionId: horizontalId, reason: "OUT_OF_RANGE" }]);
 
   await sync(db, target.self.token, {
-    seq: 2,
+    seq: 3,
     ackRevision: 0,
     pvpEnabled: true,
     pose: { x: 20, y: 21, z: 16.9, yaw: Math.PI, pitch: 0 },
   });
   const verticalId = "21212121-2121-4121-8121-212121212121";
   const vertical = await sync(db, attacker.self.token, {
-    seq: 3,
+    seq: 4,
     ackRevision: 0,
     pvpEnabled: true,
-    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id, attackSeq: 2 }],
   });
   assert.deepEqual(vertical.body.rejectedCombatActions, [{ actionId: verticalId, reason: "OUT_OF_RANGE" }]);
 });
@@ -253,7 +290,7 @@ test("combat rejects targets behind the attacker and with zero horizontal separa
     ackRevision: 0,
     pvpEnabled: true,
     pose: { x: 30, y: 20, z: 30, yaw: Math.PI, pitch: 0 },
-    combatActions: [{ actionId: behindId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: behindId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(behind.body.rejectedCombatActions, [{ actionId: behindId, reason: "NOT_AIMED" }]);
 
@@ -269,7 +306,7 @@ test("combat rejects targets behind the attacker and with zero horizontal separa
     ackRevision: 0,
     pvpEnabled: true,
     pose: { x: 30, y: 20, z: 30, yaw: 0, pitch: 0 },
-    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: verticalId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(vertical.body.rejectedCombatActions, [{ actionId: verticalId, reason: "NOT_AIMED" }]);
 });
@@ -290,21 +327,21 @@ test("combat rejects 749ms cooldown and accepts the 750ms boundary", { concurren
   const firstId = "40404040-4040-4040-8040-404040404040";
   const first = await atTime(startedAt, () => sync(db, attacker.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true,
-    combatActions: [{ actionId: firstId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: firstId, targetPlayerId: target.self.id, attackSeq: 1 }],
   }));
   assert.deepEqual(first.body.acceptedCombatActionIds, [firstId]);
 
   const earlyId = "41414141-4141-4141-8141-414141414141";
   const early = await atTime(startedAt + 749, () => sync(db, attacker.self.token, {
     seq: 3, ackRevision: 0, pvpEnabled: true,
-    combatActions: [{ actionId: earlyId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: earlyId, targetPlayerId: target.self.id, attackSeq: 2 }],
   }));
   assert.deepEqual(early.body.rejectedCombatActions, [{ actionId: earlyId, reason: "COOLDOWN" }]);
 
   const boundaryId = "42424242-4242-4242-8242-424242424242";
   const boundary = await atTime(startedAt + 750, () => sync(db, attacker.self.token, {
     seq: 4, ackRevision: 0, pvpEnabled: true,
-    combatActions: [{ actionId: boundaryId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId: boundaryId, targetPlayerId: target.self.id, attackSeq: 2 }],
   }));
   assert.deepEqual(boundary.body.acceptedCombatActionIds, [boundaryId]);
 });
@@ -321,13 +358,31 @@ test("combat rejects an inactive target", { concurrency: false }, async (t) => {
     seq: 1, ackRevision: 0, pvpEnabled: true,
     pose: { x: 50, y: 20, z: 48, yaw: Math.PI, pitch: 0 },
   });
+  const selfId = "51515151-5151-4151-8151-515151515151";
+  const selfTarget = await sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: selfId, targetPlayerId: attacker.self.id, attackSeq: 1 }],
+  });
+  assert.deepEqual(selfTarget.body.rejectedCombatActions, [{ actionId: selfId, reason: "NOT_READY" }]);
+
+  const missingId = "52525252-5252-4252-8252-525252525252";
+  const missingTarget = await sync(db, attacker.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{
+      actionId: missingId,
+      targetPlayerId: "53535353-5353-4353-8353-535353535353",
+      attackSeq: 1,
+    }],
+  });
+  assert.deepEqual(missingTarget.body.rejectedCombatActions, [{ actionId: missingId, reason: "TARGET_GONE" }]);
+
   await db.prepare("UPDATE room_slots SET lease_until_ms = 0 WHERE player_id = ?")
     .bind(target.self.id)
     .run();
   const actionId = "50505050-5050-4050-8050-505050505050";
   const result = await sync(db, attacker.self.token, {
-    seq: 2, ackRevision: 0, pvpEnabled: true,
-    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(result.body.rejectedCombatActions, [{ actionId, reason: "TARGET_GONE" }]);
 });
@@ -350,7 +405,7 @@ test("combat retries exact ownership idempotently and rejects action-id ownershi
     pose: { x: 61, y: 20, z: 58, yaw: Math.PI, pitch: 0 },
   });
   const actionId = "60606060-6060-4060-8060-606060606060";
-  const action = { actionId, targetPlayerId: target.self.id };
+  const action = { actionId, targetPlayerId: target.self.id, attackSeq: 1 };
   const accepted = await sync(db, attacker.self.token, {
     seq: 2, ackRevision: 0, pvpEnabled: true, combatActions: [action],
   });
@@ -366,7 +421,7 @@ test("combat retries exact ownership idempotently and rejects action-id ownershi
   assert.deepEqual(otherAttacker.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
   const otherTarget = await sync(db, attacker.self.token, {
     seq: 4, ackRevision: 0, pvpEnabled: true,
-    combatActions: [{ actionId, targetPlayerId: other.self.id }],
+    combatActions: [{ actionId, targetPlayerId: other.self.id, attackSeq: 1 }],
   });
   assert.deepEqual(otherTarget.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
 
@@ -401,12 +456,12 @@ test("same-millisecond concurrent attacks insert only the exact claimed action",
     seq: 2,
     ackRevision: 0,
     pvpEnabled: true,
-    combatActions: [{ actionId, targetPlayerId: target.self.id }],
+    combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: 1 }],
   }))));
   const accepted = results.flatMap((result) => result.body.acceptedCombatActionIds);
   const rejected = results.flatMap((result) => result.body.rejectedCombatActions);
   assert.equal(accepted.length, 1);
-  assert.deepEqual(rejected, [{ actionId: actionIds.find((id) => id !== accepted[0])!, reason: "COOLDOWN" }]);
+  assert.deepEqual(rejected, [{ actionId: actionIds.find((id) => id !== accepted[0])!, reason: "NOT_READY" }]);
   const event = await db.prepare("SELECT action_id FROM combat_events").first<{ action_id: string }>();
   const slot = await db.prepare(`
     SELECT last_attack_action_id, attack_seq FROM room_slots WHERE player_id = ?
@@ -418,6 +473,159 @@ test("same-millisecond concurrent attacks insert only the exact claimed action",
   assert.equal(slot?.last_attack_action_id, accepted[0]);
   assert.equal(slot?.attack_seq, 1);
   assert.equal(targetSlot?.hurt_seq, 1);
+});
+
+test("combat attack sequences advance once and reject old or future-gap values", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 72, y: 20, z: 72, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 72, y: 20, z: 70, yaw: Math.PI, pitch: 0 },
+  });
+  const now = Date.now();
+  const firstId = "73737373-7373-4373-8373-737373737373";
+  const first = await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: firstId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  }));
+  assert.deepEqual(first.body.acceptedCombatActionIds, [firstId]);
+
+  const gapId = "74747474-7474-4474-8474-747474747474";
+  const gap = await atTime(now + 750, () => sync(db, attacker.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: gapId, targetPlayerId: target.self.id, attackSeq: 3 }],
+  }));
+  assert.deepEqual(gap.body.rejectedCombatActions, [{ actionId: gapId, reason: "NOT_READY" }]);
+
+  const secondId = "75757575-7575-4575-8575-757575757575";
+  const second = await atTime(now + 750, () => sync(db, attacker.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: secondId, targetPlayerId: target.self.id, attackSeq: 2 }],
+  }));
+  assert.deepEqual(second.body.acceptedCombatActionIds, [secondId]);
+
+  const old = await atTime(now + 1_500, () => sync(db, attacker.self.token, {
+    seq: 5, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: firstId, targetPlayerId: target.self.id, attackSeq: 1 }],
+  }));
+  assert.deepEqual(old.body.rejectedCombatActions, [{ actionId: firstId, reason: "NOT_READY" }]);
+  const currentRetry = await atTime(now + 1_500, () => sync(db, attacker.self.token, {
+    seq: 6, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ actionId: secondId, targetPlayerId: target.self.id, attackSeq: 2 }],
+  }));
+  assert.deepEqual(currentRetry.body.acceptedCombatActionIds, [secondId]);
+  const state = await db.prepare("SELECT attack_seq, last_attack_action_id FROM room_slots WHERE player_id = ?")
+    .bind(attacker.self.id)
+    .first<{ attack_seq: number; last_attack_action_id: string }>();
+  assert.deepEqual(state, { attack_seq: 2, last_attack_action_id: secondId });
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 2);
+});
+
+test("combat high-water mark makes an exact retry harmless after event TTL cleanup", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 74, y: 20, z: 74, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 74, y: 20, z: 72, yaw: Math.PI, pitch: 0 },
+  });
+  const now = Date.now();
+  const actionId = "76767676-7676-4676-8676-767676767676";
+  const action = { actionId, targetPlayerId: target.self.id, attackSeq: 1 };
+  const accepted = await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 2, ackRevision: 0, pvpEnabled: true, combatActions: [action],
+  }));
+  assert.deepEqual(accepted.body.acceptedCombatActionIds, [actionId]);
+  await db.prepare("UPDATE combat_events SET created_at_ms = ? WHERE action_id = ?")
+    .bind(now - MULTIPLAYER.combatEventTtlMs - 1, actionId)
+    .run();
+  await atTime(now, () => sync(db, attacker.self.token, {
+    seq: 3, ackRevision: 0, pvpEnabled: true,
+  }));
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 0);
+
+  const retried = await atTime(now + 750, () => sync(db, attacker.self.token, {
+    seq: 4, ackRevision: 0, pvpEnabled: true, combatActions: [action],
+  }));
+  assert.deepEqual(retried.body.acceptedCombatActionIds, [actionId]);
+  const bumpedReplay = await atTime(now + 1_500, () => sync(db, attacker.self.token, {
+    seq: 5, ackRevision: 0, pvpEnabled: true,
+    combatActions: [{ ...action, attackSeq: 2 }],
+  }));
+  assert.deepEqual(bumpedReplay.body.rejectedCombatActions, [{ actionId, reason: "NOT_READY" }]);
+  const targetState = await db.prepare("SELECT hurt_seq FROM room_slots WHERE player_id = ?")
+    .bind(target.self.id)
+    .first<{ hurt_seq: number }>();
+  const attackerState = await db.prepare("SELECT attack_seq FROM room_slots WHERE player_id = ?")
+    .bind(attacker.self.id)
+    .first<{ attack_seq: number }>();
+  assert.equal(targetState?.hurt_seq, 1);
+  assert.equal(attackerState?.attack_seq, 1);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 0);
+});
+
+test("combat event trigger increments active target hurt exactly once per fresh insert", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  const actionId = "77777770-7777-4777-8777-777777777770";
+  const statement = db.prepare(`
+    INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
+    VALUES (?, 'main', ?, ?, 2, ?)
+    ON CONFLICT(action_id) DO NOTHING
+  `);
+  await statement.bind(actionId, attacker.self.id, target.self.id, Date.now()).run();
+  await statement.bind(actionId, attacker.self.id, target.self.id, Date.now()).run();
+  const targetState = await db.prepare("SELECT hurt_seq FROM room_slots WHERE player_id = ?")
+    .bind(target.self.id)
+    .first<{ hurt_seq: number }>();
+  assert.equal(targetState?.hurt_seq, 1);
+});
+
+test("multiple combat events are delivered only to their target in revision order", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const attacker = (await join(db)).body;
+  const target = (await join(db)).body;
+  await sync(db, attacker.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 76, y: 20, z: 76, yaw: 0, pitch: 0 },
+  });
+  await sync(db, target.self.token, {
+    seq: 1, ackRevision: 0, pvpEnabled: true,
+    pose: { x: 76, y: 20, z: 74, yaw: Math.PI, pitch: 0 },
+  });
+  const now = Date.now();
+  const actionIds = [
+    "78787878-7878-4878-8878-787878787878",
+    "79797979-7979-4979-8979-797979797979",
+  ];
+  for (const [index, actionId] of actionIds.entries()) {
+    const result = await atTime(now + index * MULTIPLAYER.combatCooldownMs, () => sync(db, attacker.self.token, {
+      seq: index + 2,
+      ackRevision: 0,
+      pvpEnabled: true,
+      combatActions: [{ actionId, targetPlayerId: target.self.id, attackSeq: index + 1 }],
+    }));
+    assert.deepEqual(result.body.acceptedCombatActionIds, [actionId]);
+  }
+  const delivered = await atTime(now + MULTIPLAYER.combatCooldownMs, () => sync(db, target.self.token, {
+    seq: 2, ackRevision: 0, combatAckRevision: 0, pvpEnabled: true,
+  }));
+  assert.deepEqual(delivered.body.combatEvents.map((event) => event.actionId), actionIds);
+  assert.deepEqual(delivered.body.combatEvents.map((event) => event.revision), [1, 2]);
+  const targetState = await db.prepare("SELECT hurt_seq FROM room_slots WHERE player_id = ?")
+    .bind(target.self.id)
+    .first<{ hurt_seq: number }>();
+  assert.equal(targetState?.hurt_seq, 2);
 });
 
 test("combat acknowledgements are target-only, monotonic and clamped", { concurrency: false }, async (t) => {

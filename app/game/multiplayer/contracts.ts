@@ -39,6 +39,7 @@ export type WorldAction = {
 export type CombatAction = {
   actionId: string;
   targetPlayerId: string;
+  attackSeq: number;
 };
 
 export type RemotePlayer = {
@@ -159,7 +160,7 @@ const SYNC_KEYS = new Set([
 ]);
 const POSE_KEYS = new Set(["x", "y", "z", "yaw", "pitch"]);
 const ACTION_KEYS = new Set(["actionId", "kind", "x", "y", "z", "expectedBlock", "block"]);
-const COMBAT_ACTION_KEYS = new Set(["actionId", "targetPlayerId"]);
+const COMBAT_ACTION_KEYS = new Set(["actionId", "targetPlayerId", "attackSeq"]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const BLOCK_IDS = new Set<number>(Object.values(BLOCK));
@@ -188,6 +189,10 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string
 
 function isNonNegativeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
 }
 
 function isFiniteInRange(value: unknown, minimum: number, maximum: number): value is number {
@@ -281,10 +286,11 @@ function parseCombatAction(value: unknown): ValidationResult<CombatAction> {
   if (typeof value.targetPlayerId !== "string" || !UUID_PATTERN.test(value.targetPlayerId)) {
     return invalid("INVALID_TARGET_PLAYER_ID");
   }
+  if (!isPositiveInteger(value.attackSeq)) return invalid("INVALID_ATTACK_SEQUENCE");
 
   return {
     ok: true,
-    value: { actionId: value.actionId, targetPlayerId: value.targetPlayerId },
+    value: { actionId: value.actionId, targetPlayerId: value.targetPlayerId, attackSeq: value.attackSeq },
   };
 }
 

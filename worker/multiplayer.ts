@@ -130,11 +130,11 @@ SET
   z = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?5 ELSE z END,
   yaw = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?6 ELSE yaw END,
   pitch = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?7 ELSE pitch END,
-  state_seq = CASE WHEN ?1 = 1 AND state_seq < ?2 THEN ?2 ELSE state_seq END,
+  state_seq = CASE WHEN state_seq < ?2 THEN ?2 ELSE state_seq END,
   ack_revision = MAX(ack_revision, MIN(?13, COALESCE((
     SELECT MAX(revision) FROM world_blocks WHERE room_id = ?10
   ), 0))),
-  pvp_enabled = ?14,
+  pvp_enabled = CASE WHEN state_seq < ?2 THEN ?14 ELSE pvp_enabled END,
   combat_ack_revision = MAX(combat_ack_revision, MIN(?15, COALESCE((
     SELECT MAX(revision)
     FROM combat_events
@@ -155,12 +155,14 @@ UPDATE room_slots AS attacker
 SET
   last_attack_at_ms = ?1,
   last_attack_action_id = ?2,
-  attack_seq = attack_seq + 1
+  attack_seq = ?17
 WHERE attacker.room_id = ?3
   AND attacker.token_hash = ?4
   AND attacker.player_id = ?5
   AND attacker.lease_until_ms > ?1
   AND attacker.pvp_enabled = 1
+  AND attacker.attack_seq = ?17 - 1
+  AND (attacker.last_attack_action_id IS NULL OR attacker.last_attack_action_id <> ?2)
   AND attacker.last_attack_at_ms <= ?1 - ?6
   AND attacker.x = ?7 AND attacker.y = ?8 AND attacker.z = ?9
   AND attacker.yaw = ?10 AND attacker.state_seq = ?11
@@ -190,6 +192,7 @@ WHERE attacker.room_id = ?3
   AND attacker.pvp_enabled = 1
   AND attacker.last_attack_at_ms = ?1
   AND attacker.last_attack_action_id = ?2
+  AND attacker.attack_seq = ?8
   AND EXISTS (
     SELECT 1 FROM room_slots AS target
     WHERE target.room_id = ?3
@@ -433,11 +436,18 @@ async function processCombatAction(
     `).bind(MULTIPLAYER.roomId, action.targetPlayerId),
   ]);
   const existing = resultRows<CombatEventRow>(lookup[0])[0];
-  if (existing) {
-    return combatEventMatchesAction(existing, attacker.player_id, action)
+  const isCurrentRetry = action.attackSeq === attacker.attack_seq &&
+    action.actionId === attacker.last_attack_action_id;
+  if (action.attackSeq <= attacker.attack_seq) {
+    if (!isCurrentRetry) return { accepted: false, reason: "NOT_READY" };
+    return !existing || combatEventMatchesAction(existing, attacker.player_id, action)
       ? { accepted: true }
       : { accepted: false, reason: "NOT_READY" };
   }
+  if (action.attackSeq !== attacker.attack_seq + 1 || action.actionId === attacker.last_attack_action_id) {
+    return { accepted: false, reason: "NOT_READY" };
+  }
+  if (existing) return { accepted: false, reason: "NOT_READY" };
   const target = resultRows<SlotRow>(lookup[1])[0];
   const rejection = combatReadinessReason(attacker, target, action.targetPlayerId, now);
   if (rejection) return { accepted: false, reason: rejection };
@@ -460,6 +470,7 @@ async function processCombatAction(
       target!.y,
       target!.z,
       target!.state_seq,
+      action.attackSeq,
     ),
     db.prepare(INSERT_COMBAT_EVENT_SQL).bind(
       now,
@@ -469,42 +480,34 @@ async function processCombatAction(
       target!.player_id,
       MULTIPLAYER.combatDamage,
       attacker.player_id,
+      action.attackSeq,
     ),
   ]);
   const inserted = resultRows<CombatEventRow>(claim[1])[0];
-  if (inserted) {
-    await db.prepare(`
-      UPDATE room_slots
-      SET hurt_seq = hurt_seq + 1
-      WHERE room_id = ? AND player_id = ?
-        AND EXISTS (
-          SELECT 1 FROM combat_events
-          WHERE action_id = ? AND attacker_player_id = ? AND target_player_id = ?
-        )
-    `).bind(
-      MULTIPLAYER.roomId,
-      target!.player_id,
-      action.actionId,
-      attacker.player_id,
-      target!.player_id,
-    ).run();
-    return { accepted: true };
-  }
+  if (inserted) return { accepted: true };
 
-  const raced = await db.prepare(`
-    SELECT revision, action_id, attacker_player_id, target_player_id, damage, created_at_ms
-    FROM combat_events WHERE action_id = ? LIMIT 1
-  `).bind(action.actionId).first<CombatEventRow>();
-  if (raced) {
-    return combatEventMatchesAction(raced, attacker.player_id, action)
+  const postClaim = await db.batch([
+    db.prepare(`
+      SELECT revision, action_id, attacker_player_id, target_player_id, damage, created_at_ms
+      FROM combat_events WHERE action_id = ? LIMIT 1
+    `).bind(action.actionId),
+    db.prepare(`
+      SELECT attack_seq, last_attack_action_id, last_attack_at_ms
+      FROM room_slots
+      WHERE room_id = ? AND token_hash = ? AND player_id = ? LIMIT 1
+    `).bind(MULTIPLAYER.roomId, tokenHash, attacker.player_id),
+  ]);
+  const raced = resultRows<CombatEventRow>(postClaim[0])[0];
+  const latest = resultRows<Pick<SlotRow, "attack_seq" | "last_attack_action_id" | "last_attack_at_ms">>(
+    postClaim[1],
+  )[0];
+  if (latest?.attack_seq === action.attackSeq && latest.last_attack_action_id === action.actionId) {
+    return !raced || combatEventMatchesAction(raced, attacker.player_id, action)
       ? { accepted: true }
       : { accepted: false, reason: "NOT_READY" };
   }
-  const latest = await db.prepare(`
-    SELECT last_attack_at_ms FROM room_slots
-    WHERE room_id = ? AND token_hash = ? AND player_id = ? LIMIT 1
-  `).bind(MULTIPLAYER.roomId, tokenHash, attacker.player_id).first<{ last_attack_at_ms: number }>();
-  return latest && now - latest.last_attack_at_ms < MULTIPLAYER.combatCooldownMs
+  return latest?.attack_seq === action.attackSeq - 1 &&
+    now - latest.last_attack_at_ms < MULTIPLAYER.combatCooldownMs
     ? { accepted: false, reason: "COOLDOWN" }
     : { accepted: false, reason: "NOT_READY" };
 }

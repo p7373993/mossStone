@@ -18,4 +18,13 @@ ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL;--
 ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE `room_slots` ADD `last_attack_action_id` text;--> statement-breakpoint
 ALTER TABLE `room_slots` ADD `attack_seq` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
-ALTER TABLE `room_slots` ADD `hurt_seq` integer DEFAULT 0 NOT NULL;
+ALTER TABLE `room_slots` ADD `hurt_seq` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+CREATE TRIGGER `combat_events_increment_target_hurt_seq`
+AFTER INSERT ON `combat_events`
+BEGIN
+	UPDATE `room_slots`
+	SET `hurt_seq` = `hurt_seq` + 1
+	WHERE `room_id` = NEW.`room_id`
+		AND `player_id` = NEW.`target_player_id`
+		AND `lease_until_ms` > NEW.`created_at_ms`;
+END;

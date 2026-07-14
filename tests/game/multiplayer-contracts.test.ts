@@ -30,6 +30,7 @@ const action: WorldAction = {
 const combatAction = {
   actionId: VALID_UUID,
   targetPlayerId: TARGET_UUID,
+  attackSeq: 1,
 };
 
 function syncRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -125,6 +126,11 @@ test("rejects malformed and mismatched request envelopes", () => {
 
 test("rejects malformed, duplicate and excessive combat actions", () => {
   const invalidCombatActions = [
+    { actionId: VALID_UUID, targetPlayerId: TARGET_UUID },
+    { ...combatAction, attackSeq: 0 },
+    { ...combatAction, attackSeq: -1 },
+    { ...combatAction, attackSeq: 1.5 },
+    { ...combatAction, attackSeq: Number.MAX_SAFE_INTEGER + 1 },
     { ...combatAction, actionId: "not-a-uuid" },
     { ...combatAction, targetPlayerId: "not-a-player-id" },
     { ...combatAction, unknown: true },
@@ -140,7 +146,7 @@ test("rejects malformed, duplicate and excessive combat actions", () => {
   assert.equal(parseSyncRequest(syncRequest({
     combatActions: [
       combatAction,
-      { actionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", targetPlayerId: TARGET_UUID },
+      { actionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", targetPlayerId: TARGET_UUID, attackSeq: 2 },
     ],
   })).ok, false);
 });
@@ -257,17 +263,23 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
   assert.match(migrationSql, /ALTER TABLE `world_events` ADD `token_hash` text/);
   assert.match(migrationSql, /UPDATE `world_events` SET `token_hash` =\s*\(\s*SELECT `token_hash` FROM `room_slots`/);
   assert.match(migrationSql, /CREATE INDEX `world_events_room_created_at_idx` ON `world_events` \(`room_id`,`created_at_ms`\)/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `pvp_enabled` integer DEFAULT false NOT NULL/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `last_attack_action_id` text/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `attack_seq` integer DEFAULT 0 NOT NULL/);
-  assert.match(migrationSql, /ALTER TABLE `room_slots` ADD `hurt_seq` integer DEFAULT 0 NOT NULL/);
-  assert.match(migrationSql, /CREATE TABLE `combat_events`/);
-  assert.match(migrationSql, /CONSTRAINT "combat_events_damage_check" CHECK\("combat_events"\."damage" = 2\)/);
-  assert.match(migrationSql, /CREATE UNIQUE INDEX `combat_events_action_id_unique` ON `combat_events` \(`action_id`\)/);
-  assert.match(migrationSql, /CREATE INDEX `combat_events_target_revision_idx` ON `combat_events` \(`target_player_id`,`revision`\)/);
-  assert.match(migrationSql, /CREATE INDEX `combat_events_room_created_at_idx` ON `combat_events` \(`room_id`,`created_at_ms`\)/);
+  const combatMigrationSql = readFileSync(`${drizzleDirectory}/0003_combat_stance.sql`, "utf8");
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `pvp_enabled` integer DEFAULT false NOT NULL/);
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL/);
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL/);
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `last_attack_action_id` text/);
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `attack_seq` integer DEFAULT 0 NOT NULL/);
+  assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `hurt_seq` integer DEFAULT 0 NOT NULL/);
+  assert.match(combatMigrationSql, /CREATE TABLE `combat_events`/);
+  assert.match(combatMigrationSql, /CONSTRAINT "combat_events_damage_check" CHECK\("combat_events"\."damage" = 2\)/);
+  assert.match(combatMigrationSql, /CREATE UNIQUE INDEX `combat_events_action_id_unique` ON `combat_events` \(`action_id`\)/);
+  assert.match(combatMigrationSql, /CREATE INDEX `combat_events_target_revision_idx` ON `combat_events` \(`target_player_id`,`revision`\)/);
+  assert.match(combatMigrationSql, /CREATE INDEX `combat_events_room_created_at_idx` ON `combat_events` \(`room_id`,`created_at_ms`\)/);
+  assert.match(combatMigrationSql, /CREATE TRIGGER `combat_events_increment_target_hurt_seq`/);
+  assert.match(combatMigrationSql, /AFTER INSERT ON `combat_events`/);
+  assert.match(combatMigrationSql, /SET `hurt_seq` = `hurt_seq` \+ 1/);
+  assert.match(combatMigrationSql, /`player_id` = NEW\.`target_player_id`/);
+  assert.match(combatMigrationSql, /`lease_until_ms` > NEW\.`created_at_ms`/);
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }
