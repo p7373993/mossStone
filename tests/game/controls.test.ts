@@ -125,6 +125,53 @@ test("GameShell wires one external-store duel state and callback into both contr
   assert.match(touch, /onTogglePvp=\{togglePvp\}/);
 });
 
+test("GameShell keeps GameRuntime behind its dynamic import", async () => {
+  const [shell, runtime] = await Promise.all([
+    readFile(new URL("../../app/components/GameShell.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../../app/game/GameRuntime.ts", import.meta.url), "utf8"),
+  ]);
+  const importStatements = shell.match(/^import[\s\S]*?;\r?$/gm) ?? [];
+  const staticRuntimeImports = importStatements.filter((statement) => (
+    statement.includes('from "../game/GameRuntime"')
+  ));
+
+  assert.equal(staticRuntimeImports.length, 1, "GameShell must have one type-only GameRuntime import");
+  assert.ok(
+    staticRuntimeImports.every((statement) => statement.startsWith("import type ")),
+    "GameShell must not statically import GameRuntime values",
+  );
+  assert.match(
+    shell,
+    /import \{ isInteractiveKeyboardTarget \} from "\.\.\/game\/input\/keyboardTarget";/,
+  );
+  assert.match(shell, /await import\("\.\.\/game\/GameRuntime"\)/);
+  assert.match(
+    runtime,
+    /import \{ isInteractiveKeyboardTarget \} from "\.\/input\/keyboardTarget";/,
+  );
+  assert.match(runtime, /export \{ isInteractiveKeyboardTarget \};/);
+
+  for (const declaration of [
+    "INTERACTIVE_KEYBOARD_TAGS",
+    "INTERACTIVE_KEYBOARD_ROLES",
+    "INTERACTIVE_KEYBOARD_SELECTOR",
+    "KeyboardTargetLike",
+  ]) {
+    assert.doesNotMatch(runtime, new RegExp(`(?:const|type) ${declaration}\\b`));
+  }
+  assert.doesNotMatch(runtime, /function isInteractiveKeyboardTarget\b/);
+
+  const keyboardTarget = await readFile(
+    new URL("../../app/game/input/keyboardTarget.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(keyboardTarget, /const INTERACTIVE_KEYBOARD_TAGS/);
+  assert.match(keyboardTarget, /const INTERACTIVE_KEYBOARD_ROLES/);
+  assert.match(keyboardTarget, /const INTERACTIVE_KEYBOARD_SELECTOR/);
+  assert.match(keyboardTarget, /type KeyboardTargetLike/);
+  assert.match(keyboardTarget, /export function isInteractiveKeyboardTarget/);
+});
+
 test("runtime gameplay keys ignore buttons and editable controls", () => {
   for (const tagName of ["BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY"]) {
     assert.equal(isInteractiveKeyboardTarget({ tagName }), true, tagName);

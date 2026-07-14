@@ -7,13 +7,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { isInteractiveKeyboardTarget } from "../game/GameRuntime";
 import type {
   GameRuntime,
   GameRuntimeSnapshot,
   InputState,
   RuntimeSaveWarning,
 } from "../game/GameRuntime";
+import { isInteractiveKeyboardTarget } from "../game/input/keyboardTarget";
 import { MultiplayerClient } from "../game/multiplayer/MultiplayerClient";
 import { SaveStore } from "../game/persistence/SaveStore";
 import type { GameSaveV1 } from "../game/persistence/saveSchema";
