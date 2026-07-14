@@ -11,6 +11,8 @@ const DETECTION_RANGE = 18;
 const CHASE_SPEED = 2.2;
 const ROAM_SPEED = 0.55;
 const ROAM_TURN_SECONDS = 1.75;
+const ROAM_FIXED_STEP_SECONDS = 1 / 60;
+const MAX_ROAM_STEPS_PER_TICK = 360;
 const MOVEMENT_STEP = 0.25;
 const KNOCKBACK_DISTANCE = 0.6;
 const WINDUP_ENTRY_DISTANCE = 1.65;
@@ -38,6 +40,7 @@ export type CreatureSnapshot = {
 
 type Creature = CreatureSnapshot & {
   stateTimer: number;
+  roamAccumulator: number;
   roamHeading: number;
   roamTimer: number;
   roamTurn: number;
@@ -271,6 +274,25 @@ export class CreatureSystem {
   }
 
   private roam(creature: Creature, world: World, dt: number): void {
+    const maximumAccumulatedTime = ROAM_FIXED_STEP_SECONDS * MAX_ROAM_STEPS_PER_TICK;
+    creature.roamAccumulator = Math.min(
+      maximumAccumulatedTime,
+      creature.roamAccumulator + dt,
+    );
+    const stepCount = Math.min(
+      MAX_ROAM_STEPS_PER_TICK,
+      Math.floor((creature.roamAccumulator + EPSILON) / ROAM_FIXED_STEP_SECONDS),
+    );
+    for (let step = 0; step < stepCount; step += 1) {
+      this.integrateRoamStep(creature, world, ROAM_FIXED_STEP_SECONDS);
+    }
+    creature.roamAccumulator = Math.max(
+      0,
+      creature.roamAccumulator - stepCount * ROAM_FIXED_STEP_SECONDS,
+    );
+  }
+
+  private integrateRoamStep(creature: Creature, world: World, dt: number): void {
     let remaining = dt;
     while (remaining > EPSILON) {
       if (creature.roamTimer <= EPSILON) {
@@ -399,6 +421,7 @@ export class CreatureSystem {
         yaw: 0,
         animationPhase: 0,
         stateTimer: 0,
+        roamAccumulator: 0,
         roamHeading: roamHeading(this.roamSeed, this.nextId, 0),
         roamTimer: ROAM_TURN_SECONDS,
         roamTurn: 0,

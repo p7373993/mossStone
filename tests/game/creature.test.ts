@@ -211,6 +211,81 @@ test("seeded roaming keeps the same heading schedule across tick partitions", ()
   assert.equal(partitioned.state, "roam");
 });
 
+test("roaming collision resolution is stable across equal elapsed-time partitions", () => {
+  const wholeWorld = flatWorld();
+  const partitionedWorld = flatWorld();
+  const whole = new CreatureSystem(0);
+  const partitioned = new CreatureSystem(0);
+  whole.tick(1, { timeOfDay: NIGHT, player: PLAYER, world: wholeWorld });
+  partitioned.tick(1, { timeOfDay: NIGHT, player: PLAYER, world: partitionedWorld });
+  const target = whole.snapshot()[0];
+  assert.deepEqual(partitioned.snapshot()[0], target);
+  keepOnly(whole, target.id);
+  keepOnly(partitioned, target.id);
+  const obstacleX = Math.floor(target.position.x) + 1;
+  const obstacleZ = Math.floor(target.position.z);
+  addTwoBlockObstacle(wholeWorld, obstacleX, obstacleZ);
+  addTwoBlockObstacle(partitionedWorld, obstacleX, obstacleZ);
+  const farPlayer = { x: -100, y: target.position.y, z: -100 };
+
+  whole.tick(0.01, { timeOfDay: NIGHT, player: farPlayer, world: wholeWorld });
+  partitioned.tick(0.01, {
+    timeOfDay: NIGHT,
+    player: farPlayer,
+    world: partitionedWorld,
+  });
+  whole.tick(5, { timeOfDay: NIGHT, player: farPlayer, world: wholeWorld });
+  for (let step = 0; step < 50; step += 1) {
+    partitioned.tick(0.1, {
+      timeOfDay: NIGHT,
+      player: farPlayer,
+      world: partitionedWorld,
+    });
+  }
+  whole.tick(0.01, { timeOfDay: NIGHT, player: farPlayer, world: wholeWorld });
+  partitioned.tick(0.01, {
+    timeOfDay: NIGHT,
+    player: farPlayer,
+    world: partitionedWorld,
+  });
+
+  const wholeTarget = whole.snapshot().find(({ id }) => id === target.id);
+  const partitionedTarget = partitioned.snapshot().find(({ id }) => id === target.id);
+  assert.ok(wholeTarget);
+  assert.ok(partitionedTarget);
+  assert.ok(Math.abs(wholeTarget.position.x - partitionedTarget.position.x) < 1e-9);
+  assert.ok(Math.abs(wholeTarget.position.y - partitionedTarget.position.y) < 1e-9);
+  assert.ok(Math.abs(wholeTarget.position.z - partitionedTarget.position.z) < 1e-9);
+});
+
+test("extensive roaming never perturbs the deterministic replacement spawn", () => {
+  const worlds = [flatWorld(), flatWorld(), flatWorld()];
+  const systems = [new CreatureSystem(0), new CreatureSystem(0), new CreatureSystem(0)];
+  for (let index = 0; index < systems.length; index += 1) {
+    systems[index].tick(1, { timeOfDay: NIGHT, player: PLAYER, world: worlds[index] });
+  }
+  const removedId = systems[0].snapshot()[0].id;
+  assert.deepEqual(systems[1].snapshot(), systems[0].snapshot());
+  assert.deepEqual(systems[2].snapshot(), systems[0].snapshot());
+  const farPlayer = { x: -100, y: 1, z: -100 };
+
+  systems[0].tick(5, { timeOfDay: NIGHT, player: farPlayer, world: worlds[0] });
+  for (let step = 0; step < 50; step += 1) {
+    systems[1].tick(0.1, { timeOfDay: NIGHT, player: farPlayer, world: worlds[1] });
+  }
+
+  for (let index = 0; index < systems.length; index += 1) {
+    assert.equal(systems[index].attack(removedId, 6), true);
+    systems[index].tick(0, { timeOfDay: NIGHT, player: PLAYER, world: worlds[index] });
+  }
+  const replacements = systems.map((system) => system.snapshot().find(({ id }) => id === 5));
+  assert.ok(replacements[0]);
+  assert.ok(replacements[1]);
+  assert.ok(replacements[2]);
+  assert.deepEqual(replacements[1].position, replacements[0].position);
+  assert.deepEqual(replacements[2].position, replacements[0].position);
+});
+
 test("Gloam yaw points its local negative-Z front toward the player while chasing", () => {
   const world = flatWorld();
   const creatures = new CreatureSystem(295);
@@ -246,7 +321,7 @@ test("terrain-safe roaming never crosses a two-block wall", () => {
   keepOnly(creatures, target.id);
   const farPlayer = { x: -100, y: target.position.y, z: -100 };
 
-  creatures.tick(0.01, { timeOfDay: NIGHT, player: farPlayer, world });
+  creatures.tick(0.05, { timeOfDay: NIGHT, player: farPlayer, world });
   const moving = creatures.snapshot().find(({ id }) => id === target.id);
   assert.ok(moving);
   assert.notDeepEqual(moving.position, target.position);
