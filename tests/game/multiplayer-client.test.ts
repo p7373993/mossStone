@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   MultiplayerClient,
   multiplayerStatusLabel,
+  type MultiplayerAdapter,
   type MultiplayerClock,
   type MultiplayerTokenStore,
 } from "../../app/game/multiplayer/MultiplayerClient";
@@ -276,10 +277,10 @@ test("join rejects oversized and duplicate player collections", async () => {
   const malformedCollections = [
     Array.from({ length: 11 }, (_, index) => ({
       ...base,
-      id: `player-${index}`,
+      id: `00000000-0000-4000-8000-${String(index + 100).padStart(12, "0")}`,
       slot: (index % 10) + 1,
     })),
-    [base, { ...base, id: "other-player" }],
+    [base, { ...base, id: OTHER_TARGET_ID }],
     [base, { ...base, slot: 2 }],
   ];
 
@@ -300,10 +301,10 @@ test("sync rejects oversized and duplicate player collections", async () => {
   const malformedCollections = [
     Array.from({ length: 11 }, (_, index) => ({
       ...base,
-      id: `player-${index}`,
+      id: `00000000-0000-4000-8000-${String(index + 100).padStart(12, "0")}`,
       slot: (index % 10) + 1,
     })),
-    [base, { ...base, id: "other-player" }],
+    [base, { ...base, id: OTHER_TARGET_ID }],
     [base, { ...base, slot: 2 }],
   ];
 
@@ -820,19 +821,23 @@ test("completed action results received while detached replay until a new adapte
   const client = new MultiplayerClient({
     clock,
     tokenStore: new FakeTokenStore(),
-    fetch: async () => jsonResponse(requests++ === 0
-      ? joinResponse()
-      : syncResponse({
-          acceptedActionIds: [accepted.actionId],
-          rejectedActions: [{
-            actionId: rejected.actionId,
-            x: rejected.x,
-            y: rejected.y,
-            z: rejected.z,
-            block: 2,
-            reason: "BLOCK_MISMATCH",
-          }],
-        })),
+    fetch: async () => {
+      const request = requests++;
+      if (request === 0) return jsonResponse(joinResponse());
+      if (request === 1) {
+        return jsonResponse(syncResponse({ acceptedActionIds: [accepted.actionId] }));
+      }
+      return jsonResponse(syncResponse({
+        rejectedActions: [{
+          actionId: rejected.actionId,
+          x: rejected.x,
+          y: rejected.y,
+          z: rejected.z,
+          block: 2,
+          reason: "BLOCK_MISMATCH",
+        }],
+      }));
+    },
   });
   const detached = {
     getPose: () => ({ x: 1, y: 2, z: 3, yaw: 0, pitch: 0 }),
@@ -844,6 +849,7 @@ test("completed action results received while detached replay until a new adapte
   client.enqueueAction(rejected);
   client.detach(detached);
 
+  await clock.runNext();
   await clock.runNext();
 
   const replayed: SyncResponse[] = [];
@@ -995,7 +1001,7 @@ test("an adapter stop during sync prevents late publication and scheduling", asy
   let requests = 0;
   const secondPlayer = {
     ...joinResponse().players[0],
-    id: "second-player",
+    id: TARGET_ID,
     slot: 2,
   };
   const client = new MultiplayerClient({
@@ -1206,16 +1212,16 @@ test("a failed sync and rejoin preserve the exact pending combat action and newe
   assert.notEqual(client.enqueueCombatAction(TARGET_ID), null);
 });
 
-test("accepted and rejected combat results clear only after successful adapter delivery", async () => {
+test("adapter failures cache accepted and rejected combat results without resubmitting", async () => {
   for (const outcome of ["accepted", "rejected"] as const) {
     const clock = new FakeClock();
     const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
     let actionId: string | null = null;
-    let adapterShouldThrow = true;
     const selfAttackSeq = outcome === "accepted" ? 1 : 0;
     const initialPlayers = [joinResponse().players[0]!, targetPlayer()];
     const resolvedPlayers = [{ ...initialPlayers[0]!, attackSeq: selfAttackSeq }, initialPlayers[1]!];
     let joins = 0;
+    let syncs = 0;
     const client = new MultiplayerClient({
       clock,
       tokenStore: new FakeTokenStore(),
@@ -1225,6 +1231,18 @@ test("accepted and rejected combat results clear only after successful adapter d
           joins += 1;
           return jsonResponse(joinResponse({ players: joins === 1 ? initialPlayers : resolvedPlayers }));
         }
+        syncs += 1;
+        const body = JSON.parse(String(init?.body)) as { combatActions?: unknown[] };
+        if (syncs > 1 && body.combatActions !== undefined) {
+          return jsonResponse(syncResponse({
+            players: resolvedPlayers,
+            acceptedCombatActionIds: outcome === "rejected" && actionId ? [actionId] : [],
+            rejectedCombatActions: outcome === "accepted" && actionId
+              ? [{ actionId, reason: "COOLDOWN" }]
+              : [],
+          }));
+        }
+        if (syncs > 1) return jsonResponse(syncResponse({ players: resolvedPlayers }));
         return jsonResponse(syncResponse({
           players: resolvedPlayers,
           acceptedCombatActionIds: outcome === "accepted" && actionId ? [actionId] : [],
@@ -1235,31 +1253,181 @@ test("accepted and rejected combat results clear only after successful adapter d
       },
     });
     await client.join();
-    client.start({
+    const throwingAdapter: MultiplayerAdapter = {
       getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
       applySync: (response) => {
         const hasResolution = response.acceptedCombatActionIds.length > 0 ||
           response.rejectedCombatActions.length > 0;
-        if (hasResolution && adapterShouldThrow) {
-          adapterShouldThrow = false;
-          throw new Error("combat feedback failed");
-        }
+        if (hasResolution) throw new Error("combat feedback failed");
         return applied();
       },
-    });
+    };
+    client.start(throwingAdapter);
     client.setPvpEnabled(true);
     actionId = client.enqueueCombatAction(TARGET_ID);
     assert.ok(actionId, outcome);
 
     await clock.runNext();
-    const firstBody = JSON.parse(String(requests[1]?.init?.body)) as { combatActions: unknown };
     assert.equal(client.getSnapshot().status.state, "reconnecting", outcome);
+    client.detach(throwingAdapter);
     await clock.runNext();
     await clock.runNext();
 
-    const retryBody = JSON.parse(String(requests[3]?.init?.body)) as { combatActions: unknown };
-    assert.deepEqual(retryBody.combatActions, firstBody.combatActions, outcome);
+    const secondSyncBody = JSON.parse(String(requests[3]?.init?.body)) as { combatActions?: unknown };
+    assert.equal(secondSyncBody.combatActions, undefined, outcome);
+    const replayed: Array<{ accepted: string[]; rejected: string[] }> = [];
+    client.start({
+      getPose: throwingAdapter.getPose,
+      applySync: (response) => {
+        replayed.push({
+          accepted: response.acceptedCombatActionIds,
+          rejected: response.rejectedCombatActions.map(({ actionId: id }) => id),
+        });
+        return applied();
+      },
+    });
+    assert.deepEqual(replayed.at(-1), outcome === "accepted"
+      ? { accepted: [actionId], rejected: [] }
+      : { accepted: [], rejected: [actionId] }, outcome);
     assert.notEqual(client.enqueueCombatAction(TARGET_ID), null, outcome);
+  }
+});
+
+test("a detached adapter replays the first rejection without a delayed accepted hit", async () => {
+  const clock = new FakeClock();
+  const players = [joinResponse().players[0]!, targetPlayer()];
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let actionId: string | null = null;
+  let syncs = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") return jsonResponse(joinResponse({ players }));
+      syncs += 1;
+      const body = JSON.parse(String(init?.body)) as { combatActions?: unknown[] };
+      return jsonResponse(syncResponse({
+        players,
+        acceptedCombatActionIds: syncs > 1 && body.combatActions !== undefined && actionId ? [actionId] : [],
+        rejectedCombatActions: syncs === 1 && actionId
+          ? [{ actionId, reason: "NOT_AIMED" }]
+          : [],
+      }));
+    },
+  });
+  await client.join();
+  const detached: MultiplayerAdapter = {
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  };
+  client.start(detached);
+  client.setPvpEnabled(true);
+  actionId = client.enqueueCombatAction(TARGET_ID);
+  assert.ok(actionId);
+  client.detach(detached);
+
+  await clock.runNext();
+  await clock.runNext();
+
+  const secondBody = JSON.parse(String(requests[2]?.init?.body)) as { combatActions?: unknown };
+  assert.equal(secondBody.combatActions, undefined);
+  const replayed: SyncResponse[] = [];
+  client.start({
+    getPose: detached.getPose,
+    applySync: (response) => {
+      replayed.push(response);
+      return applied();
+    },
+  });
+  assert.deepEqual(replayed.at(-1)?.acceptedCombatActionIds, []);
+  assert.deepEqual(replayed.at(-1)?.rejectedCombatActions, [{ actionId, reason: "NOT_AIMED" }]);
+  assert.notEqual(client.enqueueCombatAction(TARGET_ID), null);
+});
+
+test("world resolutions are validated against only the actions submitted by that flight", async () => {
+  const actionA: WorldAction = {
+    actionId: "00000000-0000-4000-8000-000000000211",
+    kind: "break",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 1,
+    block: 0,
+  };
+  const actionB: WorldAction = {
+    ...actionA,
+    actionId: "00000000-0000-4000-8000-000000000212",
+    x: 6,
+  };
+  const rejectedA = {
+    actionId: actionA.actionId,
+    x: actionA.x,
+    y: actionA.y,
+    z: actionA.z,
+    block: 2 as const,
+    reason: "BLOCK_MISMATCH" as const,
+  };
+  const rejectedB = {
+    ...rejectedA,
+    actionId: actionB.actionId,
+    x: actionB.x,
+  };
+  const malicious = [
+    {
+      name: "unsubmitted accepted B",
+      response: syncResponse({ acceptedActionIds: [actionB.actionId] }),
+    },
+    {
+      name: "accepted A plus unsubmitted rejected B",
+      response: syncResponse({ acceptedActionIds: [actionA.actionId], rejectedActions: [rejectedB] }),
+    },
+    {
+      name: "rejected A at B coordinates",
+      response: syncResponse({ rejectedActions: [{ ...rejectedA, x: actionB.x }] }),
+    },
+    {
+      name: "duplicate rejected A",
+      response: syncResponse({ rejectedActions: [rejectedA, rejectedA] }),
+    },
+  ];
+
+  for (const candidate of malicious) {
+    const clock = new FakeClock();
+    const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+    let syncs = 0;
+    const client = new MultiplayerClient({
+      clock,
+      tokenStore: new FakeTokenStore(),
+      fetch: async (input, init) => {
+        requests.push({ input, init });
+        if (input === "/api/multiplayer/join") return jsonResponse(joinResponse());
+        syncs += 1;
+        return jsonResponse(syncs === 1 ? candidate.response : syncResponse());
+      },
+    });
+    const delivered: string[] = [];
+    await client.join();
+    client.start({
+      getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+      applySync: (response) => {
+        delivered.push(
+          ...response.acceptedActionIds,
+          ...response.rejectedActions.map(({ actionId }) => actionId),
+        );
+        return applied([...response.acceptedActionIds, ...response.rejectedActions.map(({ actionId }) => actionId)]);
+      },
+    });
+    client.enqueueAction(actionA);
+
+    await clock.runNext();
+    assert.equal(client.getSnapshot().status.state, "reconnecting", candidate.name);
+    assert.deepEqual(delivered, [], candidate.name);
+    await clock.runNext();
+    await clock.runNext();
+
+    const retry = JSON.parse(String(requests[3]?.init?.body)) as { actions?: unknown };
+    assert.deepEqual(retry.actions, [actionA], candidate.name);
   }
 });
 
@@ -1308,6 +1476,79 @@ test("combat ack advances only after adapter success and stale revisions are not
   assert.equal(thirdBody.combatAckRevision, 5);
 });
 
+test("partial combat acknowledgement redelivers only the unapplied suffix", async () => {
+  const clock = new FakeClock();
+  const eventFour = combatEvent({ revision: 4, actionId: "00000000-0000-4000-8000-000000000114" });
+  const eventFive = combatEvent({ revision: 5, actionId: "00000000-0000-4000-8000-000000000115" });
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let syncs = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") return jsonResponse(joinResponse());
+      syncs += 1;
+      return jsonResponse(syncs <= 2
+        ? syncResponse({ combatEvents: [eventFour, eventFive] })
+        : syncResponse());
+    },
+  });
+  const delivered: number[][] = [];
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.combatEvents.length === 0) return applied([], delivered.length === 0 ? 0 : 5);
+      delivered.push(response.combatEvents.map(({ revision }) => revision));
+      return applied([], response.combatEvents[0]!.revision === 4 && delivered.length === 1 ? 4 : 5);
+    },
+  });
+
+  await clock.runNext();
+  await clock.runNext();
+
+  const secondBody = JSON.parse(String(requests[2]?.init?.body)) as { combatAckRevision: number };
+  assert.equal(secondBody.combatAckRevision, 4);
+  assert.deepEqual(delivered, [[4, 5], [5]]);
+});
+
+test("invalid adapter combat revisions never advance acknowledgement", async () => {
+  const incoming = combatEvent({ revision: 4, actionId: "00000000-0000-4000-8000-000000000124" });
+  for (const invalidRevision of [-1, 0.5, 5]) {
+    const clock = new FakeClock();
+    const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+    let syncs = 0;
+    const client = new MultiplayerClient({
+      clock,
+      tokenStore: new FakeTokenStore(),
+      fetch: async (input, init) => {
+        requests.push({ input, init });
+        if (input === "/api/multiplayer/join") return jsonResponse(joinResponse());
+        syncs += 1;
+        return jsonResponse(syncs === 1 ? syncResponse({ combatEvents: [incoming] }) : syncResponse());
+      },
+    });
+    const adapter: MultiplayerAdapter = {
+      getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+      applySync: (response) => response.combatEvents.length > 0
+        ? applied([], invalidRevision)
+        : applied(),
+    };
+    await client.join();
+    client.start(adapter);
+
+    await clock.runNext();
+    assert.equal(client.getSnapshot().status.state, "reconnecting", String(invalidRevision));
+    client.detach(adapter);
+    await clock.runNext();
+    await clock.runNext();
+
+    const retryBody = JSON.parse(String(requests[3]?.init?.body)) as { combatAckRevision: number };
+    assert.equal(retryBody.combatAckRevision, 0, String(invalidRevision));
+  }
+});
+
 test("an adapter throw leaves combat ack unadvanced for the retry after rejoin", async () => {
   const clock = new FakeClock();
   const incoming = combatEvent({ revision: 9, actionId: "00000000-0000-4000-8000-000000000109" });
@@ -1354,6 +1595,8 @@ test("protocol 2 join parsing rejects unknown nested and top-level keys", async 
     { ...valid, room: { ...valid.room, unexpected: true } },
     { ...valid, self: { ...valid.self, unexpected: true } },
     { ...valid, players: [{ ...valid.players[0]!, unexpected: true }] },
+    { ...valid, self: { ...valid.self, id: "not-a-uuid" } },
+    { ...valid, players: [{ ...valid.players[0]!, id: "not-a-uuid" }] },
   ];
 
   for (const response of malformed) {
@@ -1389,8 +1632,16 @@ test("strict combat response parsing rejects malformed metadata before snapshot 
       response: { ...base, players: [{ ...base.players[0]!, pvpEnabled: "true" }] },
     },
     {
+      name: "player id",
+      response: { ...base, players: [{ ...base.players[0]!, id: "not-a-uuid" }] },
+    },
+    {
       name: "event key",
       response: { ...base, combatEvents: [{ ...firstEvent, unexpected: true }] },
+    },
+    {
+      name: "attacker id",
+      response: { ...base, combatEvents: [{ ...firstEvent, attackerPlayerId: "not-a-uuid" }] },
     },
     {
       name: "event order",

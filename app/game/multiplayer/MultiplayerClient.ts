@@ -64,9 +64,14 @@ export type MultiplayerClientDependencies = {
 type RequestFlight = {
   generation: number;
   submittedActionIds: string[];
+  submittedActions: WorldAction[];
   submittedCombatActionId: string | null;
   promise: Promise<void>;
 };
+
+type CachedCombatResolution =
+  | { actionId: string; accepted: true }
+  | { actionId: string; accepted: false; rejected: RejectedCombatAction };
 
 type TimerReservation = {
   handle: unknown;
@@ -198,8 +203,7 @@ function parseRemotePlayer(value: unknown): RemotePlayer {
   if (
     !isRecord(value) ||
     !hasOnlyKeys(value, REMOTE_PLAYER_KEYS) ||
-    typeof value.id !== "string" ||
-    value.id.length === 0
+    !uuid(value.id)
   ) {
     throw new TypeError("Invalid remote player");
   }
@@ -303,8 +307,7 @@ function parseCombatEvent(value: unknown): CombatEvent {
     !Number.isSafeInteger(value.revision) ||
     (value.revision as number) <= 0 ||
     !uuid(value.actionId) ||
-    typeof value.attackerPlayerId !== "string" ||
-    value.attackerPlayerId.length === 0 ||
+    !uuid(value.attackerPlayerId) ||
     value.damage !== MULTIPLAYER.combatDamage ||
     !finiteNumber(value.createdAtMs)
   ) {
@@ -381,8 +384,7 @@ function parseJoinResponse(value: unknown): JoinResponse {
   if (
     !isRecord(value.self) ||
     !hasOnlyKeys(value.self, SELF_KEYS) ||
-    typeof value.self.id !== "string" ||
-    value.self.id.length === 0 ||
+    !uuid(value.self.id) ||
     !Number.isInteger(value.self.slot) ||
     (value.self.slot as number) < 1 ||
     (value.self.slot as number) > MULTIPLAYER.maxPlayers ||
@@ -444,7 +446,11 @@ function parseSyncResponse(value: unknown): SyncResponse {
   }
   const acceptedActionIds = parseUniqueActionIds(value.acceptedActionIds, "accepted action IDs");
   const rejectedActions = value.rejectedActions.map(parseRejectedAction);
-  const rejectedWorldIds = new Set(rejectedActions.map(({ actionId }) => actionId));
+  const rejectedWorldIds = new Set<string>();
+  for (const rejected of rejectedActions) {
+    if (rejectedWorldIds.has(rejected.actionId)) throw new TypeError("Duplicate rejected action ID");
+    rejectedWorldIds.add(rejected.actionId);
+  }
   if (acceptedActionIds.some((actionId) => rejectedWorldIds.has(actionId))) {
     throw new TypeError("Conflicting world action resolution");
   }
@@ -536,6 +542,7 @@ export class MultiplayerClient {
   private serverTimeOffsetMs: number | null = null;
   private desiredPvpEnabled = false;
   private pendingCombatAction: CombatAction | null = null;
+  private cachedCombatResolution: CachedCombatResolution | null = null;
   private combatAckRevision = 0;
   private immediateSyncRequested = false;
   private sequence = 0;
@@ -601,6 +608,7 @@ export class MultiplayerClient {
     this.inFlightActions.clear();
     this.abandonedActions.clear();
     this.pendingCombatAction = null;
+    this.cachedCombatResolution = null;
     this.immediateSyncRequested = false;
     this.requestFlight = null;
     this.clearTimer();
@@ -717,6 +725,7 @@ export class MultiplayerClient {
     const flight: RequestFlight = {
       generation,
       submittedActionIds: [],
+      submittedActions: [],
       submittedCombatActionId: null,
       promise: Promise.resolve(),
     };
@@ -805,6 +814,7 @@ export class MultiplayerClient {
     const flight: RequestFlight = {
       generation,
       submittedActionIds: [],
+      submittedActions: [],
       submittedCombatActionId: null,
       promise: Promise.resolve(),
     };
@@ -823,9 +833,10 @@ export class MultiplayerClient {
       const queuedActions = this.actions.slice(0, MULTIPLAYER.maxActions).map(sanitizeAction);
       for (const action of queuedActions) {
         flight.submittedActionIds.push(action.actionId);
+        flight.submittedActions.push(action);
         this.inFlightActions.set(action.actionId, flight);
       }
-      const combatAction = this.pendingCombatAction === null
+      const combatAction = this.pendingCombatAction === null || this.cachedCombatResolution !== null
         ? null
         : sanitizeCombatAction(this.pendingCombatAction);
       flight.submittedCombatActionId = combatAction?.actionId ?? null;
@@ -851,13 +862,14 @@ export class MultiplayerClient {
       if (!response.ok) throw new Error(`Sync failed with ${response.status}`);
       const synced = parseSyncResponse(await response.json());
       if (!this.isCurrent(generation)) return;
+      this.validateWorldActionResolution(synced, flight);
       this.validateCombatActionResolution(synced, flight);
 
+      this.recordCombatActionResolution(synced, flight);
       this.recordActionResolutions(synced, flight);
       this.removeCompletedActions(synced);
       if (this.adapter) {
         this.applySync(this.adapter, synced);
-        this.removeCompletedCombatAction(synced, flight);
       }
       if (!this.isCurrent(generation)) return;
       this.mergeEdits(synced.edits);
@@ -919,11 +931,18 @@ export class MultiplayerClient {
   }
 
   private applySync(adapter: MultiplayerAdapter, response: SyncResponse): void {
+    const cachedCombatResolution = this.cachedCombatResolution;
     const delivered: SyncResponse = {
       ...response,
       acceptedActionIds: this.pendingAcceptedActionIds(),
       rejectedActions: this.pendingRejectedActions(),
       combatEvents: response.combatEvents.filter(({ revision }) => revision > this.combatAckRevision),
+      acceptedCombatActionIds: cachedCombatResolution?.accepted
+        ? [cachedCombatResolution.actionId]
+        : [],
+      rejectedCombatActions: cachedCombatResolution && !cachedCombatResolution.accepted
+        ? [cachedCombatResolution.rejected]
+        : [],
     };
     const result = adapter.applySync(delivered);
     if (!isRecord(result) || !Array.isArray(result.handledWorldActionIds)) {
@@ -942,6 +961,12 @@ export class MultiplayerClient {
       this.rejectedActions.delete(actionId);
     }
     this.combatAckRevision = Math.max(this.combatAckRevision, result.combatRevision);
+    if (cachedCombatResolution && this.cachedCombatResolution === cachedCombatResolution) {
+      if (this.pendingCombatAction?.actionId === cachedCombatResolution.actionId) {
+        this.pendingCombatAction = null;
+      }
+      this.cachedCombatResolution = null;
+    }
   }
 
   private recordActionResolutions(response: SyncResponse, flight: RequestFlight): void {
@@ -974,12 +999,41 @@ export class MultiplayerClient {
     this.actions.push(...pending);
   }
 
-  private removeCompletedCombatAction(response: SyncResponse, flight: RequestFlight): void {
+  private recordCombatActionResolution(response: SyncResponse, flight: RequestFlight): void {
     const submittedActionId = flight.submittedCombatActionId;
-    if (!submittedActionId || this.pendingCombatAction?.actionId !== submittedActionId) return;
-    const completed = response.acceptedCombatActionIds.includes(submittedActionId) ||
-      response.rejectedCombatActions.some(({ actionId }) => actionId === submittedActionId);
-    if (completed) this.pendingCombatAction = null;
+    if (
+      !submittedActionId ||
+      this.pendingCombatAction?.actionId !== submittedActionId ||
+      this.cachedCombatResolution !== null
+    ) {
+      return;
+    }
+    if (response.acceptedCombatActionIds.includes(submittedActionId)) {
+      this.cachedCombatResolution = { actionId: submittedActionId, accepted: true };
+      return;
+    }
+    const rejected = response.rejectedCombatActions.find(({ actionId }) => actionId === submittedActionId);
+    if (rejected) {
+      this.cachedCombatResolution = { actionId: submittedActionId, accepted: false, rejected };
+    }
+  }
+
+  private validateWorldActionResolution(response: SyncResponse, flight: RequestFlight): void {
+    const submittedById = new Map(flight.submittedActions.map((action) => [action.actionId, action]));
+    for (const actionId of response.acceptedActionIds) {
+      if (!submittedById.has(actionId)) throw new TypeError("Invalid accepted world action");
+    }
+    for (const rejected of response.rejectedActions) {
+      const submitted = submittedById.get(rejected.actionId);
+      if (
+        !submitted ||
+        rejected.x !== submitted.x ||
+        rejected.y !== submitted.y ||
+        rejected.z !== submitted.z
+      ) {
+        throw new TypeError("Invalid rejected world action");
+      }
+    }
   }
 
   private validateCombatActionResolution(response: SyncResponse, flight: RequestFlight): void {
