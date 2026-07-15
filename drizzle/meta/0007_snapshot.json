@@ -294,6 +294,27 @@
           "notNull": false,
           "autoincrement": false
         },
+        "last_self_damage_life_seq": {
+          "name": "last_self_damage_life_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "last_self_damage_amount": {
+          "name": "last_self_damage_amount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "last_self_damage_cause": {
+          "name": "last_self_damage_cause",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "last_respawn_action_id": {
           "name": "last_respawn_action_id",
           "type": "text",
@@ -656,6 +677,13 @@
         "token_hash": {
           "name": "token_hash",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "life_seq": {
+          "name": "life_seq",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false

@@ -16,6 +16,9 @@ CREATE TABLE `__new_room_slots` (
 	`death_cause` text,
 	`self_damage_seq` integer DEFAULT 0 NOT NULL,
 	`last_self_damage_action_id` text,
+	`last_self_damage_life_seq` integer,
+	`last_self_damage_amount` integer,
+	`last_self_damage_cause` text,
 	`last_respawn_action_id` text,
 	`ack_revision` integer DEFAULT 0 NOT NULL,
 	`pvp_enabled` integer DEFAULT false NOT NULL,
@@ -53,7 +56,8 @@ CREATE TABLE `__new_room_slots` (
 INSERT INTO `__new_room_slots` (
 	`room_id`, `slot`, `player_id`, `token_hash`, `color`, `x`, `y`, `z`, `yaw`, `pitch`,
 	`state_seq`, `health`, `life_seq`, `death_cause`, `self_damage_seq`,
-	`last_self_damage_action_id`, `last_respawn_action_id`, `ack_revision`, `pvp_enabled`,
+	`last_self_damage_action_id`, `last_self_damage_life_seq`, `last_self_damage_amount`,
+	`last_self_damage_cause`, `last_respawn_action_id`, `ack_revision`, `pvp_enabled`,
 	`combat_ack_revision`, `combat_delivered_revision`, `combat_pose_trusted`,
 	`combat_vertical_velocity`, `combat_pose_updated_at_ms`, `last_attack_at_ms`,
 	`last_attack_action_id`, `last_attack_target_player_id`, `last_attack_target_life_seq`,
@@ -61,7 +65,7 @@ INSERT INTO `__new_room_slots` (
 )
 SELECT
 	`room_id`, `slot`, `player_id`, `token_hash`, `color`, `x`, `y`, `z`, `yaw`, `pitch`,
-	`state_seq`, 10, 0, NULL, 0, NULL, NULL, `ack_revision`, false,
+	`state_seq`, 10, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, `ack_revision`, false,
 	`combat_ack_revision`, `combat_delivered_revision`, false,
 	`combat_vertical_velocity`, `combat_pose_updated_at_ms`, `last_attack_at_ms`,
 	`last_attack_action_id`, NULL, NULL, `attack_seq`, `hurt_seq`, `lease_until_ms`, `updated_at_ms`
@@ -69,6 +73,7 @@ FROM `room_slots`;--> statement-breakpoint
 DROP TABLE `room_slots`;--> statement-breakpoint
 ALTER TABLE `__new_room_slots` RENAME TO `room_slots`;--> statement-breakpoint
 CREATE UNIQUE INDEX `room_slots_token_hash_unique` ON `room_slots` (`token_hash`);--> statement-breakpoint
+ALTER TABLE `world_events` ADD `life_seq` integer;--> statement-breakpoint
 ALTER TABLE `combat_events` ADD `attack_seq` integer DEFAULT 0 NOT NULL
 	CONSTRAINT "combat_events_attack_seq_check" CHECK(`attack_seq` >= 0);--> statement-breakpoint
 ALTER TABLE `combat_events` ADD `attacker_life_seq` integer DEFAULT 0 NOT NULL

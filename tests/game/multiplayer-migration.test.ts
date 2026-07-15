@@ -136,7 +136,8 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
       last_attack_at_ms, last_attack_action_id, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms, pvp_enabled, combat_pose_trusted,
       health, life_seq, death_cause, self_damage_seq,
-      last_self_damage_action_id, last_respawn_action_id,
+      last_self_damage_action_id, last_self_damage_life_seq,
+      last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
       last_attack_target_player_id, last_attack_target_life_seq
     FROM room_slots WHERE room_id = 'main' AND slot = 1
   `).first<Record<string, unknown>>();
@@ -166,6 +167,9 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
     death_cause: null,
     self_damage_seq: 0,
     last_self_damage_action_id: null,
+    last_self_damage_life_seq: null,
+    last_self_damage_amount: null,
+    last_self_damage_cause: null,
     last_respawn_action_id: null,
     last_attack_target_player_id: null,
     last_attack_target_life_seq: null,
@@ -215,8 +219,8 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
   });
 
   assert.deepEqual(await db.prepare(`
-    SELECT action_id, token_hash FROM world_events WHERE action_id = 'legacy-world-action'
-  `).first(), { action_id: "legacy-world-action", token_hash: "active-token" });
+    SELECT action_id, token_hash, life_seq FROM world_events WHERE action_id = 'legacy-world-action'
+  `).first(), { action_id: "legacy-world-action", token_hash: "active-token", life_seq: null });
   assert.deepEqual(await db.prepare(`
     SELECT revision, block, updated_by FROM world_blocks
     WHERE room_id = 'main' AND x = 4 AND y = 5 AND z = 6
@@ -267,7 +271,8 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
 
   assert.deepEqual(await db.prepare(`
     SELECT health, life_seq, death_cause, self_damage_seq,
-      last_self_damage_action_id, last_respawn_action_id,
+      last_self_damage_action_id, last_self_damage_life_seq,
+      last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
       last_attack_target_player_id, last_attack_target_life_seq,
       pvp_enabled, combat_pose_trusted
     FROM room_slots WHERE room_id = 'main' AND slot = 10
@@ -277,6 +282,9 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
     death_cause: null,
     self_damage_seq: 0,
     last_self_damage_action_id: null,
+    last_self_damage_life_seq: null,
+    last_self_damage_amount: null,
+    last_self_damage_cause: null,
     last_respawn_action_id: null,
     last_attack_target_player_id: null,
     last_attack_target_life_seq: null,

@@ -60,6 +60,9 @@ type SlotRow = {
   death_cause: "fall" | "void" | "exhaustion" | "danger" | "pvp" | null;
   self_damage_seq: number;
   last_self_damage_action_id: string | null;
+  last_self_damage_life_seq: number | null;
+  last_self_damage_amount: number | null;
+  last_self_damage_cause: "fall" | "void" | "exhaustion" | "danger" | null;
   last_respawn_action_id: string | null;
   ack_revision: number;
   pvp_enabled: number;
@@ -90,6 +93,7 @@ type EventRow = {
   action_id: string;
   player_id: string;
   token_hash: string | null;
+  life_seq: number | null;
   x: number;
   y: number;
   z: number;
@@ -136,6 +140,12 @@ SET
   self_damage_seq = CASE WHEN token_hash = ?1 THEN self_damage_seq ELSE 0 END,
   last_self_damage_action_id = CASE
     WHEN token_hash = ?1 THEN last_self_damage_action_id ELSE NULL END,
+  last_self_damage_life_seq = CASE
+    WHEN token_hash = ?1 THEN last_self_damage_life_seq ELSE NULL END,
+  last_self_damage_amount = CASE
+    WHEN token_hash = ?1 THEN last_self_damage_amount ELSE NULL END,
+  last_self_damage_cause = CASE
+    WHEN token_hash = ?1 THEN last_self_damage_cause ELSE NULL END,
   last_respawn_action_id = CASE WHEN token_hash = ?1 THEN last_respawn_action_id ELSE NULL END,
   ack_revision = CASE WHEN token_hash = ?1 THEN ack_revision ELSE 0 END,
   pvp_enabled = 0,
@@ -165,7 +175,8 @@ WHERE room_id = ?3
   )
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   health, life_seq, death_cause, self_damage_seq,
-  last_self_damage_action_id, last_respawn_action_id, ack_revision,
+  last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+  last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -229,7 +240,8 @@ WHERE room_id = ?10
   AND lease_until_ms > ?12
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   health, life_seq, death_cause, self_damage_seq,
-  last_self_damage_action_id, last_respawn_action_id, ack_revision,
+  last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+  last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -267,55 +279,78 @@ WHERE attacker.room_id = ?3
   AND target.combat_pose_trusted = 1
   AND target.x = ?18 AND target.y = ?19 AND target.z = ?20
   AND target.state_seq = ?21
+  AND COALESCE((SELECT MAX(revision) FROM world_blocks WHERE room_id = ?3), 0) = ?22
   AND NOT EXISTS (SELECT 1 FROM combat_events WHERE action_id = ?2)
 ON CONFLICT(action_id) DO NOTHING
 RETURNING revision, action_id, attacker_player_id, target_player_id, damage, created_at_ms,
   attack_seq, attacker_life_seq, target_life_seq, health_before, health_after
 `;
 
+const SELF_DAMAGE_RECEIPT_MATCH_SQL = `
+  last_self_damage_action_id = ?9
+  AND self_damage_seq = ?11
+  AND last_self_damage_life_seq = ?10
+  AND last_self_damage_amount = ?12
+  AND last_self_damage_cause = ?13
+`;
+
 const APPLY_SELF_DAMAGE_SQL = `
 UPDATE room_slots
 SET
   health = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN health
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN health
     ELSE MAX(0, health - ?12)
   END,
   life_seq = life_seq + CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN 0
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN 0
     WHEN health <= ?12 THEN 1
     ELSE 0
   END,
   death_cause = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN death_cause
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN death_cause
     WHEN health <= ?12 THEN ?13
     ELSE NULL
   END,
   self_damage_seq = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN self_damage_seq
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN self_damage_seq
     ELSE ?11
   END,
   last_self_damage_action_id = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11
-      THEN last_self_damage_action_id
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN last_self_damage_action_id
     ELSE ?9
   END,
-  state_seq = MAX(state_seq, ?6),
+  last_self_damage_life_seq = CASE
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN last_self_damage_life_seq
+    ELSE ?10
+  END,
+  last_self_damage_amount = CASE
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN last_self_damage_amount
+    ELSE ?12
+  END,
+  last_self_damage_cause = CASE
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN last_self_damage_cause
+    ELSE ?13
+  END,
+  state_seq = CASE
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN state_seq
+    ELSE MAX(state_seq, ?6)
+  END,
   ack_revision = MAX(ack_revision, MIN(?7, COALESCE((
     SELECT MAX(revision) FROM world_blocks WHERE room_id = ?1
   ), 0))),
   combat_ack_revision = MAX(combat_ack_revision, MIN(?8, combat_delivered_revision)),
   pvp_enabled = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN pvp_enabled
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN pvp_enabled
     WHEN health <= ?12 THEN 0
     ELSE pvp_enabled
   END,
   combat_pose_trusted = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN combat_pose_trusted
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN combat_pose_trusted
     WHEN health <= ?12 THEN 0
     ELSE combat_pose_trusted
   END,
   combat_vertical_velocity = CASE
-    WHEN last_self_damage_action_id = ?9 AND self_damage_seq = ?11 THEN combat_vertical_velocity
+    WHEN (${SELF_DAMAGE_RECEIPT_MATCH_SQL}) THEN combat_vertical_velocity
     WHEN health <= ?12 THEN 0
     ELSE combat_vertical_velocity
   END,
@@ -326,8 +361,7 @@ WHERE room_id = ?1
   AND lease_until_ms > ?3
   AND (
     (
-      last_self_damage_action_id = ?9
-      AND self_damage_seq = ?11
+      (${SELF_DAMAGE_RECEIPT_MATCH_SQL})
       AND (
         (life_seq = ?10 AND health > 0)
         OR (life_seq = ?10 + 1 AND health = 0)
@@ -342,7 +376,8 @@ WHERE room_id = ?1
   )
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   health, life_seq, death_cause, self_damage_seq,
-  last_self_damage_action_id, last_respawn_action_id, ack_revision,
+  last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+  last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -382,7 +417,8 @@ WHERE room_id = ?1
   )
 RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   health, life_seq, death_cause, self_damage_seq,
-  last_self_damage_action_id, last_respawn_action_id, ack_revision,
+  last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+  last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
   last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -392,9 +428,10 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
 
 const INSERT_EVENT_SQL = `
 INSERT INTO world_events (
-  action_id, room_id, player_id, token_hash, x, y, z, previous_block, block, created_at_ms
+  action_id, room_id, player_id, token_hash, life_seq,
+  x, y, z, previous_block, block, created_at_ms
 )
-SELECT ?1, ?2, slot.player_id, ?9, ?3, ?4, ?5, ?6, ?7, ?8
+SELECT ?1, ?2, slot.player_id, ?9, ?13, ?3, ?4, ?5, ?6, ?7, ?8
 FROM room_slots AS slot
 WHERE slot.room_id = ?2
   AND slot.token_hash = ?9
@@ -429,11 +466,13 @@ SELECT event.room_id, event.x, event.y, event.z, event.block, event.revision, ev
 FROM world_events AS event
 WHERE event.action_id = ?1
   AND event.token_hash = ?2
+  AND event.life_seq = ?4
   AND EXISTS (
     SELECT 1
     FROM room_slots AS slot
     WHERE slot.room_id = event.room_id
       AND slot.token_hash = ?2
+      AND slot.player_id = event.player_id
       AND slot.lease_until_ms >= ?3
       AND slot.health > 0
       AND slot.life_seq = ?4
@@ -508,7 +547,8 @@ function activePlayersStatement(db: D1Database, now: number): D1PreparedStatemen
   return db.prepare(`
     SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
       health, life_seq, death_cause, self_damage_seq,
-      last_self_damage_action_id, last_respawn_action_id,
+      last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+      last_self_damage_cause, last_respawn_action_id,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
       combat_vertical_velocity, combat_pose_updated_at_ms,
       last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -778,20 +818,30 @@ async function hasCombatLineOfSight(
   terrain: Terrain,
   attacker: SlotRow,
   targetDistance: number,
-): Promise<boolean> {
+): Promise<{ clear: boolean; worldRevision: number }> {
   const direction = combatDirection(attacker);
   const origin = { x: attacker.x, y: attacker.y + PLAYER_EYE_HEIGHT, z: attacker.z };
   const cells = traceCombatOcclusionCells(origin, direction, targetDistance);
-  if (cells === null) return false;
+  if (cells === null) return { clear: false, worldRevision: 0 };
 
   const predicates = cells.map(() => "(x = ? AND y = ? AND z = ?)").join(" OR ");
-  const result = await db.prepare(`
-    SELECT x, y, z, block
-    FROM world_blocks
-    WHERE room_id = ? AND (${predicates})
-  `).bind(MULTIPLAYER.roomId, ...cells.flatMap((cell) => [cell.x, cell.y, cell.z])).all<CurrentBlockRow>();
-  const edits = new Map(result.results.map((row) => [positionKey(row), row.block as BlockId]));
-  return cells.every((cell) => (edits.get(positionKey(cell)) ?? terrain.blockAt(cell.x, cell.y, cell.z)) === BLOCK.AIR);
+  const snapshot = await db.batch([
+    db.prepare(`
+      SELECT x, y, z, block
+      FROM world_blocks
+      WHERE room_id = ? AND (${predicates})
+    `).bind(MULTIPLAYER.roomId, ...cells.flatMap((cell) => [cell.x, cell.y, cell.z])),
+    db.prepare("SELECT COALESCE(MAX(revision), 0) AS revision FROM world_blocks WHERE room_id = ?")
+      .bind(MULTIPLAYER.roomId),
+  ]);
+  const edits = new Map(resultRows<CurrentBlockRow>(snapshot[0])
+    .map((row) => [positionKey(row), row.block as BlockId]));
+  return {
+    clear: cells.every((cell) =>
+      (edits.get(positionKey(cell)) ?? terrain.blockAt(cell.x, cell.y, cell.z)) === BLOCK.AIR
+    ),
+    worldRevision: Number(resultRows<{ revision: number }>(snapshot[1])[0]?.revision ?? 0),
+  };
 }
 
 function terrainForSeed(seed: number): Terrain {
@@ -806,9 +856,16 @@ function isCanonicalRespawn(pose: PlayerPose, terrain: Terrain): boolean {
   return pose.x === spawn.x && pose.y === spawn.y && pose.z === spawn.z;
 }
 
-function eventMatchesAction(event: EventRow | undefined, tokenHash: string, action: WorldAction): boolean {
+function eventMatchesAction(
+  event: EventRow | undefined,
+  playerId: string,
+  tokenHash: string,
+  action: WorldAction,
+): boolean {
   return event !== undefined &&
+    event.player_id === playerId &&
     event.token_hash === tokenHash &&
+    event.life_seq === action.lifeSeq &&
     event.x === action.x &&
     event.y === action.y &&
     event.z === action.z &&
@@ -824,9 +881,19 @@ function combatEventMatchesAction(
   return event !== undefined &&
     event.attacker_player_id === attackerPlayerId &&
     event.target_player_id === action.targetPlayerId &&
+    event.damage === MULTIPLAYER.combatDamage &&
     event.attack_seq === action.attackSeq &&
     event.attacker_life_seq === action.lifeSeq &&
     event.target_life_seq === action.targetLifeSeq;
+}
+
+function combatReceiptMatchesAction(attacker: SlotRow | undefined, action: CombatAction): boolean {
+  return attacker !== undefined &&
+    attacker.life_seq === action.lifeSeq &&
+    attacker.attack_seq === action.attackSeq &&
+    attacker.last_attack_action_id === action.actionId &&
+    attacker.last_attack_target_player_id === action.targetPlayerId &&
+    attacker.last_attack_target_life_seq === action.targetLifeSeq;
 }
 
 function combatReadinessReason(
@@ -892,8 +959,9 @@ function nearestCombatTarget(
 
 async function processCombatAction(
   db: D1Database,
-  attacker: SlotRow,
+  attackerPlayerId: string,
   tokenHash: string,
+  requestCombatReady: boolean,
   action: CombatAction,
   now: number,
   terrain: Terrain,
@@ -907,7 +975,8 @@ async function processCombatAction(
     db.prepare(`
       SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
         health, life_seq, death_cause, self_damage_seq,
-        last_self_damage_action_id, last_respawn_action_id,
+        last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+        last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
         last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -919,25 +988,24 @@ async function processCombatAction(
     `).bind(MULTIPLAYER.roomId),
   ]);
   const existing = resultRows<CombatEventRow>(lookup[0])[0];
-  const isCurrentRetry = action.lifeSeq === attacker.life_seq &&
-    action.attackSeq === attacker.attack_seq &&
-    action.actionId === attacker.last_attack_action_id &&
-    action.targetPlayerId === attacker.last_attack_target_player_id &&
-    action.targetLifeSeq === attacker.last_attack_target_life_seq;
-  if (action.lifeSeq !== attacker.life_seq || attacker.health <= 0) {
+  const players = resultRows<SlotRow>(lookup[1]);
+  const attacker = players.find((player) => player.player_id === attackerPlayerId);
+  if (existing) {
+    return combatEventMatchesAction(existing, attackerPlayerId, action)
+      ? { accepted: true }
+      : { accepted: false, reason: "NOT_READY" };
+  }
+  if (combatReceiptMatchesAction(attacker, action)) return { accepted: true };
+  if (!attacker || action.lifeSeq !== attacker.life_seq || attacker.health <= 0) {
     return { accepted: false, reason: "STALE_LIFE" };
   }
   if (action.attackSeq <= attacker.attack_seq) {
-    if (!isCurrentRetry) return { accepted: false, reason: "NOT_READY" };
-    return !existing || combatEventMatchesAction(existing, attacker.player_id, action)
-      ? { accepted: true }
-      : { accepted: false, reason: "NOT_READY" };
+    return { accepted: false, reason: "NOT_READY" };
   }
   if (action.attackSeq !== attacker.attack_seq + 1 || action.actionId === attacker.last_attack_action_id) {
     return { accepted: false, reason: "NOT_READY" };
   }
-  if (existing) return { accepted: false, reason: "NOT_READY" };
-  const players = resultRows<SlotRow>(lookup[1]);
+  if (!requestCombatReady) return { accepted: false, reason: "NOT_READY" };
   const target = players.find((player) => player.player_id === action.targetPlayerId);
   const rejection = combatReadinessReason(attacker, target, action, now);
   if (rejection) return { accepted: false, reason: rejection };
@@ -945,7 +1013,8 @@ async function processCombatAction(
   if (nearest?.player.player_id !== action.targetPlayerId) {
     return { accepted: false, reason: "NOT_AIMED" };
   }
-  if (!await hasCombatLineOfSight(db, terrain, attacker, nearest.distance)) {
+  const lineOfSight = await hasCombatLineOfSight(db, terrain, attacker, nearest.distance);
+  if (!lineOfSight.clear) {
     return { accepted: false, reason: "NOT_AIMED" };
   }
 
@@ -972,6 +1041,7 @@ async function processCombatAction(
       target!.y,
       target!.z,
       target!.state_seq,
+      lineOfSight.worldRevision,
     ),
   ]);
   const inserted = resultRows<CombatEventRow>(insert[0])[0];
@@ -986,7 +1056,8 @@ async function processCombatAction(
     db.prepare(`
       SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
         health, life_seq, death_cause, self_damage_seq,
-        last_self_damage_action_id, last_respawn_action_id,
+        last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+        last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
         last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -998,7 +1069,8 @@ async function processCombatAction(
     db.prepare(`
       SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
         health, life_seq, death_cause, self_damage_seq,
-        last_self_damage_action_id, last_respawn_action_id,
+        last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+        last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
         last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -1011,16 +1083,12 @@ async function processCombatAction(
   const raced = resultRows<CombatEventRow>(postInsert[0])[0];
   const latest = resultRows<SlotRow>(postInsert[1])[0];
   const latestTarget = resultRows<SlotRow>(postInsert[2])[0];
-  const receiptMatches = latest?.life_seq === action.lifeSeq &&
-    latest.attack_seq === action.attackSeq &&
-    latest.last_attack_action_id === action.actionId &&
-    latest.last_attack_target_player_id === action.targetPlayerId &&
-    latest.last_attack_target_life_seq === action.targetLifeSeq;
-  if (receiptMatches) {
-    return !raced || combatEventMatchesAction(raced, attacker.player_id, action)
+  if (raced) {
+    return combatEventMatchesAction(raced, attackerPlayerId, action)
       ? { accepted: true }
       : { accepted: false, reason: "NOT_READY" };
   }
+  if (combatReceiptMatchesAction(latest, action)) return { accepted: true };
   if (!latest || latest.life_seq !== action.lifeSeq || latest.health <= 0) {
     return { accepted: false, reason: "STALE_LIFE" };
   }
@@ -1171,7 +1239,8 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const previous = await db.prepare(`
     SELECT player_id, slot, color, x, y, z, yaw, pitch, state_seq, ack_revision,
       health, life_seq, death_cause, self_damage_seq,
-      last_self_damage_action_id, last_respawn_action_id,
+      last_self_damage_action_id, last_self_damage_life_seq, last_self_damage_amount,
+      last_self_damage_cause, last_respawn_action_id,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
       combat_vertical_velocity, combat_pose_updated_at_ms,
       last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
@@ -1395,7 +1464,7 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
     eventsIndex = statements.length;
     const placeholders = actions.map(() => "?").join(", ");
     statements.push(db.prepare(`
-      SELECT action_id, player_id, token_hash, x, y, z, previous_block, block
+      SELECT action_id, player_id, token_hash, life_seq, x, y, z, previous_block, block
       FROM world_events WHERE action_id IN (${placeholders})
     `).bind(...actions.map((action) => action.actionId)));
 
@@ -1432,7 +1501,7 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
     if (
       authenticated.health > 0 &&
       authenticated.life_seq === action.lifeSeq &&
-      eventMatchesAction(event, tokenHash, action)
+        eventMatchesAction(event, authenticated.player_id, tokenHash, action)
     ) {
       acceptedActionIds.push(action.actionId);
     } else {
@@ -1455,14 +1524,19 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
   const acceptedCombatActionIds: string[] = [];
   const rejectedCombatActions: RejectedCombatActionV3[] = [];
   for (const action of combatActions) {
-    const outcome = combatAttacker && terrain &&
-      authenticated.health > 0 && authenticated.life_seq === action.lifeSeq
-      ? await processCombatAction(db, combatAttacker, tokenHash, action, now, terrain)
+    const outcome = terrain
+      ? await processCombatAction(
+        db,
+        authenticated.player_id,
+        tokenHash,
+        combatAttacker !== null,
+        action,
+        now,
+        terrain,
+      )
       : {
         accepted: false,
-        reason: authenticated.health <= 0 || authenticated.life_seq !== action.lifeSeq
-          ? "STALE_LIFE" as const
-          : "NOT_READY" as const,
+        reason: "NOT_READY" as const,
       };
     if (outcome.accepted) {
       acceptedCombatActionIds.push(action.actionId);

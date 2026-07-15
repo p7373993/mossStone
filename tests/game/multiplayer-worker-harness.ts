@@ -168,7 +168,9 @@ export function interleavedSyncDatabase(
   db: D1Database,
   waitForPreRead: () => Promise<void>,
   batchDelayMs: number,
+  waitBeforeFirstBatch?: () => Promise<void>,
 ): D1Database {
+  let firstBatch = true;
   const wrapStatement = (
     statement: D1PreparedStatement,
     interceptPreRead: boolean,
@@ -199,10 +201,67 @@ export function interleavedSyncDatabase(
       }
       if (property === "batch") {
         return async (statements: D1PreparedStatement[]) => {
+          if (firstBatch) {
+            firstBatch = false;
+            await waitBeforeFirstBatch?.();
+          }
           if (batchDelayMs > 0) {
             await new Promise<void>((resolve) => setTimeout(resolve, batchDelayMs));
           }
           return target.batch(statements);
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+export function pauseBeforeMatchingBatch(
+  db: D1Database,
+  queryFragment: string,
+  pause: () => Promise<void>,
+): D1Database {
+  const statementQueries = new WeakMap<object, string>();
+  const statementTargets = new WeakMap<object, D1PreparedStatement>();
+  let paused = false;
+  const pauseOnce = async (): Promise<void> => {
+    if (paused) return;
+    paused = true;
+    await pause();
+  };
+  const wrapStatement = (
+    statement: D1PreparedStatement,
+    query: string,
+  ): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") {
+          return (...values: unknown[]) => wrapStatement(target.bind(...values), query);
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    statementQueries.set(proxy, query);
+    statementTargets.set(proxy, statement);
+    return proxy;
+  };
+
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (query: string) => wrapStatement(target.prepare(query), query);
+      }
+      if (property === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          const shouldPause = statements.some((statement) =>
+            statementQueries.get(statement)?.includes(queryFragment) === true
+          );
+          if (shouldPause) await pauseOnce();
+          return target.batch(statements.map((statement) =>
+            statementTargets.get(statement) ?? statement
+          ));
         };
       }
       const value = Reflect.get(target, property, target) as unknown;

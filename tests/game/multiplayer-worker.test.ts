@@ -1119,7 +1119,7 @@ test("same-millisecond concurrent attacks insert only the exact claimed action",
   assert.equal(targetSlot?.hurt_seq, 1);
 });
 
-test("combat attack sequences advance once and reject old or future-gap values", { concurrency: false }, async (t) => {
+test("combat attack sequences reject future gaps and acknowledge exact durable retries", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const attacker = (await join(db)).body;
   const target = (await join(db)).body;
@@ -1158,7 +1158,8 @@ test("combat attack sequences advance once and reject old or future-gap values",
     seq: 5, ackRevision: 0, pvpEnabled: true,
     combatActions: [{ actionId: firstId, targetPlayerId: target.self.id, attackSeq: 1 }],
   }));
-  assert.deepEqual(old.body.rejectedCombatActions, [{ actionId: firstId, reason: "NOT_READY" }]);
+  assert.deepEqual(old.body.acceptedCombatActionIds, [firstId]);
+  assert.deepEqual(old.body.rejectedCombatActions, []);
   const currentRetry = await atTime(now + 1_500, () => sync(db, attacker.self.token, {
     seq: 6, ackRevision: 0, pvpEnabled: true,
     combatActions: [{ actionId: secondId, targetPlayerId: target.self.id, attackSeq: 2 }],
@@ -1168,6 +1169,8 @@ test("combat attack sequences advance once and reject old or future-gap values",
     .bind(attacker.self.id)
     .first<{ attack_seq: number; last_attack_action_id: string }>();
   assert.deepEqual(state, { attack_seq: 2, last_attack_action_id: secondId });
+  assert.deepEqual(await db.prepare("SELECT health, hurt_seq FROM room_slots WHERE player_id = ?")
+    .bind(target.self.id).first(), { health: 6, hurt_seq: 2 });
   assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM combat_events").first<{ count: number }>())?.count, 2);
 });
 
@@ -1549,7 +1552,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
   assert.equal(expired.status, 401);
 });
 
-test("an action retry stays idempotent when the same token resumes in a new slot", { concurrency: false }, async (t) => {
+test("an old world action cannot bind to a replacement player when its token resumes in a new slot", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const original = (await join(db)).body;
   const position = { x: 5, y: 0, z: 0 };
@@ -1584,8 +1587,13 @@ test("an action retry stays idempotent when the same token resumes in a new slot
     ackRevision: 0,
     actions: [action],
   });
-  assert.deepEqual(replayed.body.acceptedActionIds, [action.actionId]);
-  assert.deepEqual(replayed.body.rejectedActions, []);
+  assert.deepEqual(replayed.body.acceptedActionIds, []);
+  assert.deepEqual(replayed.body.rejectedActions, [{
+    actionId: action.actionId,
+    ...position,
+    block: BLOCK.AIR,
+    reason: "BLOCK_MISMATCH",
+  }]);
   assert.equal(replayed.body.revision, 1);
   const eventCount = await db.prepare("SELECT COUNT(*) AS count FROM world_events")
     .first<{ count: number }>();

@@ -15,8 +15,11 @@ import {
   canonicalSpawnPose,
   canonicalTerrain,
   createD1,
+  interleavedSyncDatabase,
   join,
   jsonRequest,
+  makeAsyncBarrier,
+  pauseBeforeMatchingBatch,
   sync,
 } from "./multiplayer-worker-harness";
 import { handleMultiplayerRequest } from "../../worker/multiplayer";
@@ -33,6 +36,9 @@ type CanonicalSlot = {
   death_cause: string | null;
   self_damage_seq: number;
   last_self_damage_action_id: string | null;
+  last_self_damage_life_seq: number | null;
+  last_self_damage_amount: number | null;
+  last_self_damage_cause: string | null;
   last_respawn_action_id: string | null;
   ack_revision: number;
   pvp_enabled: number;
@@ -75,7 +81,8 @@ async function canonicalSlot(db: D1Database, playerId: string): Promise<Canonica
   const row = await db.prepare(`
     SELECT player_id, token_hash, x, y, z, state_seq,
       health, life_seq, death_cause, self_damage_seq,
-      last_self_damage_action_id, last_respawn_action_id,
+      last_self_damage_action_id, last_self_damage_life_seq,
+      last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
       ack_revision, pvp_enabled, combat_ack_revision, combat_delivered_revision,
       combat_pose_trusted, last_attack_action_id, last_attack_target_player_id,
       last_attack_target_life_seq, attack_seq, hurt_seq, lease_until_ms
@@ -204,7 +211,7 @@ test("canonical combat applies damage before acknowledging an accepted hit and e
   });
 });
 
-test("combat receipt accepts the exact retry after event TTL cleanup and reconnect", { concurrency: false }, async (t) => {
+test("review regression: combat receipt resolves before reconnect stance after event TTL cleanup", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const now = 2_000_100_000_000;
   const attacker = (await atTime(now, () => join(db))).body;
@@ -226,9 +233,89 @@ test("combat receipt accepts the exact retry after event TTL cleanup and reconne
     .bind(action.actionId).first<{ count: number }>().then((row) => row?.count), 0);
 
   const resumedAttacker = (await atTime(afterTtl, () => join(db, attacker.self.token))).body;
-  const retried = await attack(db, resumedAttacker.self.token, action, afterTtl + 1);
+  assert.deepEqual(await canonicalSlot(db, resumedAttacker.self.id).then(({ pvp_enabled, combat_pose_trusted }) => ({
+    pvp: pvp_enabled,
+    trusted: combat_pose_trusted,
+  })), { pvp: 0, trusted: 1 });
+  const retried = await attack(db, resumedAttacker.self.token, action, afterTtl + 1, 999);
   assert.deepEqual(retried.body.acceptedCombatActionIds, [action.actionId]);
   assert.equal((await canonicalSlot(db, target.self.id)).health, 8);
+});
+
+test("review regression: combat rejects when world revision changes after LOS read", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_150_000_000;
+  const attacker = (await atTime(now, () => join(db))).body;
+  const target = (await atTime(now, () => join(db))).body;
+  await armPair(db, attacker.self.id, target.self.id);
+
+  let signalLosRead!: () => void;
+  const losRead = new Promise<void>((resolve) => {
+    signalLosRead = resolve;
+  });
+  let resumeAttack!: () => void;
+  const blockerCommitted = new Promise<void>((resolve) => {
+    resumeAttack = resolve;
+  });
+  const pausedDb = pauseBeforeMatchingBatch(db, "INSERT INTO combat_events", async () => {
+    signalLosRead();
+    await blockerCommitted;
+  });
+  const action = combatAction(ACTION_IDS[2], target.self.id, 1);
+  const pendingAttack = attack(pausedDb, attacker.self.token, action, now + 1_000);
+  await losRead;
+  try {
+    await db.prepare(`
+      INSERT INTO world_blocks (room_id, x, y, z, block, revision, updated_by, updated_at_ms)
+      VALUES (?, 10, 33, 9, ?, 1, ?, ?)
+    `).bind(MULTIPLAYER.roomId, BLOCK.DIRT, target.self.id, now + 1_000).run();
+  } finally {
+    resumeAttack();
+  }
+
+  const rejected = await pendingAttack;
+  assert.deepEqual(rejected.body.acceptedCombatActionIds, []);
+  assert.equal((await canonicalSlot(db, target.self.id)).health, 10);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS count FROM combat_events WHERE action_id = ?")
+    .bind(action.actionId).first<{ count: number }>().then((row) => row?.count), 0);
+});
+
+test("review regression: simultaneous identical combat retry acknowledges one durable hit twice", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_175_000_000;
+  const attacker = (await atTime(now, () => join(db))).body;
+  const target = (await atTime(now, () => join(db))).body;
+  await armPair(db, attacker.self.id, target.self.id);
+  const action = combatAction(ACTION_IDS[3], target.self.id, 1);
+  const preReadBarrier = makeAsyncBarrier(2);
+  const fast = interleavedSyncDatabase(db, preReadBarrier, 0);
+  let releaseSlow!: () => void;
+  const allowSlowBatch = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const slow = interleavedSyncDatabase(db, preReadBarrier, 0, () => allowSlowBatch);
+
+  const outcomes = await atTime(now + 1_000, async () => {
+    const fastRequest = attack(fast, attacker.self.token, action, null);
+    const slowRequest = attack(slow, attacker.self.token, action, null);
+    let fastOutcome: Awaited<ReturnType<typeof attack>>;
+    try {
+      fastOutcome = await fastRequest;
+    } finally {
+      releaseSlow();
+    }
+    return [fastOutcome, await slowRequest];
+  });
+  assert.deepEqual(outcomes.map(({ body }) => body.acceptedCombatActionIds), [
+    [action.actionId],
+    [action.actionId],
+  ]);
+  assert.deepEqual(await canonicalSlot(db, target.self.id).then(({ health, hurt_seq }) => ({ health, hurtSeq: hurt_seq })), {
+    health: 8,
+    hurtSeq: 1,
+  });
+  assert.equal(await db.prepare("SELECT COUNT(*) AS count FROM combat_events WHERE action_id = ?")
+    .bind(action.actionId).first<{ count: number }>().then((row) => row?.count), 1);
 });
 
 test("two serialized hits make exactly one lethal transition at health four", { concurrency: false }, async (t) => {
@@ -362,6 +449,90 @@ test("self damage is sequence-bound, retry-stable, exclusive and lethal once", {
   }, player.self.token), db);
   assert.equal(conflicting.status, 400);
   assert.deepEqual(await conflicting.json(), { code: "SELF_DAMAGE_NOT_EXCLUSIVE" });
+});
+
+test("review regression: lethal self-damage retry cannot poison post-respawn state sequence", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_550_000_000;
+  const player = (await atTime(now, () => join(db))).body;
+  const lethal: SelfDamageAction = {
+    actionId: ACTION_IDS[12], lifeSeq: 0, damageSeq: 1, damage: 10, cause: "void",
+  };
+  assert.deepEqual((await selfDamage(db, player.self.token, lethal, now + 1_000, 2))
+    .body.acceptedSelfDamageActionIds, [lethal.actionId]);
+  const deadStateSeq = (await canonicalSlot(db, player.self.id)).state_seq;
+
+  const retried = await selfDamage(db, player.self.token, lethal, now + 1_001, 999);
+  assert.deepEqual(retried.body.acceptedSelfDamageActionIds, [lethal.actionId]);
+  assert.equal((await canonicalSlot(db, player.self.id)).state_seq, deadStateSeq);
+
+  const respawn = { actionId: ACTION_IDS[13], lifeSeq: 1 };
+  assert.deepEqual((await atTime(now + 2_000, () => sync(db, player.self.token, {
+    seq: 3,
+    lifeSeq: 1,
+    ackRevision: 0,
+    pvpEnabled: false,
+    respawn,
+  }))).body.respawnResult, { actionId: respawn.actionId, status: "accepted" });
+  await atTime(now + 2_001, () => sync(db, player.self.token, {
+    seq: 4,
+    lifeSeq: 1,
+    ackRevision: 0,
+    pvpEnabled: false,
+    pose: canonicalSpawnPose(),
+  }));
+  assert.equal((await canonicalSlot(db, player.self.id)).state_seq, 4);
+});
+
+test("review regression: self-damage receipt binds payload sequentially and concurrently", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_575_000_000;
+  const sequential = (await atTime(now, () => join(db))).body;
+  const original: SelfDamageAction = {
+    actionId: ACTION_IDS[14], lifeSeq: 0, damageSeq: 1, damage: 3, cause: "fall",
+  };
+  const conflict: SelfDamageAction = { ...original, damage: 4, cause: "danger" };
+  assert.deepEqual((await selfDamage(db, sequential.self.token, original, now + 1_000))
+    .body.acceptedSelfDamageActionIds, [original.actionId]);
+  assert.deepEqual((await selfDamage(db, sequential.self.token, conflict, now + 1_001))
+    .body.rejectedSelfDamageActions, [{ actionId: conflict.actionId, reason: "SEQUENCE" }]);
+  assert.deepEqual((await selfDamage(db, sequential.self.token, original, now + 1_002))
+    .body.acceptedSelfDamageActionIds, [original.actionId]);
+
+  const concurrent = (await atTime(now, () => join(db))).body;
+  const variants: readonly SelfDamageAction[] = [
+    { actionId: ACTION_IDS[11], lifeSeq: 0, damageSeq: 1, damage: 2, cause: "fall" },
+    { actionId: ACTION_IDS[11], lifeSeq: 0, damageSeq: 1, damage: 4, cause: "danger" },
+  ];
+  const preReadBarrier = makeAsyncBarrier(2);
+  const databases = [
+    interleavedSyncDatabase(db, preReadBarrier, 0),
+    interleavedSyncDatabase(db, preReadBarrier, 40),
+  ];
+  const outcomes = await atTime(now + 2_000, () => Promise.all(variants.map((action, index) =>
+    sync(databases[index]!, concurrent.self.token, {
+      seq: 1,
+      lifeSeq: 0,
+      ackRevision: 0,
+      pvpEnabled: false,
+      selfDamageActions: [action],
+    })
+  )));
+  const acceptedIndexes = outcomes.flatMap(({ body }, index) =>
+    body.acceptedSelfDamageActionIds.length === 1 ? [index] : []
+  );
+  assert.equal(acceptedIndexes.length, 1);
+  assert.equal(outcomes.filter(({ body }) => body.rejectedSelfDamageActions.length === 1).length, 1);
+  const acceptedPayload = variants[acceptedIndexes[0]!]!;
+  assert.deepEqual(await db.prepare(`
+    SELECT health, last_self_damage_life_seq, last_self_damage_amount, last_self_damage_cause
+    FROM room_slots WHERE player_id = ?
+  `).bind(concurrent.self.id).first(), {
+    health: 10 - acceptedPayload.damage,
+    last_self_damage_life_seq: acceptedPayload.lifeSeq,
+    last_self_damage_amount: acceptedPayload.damage,
+    last_self_damage_cause: acceptedPayload.cause,
+  });
 });
 
 test("dead players renew leases and ACKs but cannot mutate pose, PvP, world, combat or health", { concurrency: false }, async (t) => {
@@ -561,6 +732,58 @@ test("stale pre-death sync and old-life world, combat, self-damage and respawn c
   });
 });
 
+test("review regression: world-event dedupe cannot be rebound to a later life", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_850_000_000;
+  const player = (await atTime(now, () => join(db))).body;
+  const original = editableAction(ACTION_IDS[0], 0);
+  const reverse: WorldAction = {
+    ...original,
+    actionId: ACTION_IDS[1],
+    kind: original.kind === "place" ? "break" : "place",
+    expectedBlock: original.block,
+    block: original.expectedBlock,
+  };
+  assert.deepEqual((await atTime(now + 1_000, () => sync(db, player.self.token, {
+    seq: 1, lifeSeq: 0, ackRevision: 0, pvpEnabled: false, actions: [original],
+  }))).body.acceptedActionIds, [original.actionId]);
+  assert.deepEqual((await atTime(now + 1_001, () => sync(db, player.self.token, {
+    seq: 2, lifeSeq: 0, ackRevision: 0, pvpEnabled: false, actions: [reverse],
+  }))).body.acceptedActionIds, [reverse.actionId]);
+
+  await selfDamage(db, player.self.token, {
+    actionId: ACTION_IDS[2], lifeSeq: 0, damageSeq: 1, damage: 10, cause: "danger",
+  }, now + 2_000, 3);
+  await atTime(now + 2_001, () => sync(db, player.self.token, {
+    seq: 4,
+    lifeSeq: 1,
+    ackRevision: 0,
+    pvpEnabled: false,
+    respawn: { actionId: ACTION_IDS[3], lifeSeq: 1 },
+  }));
+
+  const rebound = { ...original, lifeSeq: 1 };
+  const retried = await atTime(now + 3_000, () => sync(db, player.self.token, {
+    seq: 5, lifeSeq: 1, ackRevision: 0, pvpEnabled: false, actions: [rebound],
+  }));
+  assert.deepEqual(retried.body.acceptedActionIds, []);
+  assert.equal(await db.prepare(`
+    SELECT block FROM world_blocks WHERE room_id = ? AND x = ? AND y = ? AND z = ?
+  `).bind(MULTIPLAYER.roomId, original.x, original.y, original.z)
+    .first<{ block: number }>().then((row) => row?.block), original.expectedBlock);
+  assert.deepEqual(await db.prepare(`
+    SELECT event.player_id, event.life_seq,
+      event.token_hash = slot.token_hash AS token_matches
+    FROM world_events AS event
+    JOIN room_slots AS slot ON slot.room_id = event.room_id AND slot.player_id = event.player_id
+    WHERE event.action_id = ?
+  `).bind(original.actionId).first(), {
+    player_id: player.self.id,
+    life_seq: 0,
+    token_matches: 1,
+  });
+});
+
 test("same-token reconnect preserves death and receipts while expired slot reuse starts a clean life", { concurrency: false }, async (t) => {
   const db = await createD1(t);
   const now = 2_000_900_000_000;
@@ -586,6 +809,11 @@ test("same-token reconnect preserves death and receipts while expired slot reuse
     damageSeq: 1,
   });
   assert.equal((await canonicalSlot(db, original.self.id)).last_self_damage_action_id, lethal.actionId);
+  assert.deepEqual(await canonicalSlot(db, original.self.id).then((slot) => ({
+    lifeSeq: slot.last_self_damage_life_seq,
+    amount: slot.last_self_damage_amount,
+    cause: slot.last_self_damage_cause,
+  })), { lifeSeq: 0, amount: 10, cause: "fall" });
 
   const replacementTime = resumedAt + MULTIPLAYER.leaseMs + 1;
   const replacement = (await atTime(replacementTime, () => join(db))).body;
@@ -598,6 +826,9 @@ test("same-token reconnect preserves death and receipts while expired slot reuse
     cause: fresh.death_cause,
     damageSeq: fresh.self_damage_seq,
     damageAction: fresh.last_self_damage_action_id,
+    damageLife: fresh.last_self_damage_life_seq,
+    damageAmount: fresh.last_self_damage_amount,
+    damageCause: fresh.last_self_damage_cause,
     respawnAction: fresh.last_respawn_action_id,
     attackSeq: fresh.attack_seq,
     attackAction: fresh.last_attack_action_id,
@@ -609,6 +840,9 @@ test("same-token reconnect preserves death and receipts while expired slot reuse
     cause: null,
     damageSeq: 0,
     damageAction: null,
+    damageLife: null,
+    damageAmount: null,
+    damageCause: null,
     respawnAction: null,
     attackSeq: 0,
     attackAction: null,

@@ -418,7 +418,7 @@ test("strictly parses protocol 3 join life snapshots", () => {
     { ...playerV3, deathCause: "lava" },
     { ...playerV3, health: 10, deathCause: "fall" },
     { ...playerV3, health: 0, deathCause: null },
-    (({ health: _health, ...player }) => player)(playerV3),
+    Object.fromEntries(Object.entries(playerV3).filter(([key]) => key !== "health")),
     { ...playerV3, unknown: true },
   ];
   for (const player of invalidPlayers) {
@@ -661,8 +661,8 @@ test("defines the five D1 shared-room tables and required indexes", () => {
   assert.deepEqual(configs.map((config) => config.name), ["rooms", "room_slots", "world_events", "world_blocks", "combat_events"]);
   assert.deepEqual(configs.map((config) => config.columns.map((column) => column.name)), [
     ["id", "seed", "epoch_ms", "max_players"],
-    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "health", "life_seq", "death_cause", "self_damage_seq", "last_self_damage_action_id", "last_respawn_action_id", "ack_revision", "pvp_enabled", "combat_ack_revision", "combat_delivered_revision", "combat_pose_trusted", "combat_vertical_velocity", "combat_pose_updated_at_ms", "last_attack_at_ms", "last_attack_action_id", "last_attack_target_player_id", "last_attack_target_life_seq", "attack_seq", "hurt_seq", "lease_until_ms", "updated_at_ms"],
-    ["revision", "action_id", "room_id", "player_id", "token_hash", "x", "y", "z", "previous_block", "block", "created_at_ms"],
+    ["room_id", "slot", "player_id", "token_hash", "color", "x", "y", "z", "yaw", "pitch", "state_seq", "health", "life_seq", "death_cause", "self_damage_seq", "last_self_damage_action_id", "last_self_damage_life_seq", "last_self_damage_amount", "last_self_damage_cause", "last_respawn_action_id", "ack_revision", "pvp_enabled", "combat_ack_revision", "combat_delivered_revision", "combat_pose_trusted", "combat_vertical_velocity", "combat_pose_updated_at_ms", "last_attack_at_ms", "last_attack_action_id", "last_attack_target_player_id", "last_attack_target_life_seq", "attack_seq", "hurt_seq", "lease_until_ms", "updated_at_ms"],
+    ["revision", "action_id", "room_id", "player_id", "token_hash", "life_seq", "x", "y", "z", "previous_block", "block", "created_at_ms"],
     ["room_id", "x", "y", "z", "block", "revision", "updated_by", "updated_at_ms"],
     ["revision", "action_id", "room_id", "attacker_player_id", "target_player_id", "damage", "attack_seq", "attacker_life_seq", "target_life_seq", "health_before", "health_after", "created_at_ms"],
   ]);
@@ -736,6 +736,10 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
     `${drizzleDirectory}/0007_canonical_multiplayer_life.sql`,
     "utf8",
   );
+  const lifeSnapshot = JSON.parse(readFileSync(
+    `${drizzleDirectory}/meta/0007_snapshot.json`,
+    "utf8",
+  )) as { tables: Record<string, { columns: Record<string, unknown> }> };
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `pvp_enabled` integer DEFAULT false NOT NULL/);
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `combat_ack_revision` integer DEFAULT 0 NOT NULL/);
   assert.match(combatMigrationSql, /ALTER TABLE `room_slots` ADD `last_attack_at_ms` integer DEFAULT 0 NOT NULL/);
@@ -765,7 +769,14 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
   assert.match(lifeMigrationSql, /DROP TRIGGER IF EXISTS `combat_events_increment_target_hurt_seq`/);
   assert.match(lifeMigrationSql, /CREATE TABLE `__new_room_slots`/);
   assert.match(lifeMigrationSql, /`health` integer DEFAULT 10 NOT NULL/);
-  assert.match(lifeMigrationSql, /`state_seq`, 10, 0, NULL, 0, NULL, NULL, `ack_revision`, false/);
+  assert.match(lifeMigrationSql, /`last_self_damage_life_seq` integer/);
+  assert.match(lifeMigrationSql, /`last_self_damage_amount` integer/);
+  assert.match(lifeMigrationSql, /`last_self_damage_cause` text/);
+  assert.match(
+    lifeMigrationSql,
+    /`state_seq`, 10, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, `ack_revision`, false/,
+  );
+  assert.match(lifeMigrationSql, /ALTER TABLE `world_events` ADD `life_seq` integer/);
   assert.match(lifeMigrationSql, /ALTER TABLE `combat_events` ADD `target_life_seq` integer DEFAULT 0 NOT NULL/);
   assert.match(lifeMigrationSql, /`combat_ack_revision`, `combat_delivered_revision`, false/);
   assert.match(lifeMigrationSql, /CREATE TRIGGER `combat_events_apply_authoritative_life`/);
@@ -775,6 +786,15 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
     lifeMigrationSql,
     /SET `attack_seq` = NEW\.`attack_seq`[\s\S]+AND NEW\.`attack_seq` > 0[\s\S]+AND `attack_seq` = NEW\.`attack_seq` - 1/,
   );
+  assert.deepEqual(
+    [
+      "last_self_damage_life_seq",
+      "last_self_damage_amount",
+      "last_self_damage_cause",
+    ].map((column) => column in lifeSnapshot.tables.room_slots!.columns),
+    [true, true, true],
+  );
+  assert.equal("life_seq" in lifeSnapshot.tables.world_events!.columns, true);
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }

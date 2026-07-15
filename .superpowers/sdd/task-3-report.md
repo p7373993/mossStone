@@ -110,3 +110,79 @@ git diff --check
 - Stage 1 self-damage causes remain client-attested as specified; moving hazard simulation server-side is a later stage.
 - Runtime/client adoption of `canonicalSpawn`, canonical health snapshots, queue behavior, overlay gating, and save semantics belongs to later tasks and is intentionally not implemented here.
 - Protocol-2 mutation fields intentionally produce HTTP 400 rather than being silently ignored.
+
+## Review fix wave: authority races and durable identity
+
+The formal and targeted reviews produced six concrete findings. This fix wave remains inside Task 3: no client/runtime code and no dependency changes.
+
+### Focused RED
+
+The six Miniflare/D1 regressions were written before the schema or Worker fixes:
+
+```powershell
+$env:PATH='C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin;' + $env:PATH
+.\node_modules\.bin\tsx.cmd --test --test-name-pattern "review regression" tests/game/multiplayer-authority-worker.test.ts
+```
+
+- Result: `0 pass / 6 fail`.
+- Exact failures: the post-TTL reconnect retry returned no accepted ID; the LOS race accepted through the newly committed blocker; one simultaneous identical combat retry was rejected; a lethal self-damage retry advanced `state_seq` from `2` to `999`; a conflicting same-ID self-damage payload was accepted; an old world-event ID was accepted after rebinding its request to the new life.
+
+### Minimal fixes
+
+- LOS now reads the relevant block cells and canonical maximum world revision in one D1 batch. The combat `INSERT ... SELECT` requires that revision to remain unchanged; any intervening world edit conservatively rejects the hit.
+- Combat processing resolves an exact durable event or exact canonical attacker receipt before current PvP/pose readiness. Lookups use the canonical post-renewal attacker row, so simultaneous stale-pre-read retries both acknowledge the one inserted event without applying damage twice.
+- Exact self-damage retries preserve `state_seq` and all canonical survival/pose/stance state. Only bounded ACKs, lease, and update time may advance.
+- `world_events.life_seq` records creation life for new events. Acceptance/materialization now match player ID, token hash, and life; migrated legacy events use the safe nullable sentinel.
+- Room slots persist the self-damage receipt's original life, amount, and cause. Exact retry predicates match the full payload, while slot reuse clears and same-token reconnect preserves those fields.
+- Existing regressions were reconciled with the new durable semantics: an exact older combat event is acknowledged without new damage, while a world action owned by a replaced player is rejected even if the same token later occupies another slot.
+
+### Focused GREEN and schema verification
+
+```powershell
+$env:PATH='C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin;' + $env:PATH
+.\node_modules\.bin\tsx.cmd --test --test-name-pattern "review regression" tests/game/multiplayer-authority-worker.test.ts
+```
+
+- Result: `6 pass / 0 fail`.
+
+```powershell
+.\node_modules\.bin\tsx.cmd --test tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts
+```
+
+- Result: `21 pass / 0 fail`.
+- This covers the Drizzle schema column contract, amended `0007` SQL, `0007_snapshot.json`, nullable legacy world-event life, and fresh/migrated NULL receipt fields.
+
+```powershell
+.\node_modules\.bin\drizzle-kit.cmd check
+```
+
+- Result: exit `0`, `Everything's fine`.
+
+### Final regression gates
+
+```powershell
+.\node_modules\.bin\tsx.cmd --test tests/game/multiplayer-worker.test.ts tests/game/multiplayer-authority-worker.test.ts tests/game/multiplayer-compatibility.test.ts tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts tests/game/world.test.ts
+```
+
+- Result: `101 pass / 0 fail`.
+
+```powershell
+.\node_modules\.bin\eslint.cmd worker/multiplayer.ts db/schema.ts tests/game/multiplayer-worker-harness.ts tests/game/multiplayer-worker.test.ts tests/game/multiplayer-authority-worker.test.ts tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts
+git diff --check
+```
+
+- ESLint: exit `0`, no errors or warnings.
+- Diff check: exit `0`.
+
+### Fix-wave self-review
+
+- The LOS revision is captured in the same transaction as the cell read and compared in the damage-producing insert predicate.
+- Durable combat event matching binds action ID lookup, attacker, target, fixed damage, attack sequence, attacker life, and target life; receipt matching binds the same client-owned identity fields.
+- Neither durable event retry nor canonical receipt retry inserts another event or runs the damage trigger again.
+- Self-damage exact retry matching binds action ID, damage sequence, original life, amount, and cause; conflicting sequential and barrier-controlled concurrent payloads produce exactly one acceptance.
+- World-event dedupe/materialization binds event player, token, and creation life; legacy NULL life can never impersonate a current-life action.
+- Allocation preserves all receipts only for the same token and clears them for actual slot reuse.
+
+Independent re-review verdict: no findings in the six requested areas; Task quality `Approved`.
+
+Fix-wave commit: `fix: close multiplayer authority races` (this report is included in that commit).
