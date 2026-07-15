@@ -6,8 +6,10 @@ import { getTableConfig } from "drizzle-orm/sqlite-core";
 import {
   MULTIPLAYER,
   parseJoinRequest,
+  parseJoinResponse,
   parsePose,
   parseSyncRequest,
+  parseSyncResponse,
   type WorldAction,
 } from "../../app/game/multiplayer/contracts";
 import * as databaseSchema from "../../db/schema";
@@ -16,6 +18,9 @@ const { roomSlots, rooms, worldBlocks, worldEvents } = databaseSchema;
 
 const VALID_UUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const TARGET_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const THIRD_UUID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const FOURTH_UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const VALID_TOKEN = "A".repeat(43);
 
 const action: WorldAction = {
   actionId: VALID_UUID,
@@ -33,6 +38,86 @@ const combatAction = {
   attackSeq: 1,
 };
 
+const playerV2 = {
+  id: VALID_UUID,
+  slot: 1,
+  name: "Moss",
+  color: "#7ea66b",
+  pose: { x: 1.5, y: 2, z: 3.5, yaw: 0, pitch: 0 },
+  stateSeq: 4,
+  pvpEnabled: false,
+  combatReady: true,
+  attackSeq: 2,
+  hurtSeq: 1,
+  updatedAtMs: 1_000,
+};
+
+const playerV3 = {
+  ...playerV2,
+  health: 10,
+  lifeSeq: 0,
+  deathCause: null,
+  selfDamageSeq: 0,
+};
+
+const joinResponseV2 = {
+  protocol: 2,
+  room: { id: "main", seed: 1, epochMs: 0, maxPlayers: 10 },
+  self: { id: VALID_UUID, slot: 1, token: VALID_TOKEN },
+  players: [playerV2],
+  edits: [],
+  revision: 0,
+  serverTimeMs: 1_000,
+  leaseUntilMs: 21_000,
+  leaseMs: 20_000,
+  syncMs: 1_250,
+};
+
+const joinResponseV3 = {
+  ...joinResponseV2,
+  protocol: 3,
+  players: [playerV3],
+};
+
+const syncResponseV2 = {
+  protocol: 2,
+  serverTimeMs: 1_000,
+  leaseUntilMs: 21_000,
+  players: [playerV2],
+  edits: [],
+  revision: 0,
+  acceptedActionIds: [],
+  rejectedActions: [],
+  combatEvents: [],
+  acceptedCombatActionIds: [],
+  rejectedCombatActions: [],
+};
+
+const syncResponseV3 = {
+  ...syncResponseV2,
+  protocol: 3,
+  players: [playerV3],
+  combatEvents: [{
+    revision: 1,
+    actionId: THIRD_UUID,
+    attackerPlayerId: TARGET_UUID,
+    damage: 2,
+    createdAtMs: 1_000,
+    targetLifeSeq: 0,
+    healthAfter: 8,
+  }],
+  acceptedSelfDamageActionIds: [],
+  rejectedSelfDamageActions: [],
+  respawnResult: null,
+};
+
+function parseResponseContract(
+  name: "parseJoinResponse" | "parseSyncResponse",
+  value: unknown,
+): ReturnType<typeof parseJoinResponse> | ReturnType<typeof parseSyncResponse> {
+  return name === "parseJoinResponse" ? parseJoinResponse(value) : parseSyncResponse(value);
+}
+
 function syncRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     protocol: 2,
@@ -44,8 +129,21 @@ function syncRequest(overrides: Record<string, unknown> = {}): Record<string, un
   };
 }
 
+function syncRequestV3(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    protocol: 3,
+    seq: 0,
+    lifeSeq: 0,
+    ackRevision: 0,
+    combatAckRevision: 0,
+    pvpEnabled: false,
+    ...overrides,
+  };
+}
+
 test("locks the shared-room multiplayer constants", () => {
-  assert.equal(MULTIPLAYER.protocol, 2);
+  assert.equal(MULTIPLAYER.protocol, 3);
+  assert.equal(MULTIPLAYER.legacyProtocol, 2);
   assert.equal(MULTIPLAYER.roomId, "main");
   assert.equal(MULTIPLAYER.maxPlayers, 10);
   assert.equal(MULTIPLAYER.leaseMs, 20_000);
@@ -64,6 +162,10 @@ test("locks the shared-room multiplayer constants", () => {
 
 test("accepts the versioned join and sync request contracts", () => {
   assert.equal(parseJoinRequest({ protocol: 2 }).ok, true);
+  assert.deepEqual(parseJoinRequest({ protocol: 3 }), {
+    ok: true,
+    value: { protocol: 3 },
+  });
   assert.equal(parseSyncRequest(syncRequest({ seq: 2, actions: [], combatActions: [] })).ok, true);
   assert.equal(parseSyncRequest(syncRequest({
     seq: 2,
@@ -81,6 +183,167 @@ test("accepts the versioned join and sync request contracts", () => {
     ackRevision: 0,
     actions: [{ ...action, kind: "place", expectedBlock: 0, block: 9 }],
   })).ok, true);
+  assert.deepEqual(parseSyncRequest(syncRequestV3({ seq: 5 })), {
+    ok: true,
+    value: syncRequestV3({ seq: 5 }),
+  });
+});
+
+test("binds every protocol 3 mutation to its immutable creation life", () => {
+  const worldAction = { ...action, lifeSeq: 4 };
+  const combatActionV3 = {
+    actionId: TARGET_UUID,
+    lifeSeq: 4,
+    targetPlayerId: THIRD_UUID,
+    targetLifeSeq: 7,
+    attackSeq: 0,
+  };
+  const selfDamageAction = {
+    actionId: FOURTH_UUID,
+    lifeSeq: 4,
+    damageSeq: 0,
+    damage: 1,
+    cause: "fall",
+  };
+
+  assert.equal(parseSyncRequest(syncRequestV3({ lifeSeq: 4, actions: [worldAction] })).ok, true);
+  assert.equal(parseSyncRequest(syncRequestV3({ lifeSeq: 4, combatActions: [combatActionV3] })).ok, true);
+  assert.equal(parseSyncRequest(syncRequestV3({
+    lifeSeq: 4,
+    selfDamageActions: [selfDamageAction],
+  })).ok, true);
+
+  for (const mutation of [
+    { actions: [{ ...worldAction, lifeSeq: 3 }] },
+    { combatActions: [{ ...combatActionV3, lifeSeq: 3 }] },
+    { selfDamageActions: [{ ...selfDamageAction, lifeSeq: 3 }] },
+  ]) {
+    assert.deepEqual(parseSyncRequest(syncRequestV3({ lifeSeq: 4, ...mutation })), {
+      ok: false,
+      error: "STALE_ACTION_LIFE",
+    });
+  }
+});
+
+test("makes self damage an exclusive single-action protocol 3 transaction", () => {
+  const selfDamageAction = {
+    actionId: VALID_UUID,
+    lifeSeq: 2,
+    damageSeq: 3,
+    damage: 10,
+    cause: "danger",
+  };
+  const valid = syncRequestV3({ lifeSeq: 2, selfDamageActions: [selfDamageAction] });
+  assert.equal(parseSyncRequest(valid).ok, true);
+
+  const conflicts = [
+    { pose: playerV2.pose },
+    { pvpEnabled: true },
+    { actions: [{ ...action, lifeSeq: 2 }] },
+    {
+      combatActions: [{
+        ...combatAction,
+        lifeSeq: 2,
+        targetLifeSeq: 0,
+      }],
+    },
+    { respawn: { actionId: TARGET_UUID, lifeSeq: 2 } },
+  ];
+  for (const conflict of conflicts) {
+    assert.equal(parseSyncRequest({ ...valid, ...conflict }).ok, false);
+  }
+  assert.equal(parseSyncRequest(syncRequestV3({
+    lifeSeq: 2,
+    selfDamageActions: [selfDamageAction, { ...selfDamageAction, actionId: TARGET_UUID }],
+  })).ok, false);
+});
+
+test("makes respawn exclusive and requires PvP off", () => {
+  const respawn = { actionId: VALID_UUID, lifeSeq: 5 };
+  const valid = syncRequestV3({ lifeSeq: 5, respawn });
+  assert.equal(parseSyncRequest(valid).ok, true);
+
+  const conflicts = [
+    { pvpEnabled: true },
+    { pose: playerV2.pose },
+    { actions: [{ ...action, lifeSeq: 5 }] },
+    {
+      combatActions: [{
+        ...combatAction,
+        lifeSeq: 5,
+        targetLifeSeq: 0,
+      }],
+    },
+    {
+      selfDamageActions: [{
+        actionId: TARGET_UUID,
+        lifeSeq: 5,
+        damageSeq: 1,
+        damage: 1,
+        cause: "void",
+      }],
+    },
+  ];
+  for (const conflict of conflicts) {
+    assert.equal(parseSyncRequest({ ...valid, ...conflict }).ok, false);
+  }
+  assert.deepEqual(parseSyncRequest(syncRequestV3({
+    lifeSeq: 5,
+    respawn: { ...respawn, lifeSeq: 4 },
+  })), {
+    ok: false,
+    error: "STALE_ACTION_LIFE",
+  });
+});
+
+test("rejects forged health fields and out-of-bounds protocol 3 life data", () => {
+  const validCombat = {
+    ...combatAction,
+    lifeSeq: 0,
+    targetLifeSeq: 0,
+  };
+  const validSelfDamage = {
+    actionId: TARGET_UUID,
+    lifeSeq: 0,
+    damageSeq: 0,
+    damage: 1,
+    cause: "exhaustion",
+  };
+  const forged = [
+    syncRequestV3({ health: 10 }),
+    syncRequestV3({ deathCause: null }),
+    syncRequestV3({ actions: [{ ...action, lifeSeq: 0, health: 10 }] }),
+    syncRequestV3({ combatActions: [{ ...validCombat, damage: 2 }] }),
+    syncRequestV3({ combatActions: [{ ...validCombat, healthAfter: 8 }] }),
+    syncRequestV3({ selfDamageActions: [{ ...validSelfDamage, healthAfter: 9 }] }),
+    syncRequestV3({ respawn: { actionId: VALID_UUID, lifeSeq: 0, health: 10 } }),
+  ];
+  for (const request of forged) assert.equal(parseSyncRequest(request).ok, false);
+
+  for (const lifeSeq of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseSyncRequest(syncRequestV3({ lifeSeq })).ok, false);
+  }
+  for (const attackSeq of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseSyncRequest(syncRequestV3({
+      combatActions: [{ ...validCombat, attackSeq }],
+    })).ok, false);
+  }
+  for (const damageSeq of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseSyncRequest(syncRequestV3({
+      selfDamageActions: [{ ...validSelfDamage, damageSeq }],
+    })).ok, false);
+  }
+  for (const damage of [0, 11, 1.5]) {
+    assert.equal(parseSyncRequest(syncRequestV3({
+      selfDamageActions: [{ ...validSelfDamage, damage }],
+    })).ok, false);
+  }
+  assert.equal(parseSyncRequest(syncRequestV3({
+    combatActions: [{ ...validCombat, targetLifeSeq: -1 }],
+  })).ok, false);
+  assert.equal(parseSyncRequest(syncRequestV3({
+    selfDamageActions: [{ ...validSelfDamage, cause: "pvp" }],
+  })).ok, false);
 });
 
 test("accepts the strict protocol 2 combat request contract", () => {
@@ -102,6 +365,168 @@ test("accepts the strict protocol 2 combat request contract", () => {
       combatActions: [combatAction],
     },
   });
+});
+
+test("parses protocol 2 responses without changing their exact wire shape", () => {
+  assert.deepEqual(parseResponseContract("parseJoinResponse", joinResponseV2), {
+    ok: true,
+    value: joinResponseV2,
+  });
+  assert.deepEqual(parseResponseContract("parseSyncResponse", syncResponseV2), {
+    ok: true,
+    value: syncResponseV2,
+  });
+
+  assert.equal(parseResponseContract("parseJoinResponse", {
+    ...joinResponseV2,
+    players: [{ ...playerV2, health: 10 }],
+  }).ok, false);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV2,
+    acceptedSelfDamageActionIds: [],
+  }).ok, false);
+});
+
+test("strictly parses protocol 3 join life snapshots", () => {
+  assert.deepEqual(parseResponseContract("parseJoinResponse", joinResponseV3), {
+    ok: true,
+    value: joinResponseV3,
+  });
+
+  const invalidPlayers = [
+    { ...playerV3, health: -1 },
+    { ...playerV3, health: 11 },
+    { ...playerV3, health: 1.5 },
+    { ...playerV3, lifeSeq: -1 },
+    { ...playerV3, selfDamageSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { ...playerV3, deathCause: "lava" },
+    { ...playerV3, health: 10, deathCause: "fall" },
+    { ...playerV3, health: 0, deathCause: null },
+    (({ health: _health, ...player }) => player)(playerV3),
+    { ...playerV3, unknown: true },
+  ];
+  for (const player of invalidPlayers) {
+    assert.equal(parseResponseContract("parseJoinResponse", {
+      ...joinResponseV3,
+      players: [player],
+    }).ok, false);
+  }
+
+  assert.equal(parseResponseContract("parseJoinResponse", {
+    ...joinResponseV3,
+    players: [playerV3, { ...playerV3, slot: 2 }],
+  }).ok, false);
+  assert.equal(parseResponseContract("parseJoinResponse", {
+    ...joinResponseV3,
+    players: [playerV3, { ...playerV3, id: TARGET_UUID }],
+  }).ok, false);
+});
+
+test("strictly parses protocol 3 sync health results and exact unions", () => {
+  assert.deepEqual(parseResponseContract("parseSyncResponse", syncResponseV3), {
+    ok: true,
+    value: syncResponseV3,
+  });
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    rejectedCombatActions: [{ actionId: VALID_UUID, reason: "STALE_LIFE" }],
+  }).ok, true);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    rejectedCombatActions: [{ actionId: VALID_UUID, reason: "TARGET_DEAD" }],
+  }).ok, true);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    acceptedSelfDamageActionIds: [VALID_UUID],
+  }).ok, true);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    rejectedSelfDamageActions: [{ actionId: VALID_UUID, reason: "SEQUENCE" }],
+  }).ok, true);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    respawnResult: { actionId: VALID_UUID, status: "accepted" },
+  }).ok, true);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    respawnResult: { actionId: VALID_UUID, status: "rejected", reason: "STALE_LIFE" },
+  }).ok, true);
+
+  const invalid = [
+    { ...syncResponseV3, unknown: true },
+    {
+      ...syncResponseV3,
+      combatEvents: [{ ...syncResponseV3.combatEvents[0], targetLifeSeq: -1 }],
+    },
+    {
+      ...syncResponseV3,
+      combatEvents: [{ ...syncResponseV3.combatEvents[0], healthAfter: 11 }],
+    },
+    {
+      ...syncResponseV3,
+      combatEvents: [{
+        ...syncResponseV3.combatEvents[0],
+        healthAfter: 8,
+        healthBefore: 10,
+      }],
+    },
+    {
+      ...syncResponseV3,
+      acceptedSelfDamageActionIds: [VALID_UUID, VALID_UUID],
+    },
+    {
+      ...syncResponseV3,
+      acceptedSelfDamageActionIds: [VALID_UUID],
+      rejectedSelfDamageActions: [{ actionId: VALID_UUID, reason: "DEAD" }],
+    },
+    {
+      ...syncResponseV3,
+      rejectedSelfDamageActions: [{ actionId: VALID_UUID, reason: "INVALID" }],
+    },
+    {
+      ...syncResponseV3,
+      rejectedSelfDamageActions: [{ actionId: VALID_UUID, reason: "DEAD", health: 0 }],
+    },
+    {
+      ...syncResponseV3,
+      respawnResult: { actionId: VALID_UUID, status: "accepted", reason: "ALIVE" },
+    },
+    {
+      ...syncResponseV3,
+      respawnResult: { actionId: VALID_UUID, status: "rejected" },
+    },
+    {
+      ...syncResponseV3,
+      respawnResult: { actionId: VALID_UUID, status: "rejected", reason: "DEAD" },
+    },
+  ];
+  for (const response of invalid) {
+    assert.equal(parseResponseContract("parseSyncResponse", response).ok, false);
+  }
+});
+
+test("rejects duplicate and conflicting protocol 3 response IDs", () => {
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    acceptedCombatActionIds: [VALID_UUID, VALID_UUID],
+  }).ok, false);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    acceptedCombatActionIds: [VALID_UUID],
+    rejectedCombatActions: [{ actionId: VALID_UUID, reason: "TARGET_DEAD" }],
+  }).ok, false);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    acceptedSelfDamageActionIds: [VALID_UUID],
+    respawnResult: { actionId: VALID_UUID, status: "accepted" },
+  }).ok, false);
+  assert.equal(parseResponseContract("parseSyncResponse", {
+    ...syncResponseV3,
+    combatEvents: [
+      syncResponseV3.combatEvents[0],
+      { ...syncResponseV3.combatEvents[0], revision: 2 },
+    ],
+  }).ok, false);
 });
 
 test("rejects malformed and mismatched request envelopes", () => {
