@@ -50,6 +50,13 @@
       "when": 1784019906292,
       "tag": "0006_combat_pose_motion",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1784079687906,
+      "tag": "0007_canonical_multiplayer_life",
+      "breakpoints": true
     }
   ]
 }
