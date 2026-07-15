@@ -145,3 +145,22 @@ Scoped ESLint over the three production and three test files exited 0 with no wa
 The read-only child review found one Important issue: unbounded pending void hazards during a prolonged unavailable-client interval. The issue was reproduced with a 300-tick RED, fixed by bounded per-cause coalescing, and verified GREEN before final suites.
 
 No Critical finding remains. No design or public-interface conflict blocked Task 5. The only intentional limitation is the approved local inventory trust boundary; this task does not make inventory server-authoritative.
+
+## Formal review fix wave (2026-07-15)
+
+The targeted formal review identified four additional Important ordering/high-water gaps. Each received a true failing regression before its production change:
+
+- Stale canonical epochs: the stale-dead/stale-alive run was `0/2`. The stale dead snapshot returned `poseChanged: true`; the stale alive snapshot returned `respawned: true, poseChanged: true`. Reconciliation now returns before identity cleanup, rollback, hazard clearing, inventory, survival, pose, phase, marker, effect, or publication mutation whenever a same-player life is below its persisted/observed high-water.
+- Skipped life epochs: the alive/dead `1 -> 3` run was `0/2`; both retained four stones where two successive half-drops require two. Reconciliation now applies one inventory penalty per missing life epoch, stores the final high-water once, and presents only the current dead state once.
+- First-delivery identity boundary: the saved-identity-A/first-canonical-B run was `0/1`; the old optimistic action was not abandoned (`[]`) and its unavailable-client hazard remained pending. A first canonical delivery is now an identity boundary unless the saved marker safely matches that player, so old hazards/actions are cleared before adopting the new identity.
+- Cached world receipts: the accepted/rejected adapter-delivery run was `0/2`; both returned `handledWorldActionIds: []` because death/identity reconciliation had already rolled back the pending action. World receipts now resolve first, canonical death/identity reconciliation uses the post-resolution inventory second, and shared edits apply last so their canonical block/revision wins after any rollback.
+
+Fresh GREEN evidence after the review fixes:
+
+```text
+runtime + survival + save: 148 tests, 148 pass, 0 fail, 1168.1557 ms
+multiplayer client:          55 tests,  55 pass, 0 fail,  389.5848 ms
+all multiplayer regressions: 138 tests, 138 pass, 0 fail, 71061.2452 ms
+```
+
+The receipt regressions cover accepted and rejected cached adapter delivery in the same response as canonical edits and a new death/identity. They assert returned handled IDs, no erroneous abandonment, canonical edit precedence, exactly-once death presentation, and inventory penalties against accepted/rejected final inventory. The first-delivery regression also proves a later-enabled damage enqueue cannot receive the old identity's pending void hazard.

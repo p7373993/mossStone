@@ -629,16 +629,29 @@ export class RuntimeCore {
     }
 
     const firstCanonicalSnapshot = this.canonicalPlayerId !== self.id;
-    const replacingCanonicalIdentity =
-      this.canonicalPlayerId !== null && firstCanonicalSnapshot;
     const sameSavedIdentity = this.multiplayerLife?.playerId === self.id;
+    const replacingCanonicalIdentity = firstCanonicalSnapshot &&
+      (this.canonicalPlayerId !== null || !sameSavedIdentity);
     const appliedLifeSeq = sameSavedIdentity
       ? this.multiplayerLife.appliedLifeSeq
       : null;
-    const newerLife = appliedLifeSeq !== null && self.lifeSeq > appliedLifeSeq;
-    const enteredDeath = self.health === 0 && (appliedLifeSeq === null || newerLife);
-    const missedDeath = self.health > 0 && newerLife;
-    const applyInventoryPenalty = enteredDeath || missedDeath;
+    if (appliedLifeSeq !== null && self.lifeSeq < appliedLifeSeq) {
+      return {
+        persistLife: false,
+        enteredDeath: false,
+        respawned: false,
+        poseChanged: false,
+      };
+    }
+    const missingLifeEpochs = appliedLifeSeq === null
+      ? 0
+      : self.lifeSeq - appliedLifeSeq;
+    const enteredDeath = self.health === 0 && (appliedLifeSeq === null || missingLifeEpochs > 0);
+    const missedDeath = self.health > 0 && missingLifeEpochs > 0;
+    const inventoryPenaltyEpochs = appliedLifeSeq === null
+      ? Number(enteredDeath)
+      : missingLifeEpochs;
+    const applyInventoryPenalty = inventoryPenaltyEpochs > 0;
     const wasDead = this.phase === "dead";
     const hadDeadHealth = this.survival.health <= 0;
     let changed = false;
@@ -667,7 +680,9 @@ export class RuntimeCore {
       // Inventory is intentionally local-trust state in shared rooms. The
       // persisted life high-water makes its death penalty exactly-once for
       // this local player identity, but cannot make inventory authoritative.
-      this.inventory.dropOnDeath();
+      for (let epoch = 0; epoch < inventoryPenaltyEpochs; epoch += 1) {
+        if (this.inventory.dropOnDeath().length === 0) break;
+      }
       this.multiplayerLife = {
         playerId: self.id,
         appliedLifeSeq: self.lifeSeq,
@@ -1632,12 +1647,16 @@ export class GameRuntime {
     }
     const handledActionIds: string[] = [];
     const multiplayer = this.options.multiplayerClient?.getSnapshot();
-    if (multiplayer?.room) {
-      const elapsedDays = (response.serverTimeMs - multiplayer.room.epochMs)
-        / (WORLD.daySeconds * 1_000);
-      this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
+    for (const actionId of response.acceptedActionIds) {
+      if (this.core.resolveWorldAction({ accepted: true, actionId })) {
+        handledActionIds.push(actionId);
+      }
     }
-    this.core.applySharedEdits(response.edits);
+    for (const rejected of response.rejectedActions) {
+      if (this.core.resolveWorldAction({ accepted: false, ...rejected })) {
+        handledActionIds.push(rejected.actionId);
+      }
+    }
     const selfId = multiplayer?.self?.id;
     const canonicalSelf = selfId
       ? response.players.find((player) => player.id === selfId)
@@ -1653,6 +1672,12 @@ export class GameRuntime {
         void this.audio.resume();
         this.lockPointer();
       }
+    }
+    this.core.applySharedEdits(response.edits);
+    if (multiplayer?.room) {
+      const elapsedDays = (response.serverTimeMs - multiplayer.room.epochMs)
+        / (WORLD.daySeconds * 1_000);
+      this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
     }
     this.remotePlayers.update(
       response.players,
@@ -1682,16 +1707,6 @@ export class GameRuntime {
         missPulse: this.combatFeedback.missPulse + rejectedCombatActions,
         hurtPulse: this.combatFeedback.hurtPulse + Number(receivedDamage),
       });
-    }
-    for (const actionId of response.acceptedActionIds) {
-      if (this.core.resolveWorldAction({ accepted: true, actionId })) {
-        handledActionIds.push(actionId);
-      }
-    }
-    for (const rejected of response.rejectedActions) {
-      if (this.core.resolveWorldAction({ accepted: false, ...rejected })) {
-        handledActionIds.push(rejected.actionId);
-      }
     }
     this.chunks.queueDirty(this.core.consumeDirtyChunks());
     return {
