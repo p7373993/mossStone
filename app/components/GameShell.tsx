@@ -14,7 +14,10 @@ import type {
   RuntimeSaveWarning,
 } from "../game/GameRuntime";
 import { isInteractiveKeyboardTarget } from "../game/input/keyboardTarget";
-import { MultiplayerClient } from "../game/multiplayer/MultiplayerClient";
+import {
+  MultiplayerClient,
+  type MultiplayerSnapshot,
+} from "../game/multiplayer/MultiplayerClient";
 import { SaveStore } from "../game/persistence/SaveStore";
 import type { GameSaveV1 } from "../game/persistence/saveSchema";
 import type { ItemId, RuntimeSnapshot } from "../game/types";
@@ -190,6 +193,61 @@ export function scheduleGameShellMount(
   };
 }
 
+type DeadPanelPresentation = {
+  pending: boolean;
+  disabled: boolean;
+  buttonLabel: string;
+  status: string | null;
+};
+
+export function resolveDeadPanelPresentation({
+  shared,
+  pending,
+  connection,
+}: {
+  shared: boolean;
+  pending: boolean;
+  connection: MultiplayerSnapshot["status"]["state"];
+}): DeadPanelPresentation {
+  if (!shared) {
+    return {
+      pending: false,
+      disabled: false,
+      buttonLabel: "안전하게 다시 시작",
+      status: null,
+    };
+  }
+  if (connection === "reconnecting") {
+    return pending
+      ? {
+          pending: true,
+          disabled: true,
+          buttonLabel: "재연결 후 부활 확인",
+          status: "서버에 다시 연결하는 중입니다. 부활 요청을 유지하고 있습니다.",
+        }
+      : {
+          pending: false,
+          disabled: false,
+          buttonLabel: "서버에 부활 요청",
+          status: "서버에 다시 연결하는 중입니다. 요청하면 연결 후 처리됩니다.",
+        };
+  }
+  if (pending) {
+    return {
+      pending: true,
+      disabled: true,
+      buttonLabel: "부활 확인 중",
+      status: "서버의 부활 확인을 기다리는 중입니다.",
+    };
+  }
+  return {
+    pending: false,
+    disabled: false,
+    buttonLabel: "서버에 부활 요청",
+    status: null,
+  };
+}
+
 function ReadyPanel({ onPlay }: { onPlay: () => void }) {
   return (
     <section className="game-panel game-panel--compact" role="dialog" aria-modal="true" aria-labelledby="ready-title">
@@ -237,15 +295,48 @@ function PausePanel({
   );
 }
 
-function DeadPanel({ onRestart }: { onRestart: () => void }) {
+function DeadPanel({
+  shared,
+  respawnPending,
+  connection,
+  onRestart,
+}: {
+  shared: boolean;
+  respawnPending: boolean;
+  connection: MultiplayerSnapshot["status"]["state"];
+  onRestart: () => void;
+}) {
+  const presentation = resolveDeadPanelPresentation({
+    shared,
+    pending: respawnPending,
+    connection,
+  });
   return (
-    <section className="game-panel" role="alertdialog" aria-modal="true" aria-labelledby="dead-title">
+    <section
+      className="game-panel"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="dead-title"
+      aria-describedby="dead-description dead-status"
+    >
       <span className="panel-kicker">DAWN WAITS</span>
       <h2 id="dead-title">쓰러졌습니다</h2>
-      <p>물자의 절반을 잃었지만 안전한 시작 지점에서 다시 일어날 수 있습니다.</p>
-      <button type="button" className="game-button game-button--primary" onClick={onRestart} autoFocus>
-        안전하게 다시 시작
-      </button>
+      <p id="dead-description">물자의 절반을 잃었지만 안전한 시작 지점에서 다시 일어날 수 있습니다.</p>
+      <div className="game-panel__actions" aria-busy={presentation.pending}>
+        <button
+          type="button"
+          className="game-button game-button--primary"
+          onClick={onRestart}
+          disabled={presentation.disabled}
+          aria-busy={presentation.pending}
+          autoFocus={!presentation.disabled}
+        >
+          {presentation.buttonLabel}
+        </button>
+      </div>
+      <div id="dead-status" className="panel-status" role="status" aria-live="polite" aria-atomic="true">
+        {presentation.status}
+      </div>
     </section>
   );
 }
@@ -746,6 +837,7 @@ export function GameShell() {
   const ready = view === "ready" && runtimeStore !== null;
   const inventoryOpen = view === "inventory" && runtimeStore !== null;
   const dead = runtimeStore !== null && snapshot.phase === "dead";
+  const sharedDeath = multiplayerSnapshot.room !== null && multiplayerSnapshot.self !== null;
   const paused = view === "playing" && runtimeStore !== null && snapshot.phase === "paused";
   const overlayActive = view === "start" || ready || inventoryOpen || dead || paused || Boolean(gameError);
 
@@ -801,7 +893,7 @@ export function GameShell() {
         />
       ) : null}
       {ready && !gameError ? <ReadyPanel onPlay={playRuntime} /> : null}
-      {inventoryOpen && !gameError ? (
+      {inventoryOpen && !dead && !gameError ? (
         <InventoryPanel
           inventory={snapshot.inventory}
           selectedSlot={snapshot.selectedSlot}
@@ -811,7 +903,14 @@ export function GameShell() {
           onMoveSlot={(index) => runtimeRef.current?.moveInventorySlot(index)}
         />
       ) : null}
-      {dead && !gameError ? <DeadPanel onRestart={resumeRuntime} /> : null}
+      {dead && !gameError ? (
+        <DeadPanel
+          shared={sharedDeath}
+          respawnPending={multiplayerSnapshot.respawnPending}
+          connection={multiplayerSnapshot.status.state}
+          onRestart={resumeRuntime}
+        />
+      ) : null}
       {paused && !dead && !gameError ? (
         <PausePanel
           busy={busy}

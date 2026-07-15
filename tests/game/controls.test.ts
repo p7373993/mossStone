@@ -5,6 +5,7 @@ import {
   chooseRuntimeRetryLaunch,
   presentSaveWarning,
   recoverCombatReadiness,
+  resolveDeadPanelPresentation,
   resolveGameShellHotkey,
 } from "../../app/components/GameShell";
 import type { GameSaveV1 } from "../../app/game/persistence/saveSchema";
@@ -14,6 +15,49 @@ import {
 } from "../../app/game/GameRuntime";
 
 const nextTask = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+test("dead panel keeps offline continue and explains canonical shared respawn states", () => {
+  assert.deepEqual(resolveDeadPanelPresentation({
+    shared: false,
+    pending: false,
+    connection: "connecting",
+  }), {
+    pending: false,
+    disabled: false,
+    buttonLabel: "안전하게 다시 시작",
+    status: null,
+  });
+  assert.deepEqual(resolveDeadPanelPresentation({
+    shared: true,
+    pending: true,
+    connection: "online",
+  }), {
+    pending: true,
+    disabled: true,
+    buttonLabel: "부활 확인 중",
+    status: "서버의 부활 확인을 기다리는 중입니다.",
+  });
+  assert.deepEqual(resolveDeadPanelPresentation({
+    shared: true,
+    pending: true,
+    connection: "reconnecting",
+  }), {
+    pending: true,
+    disabled: true,
+    buttonLabel: "재연결 후 부활 확인",
+    status: "서버에 다시 연결하는 중입니다. 부활 요청을 유지하고 있습니다.",
+  });
+  assert.deepEqual(resolveDeadPanelPresentation({
+    shared: true,
+    pending: false,
+    connection: "reconnecting",
+  }), {
+    pending: false,
+    disabled: false,
+    buttonLabel: "서버에 부활 요청",
+    status: "서버에 다시 연결하는 중입니다. 요청하면 연결 후 처리됩니다.",
+  });
+});
 
 test("Ready and modal views block global E and Escape game hotkeys", () => {
   for (const code of ["KeyE", "Escape"]) {

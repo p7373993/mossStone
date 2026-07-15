@@ -465,3 +465,28 @@ test("runtime panels preserve their descriptive hierarchy and Korean copy", asyn
   assert.match(shell, /<h2[^>]*>쓰러졌습니다<\/h2>/);
   assert.match(shell, /물자의 절반/);
 });
+
+test("shared death overlay exposes pending and reconnecting respawn states accessibly", async () => {
+  const shell = await readFile(new URL("../app/components/GameShell.tsx", import.meta.url), "utf8");
+  const panelStart = shell.indexOf("function DeadPanel(");
+  const panelEnd = shell.indexOf("\nfunction ErrorPanel", panelStart);
+  assert.ok(panelStart >= 0 && panelEnd > panelStart, "DeadPanel function not found");
+  const panel = shell.slice(panelStart, panelEnd);
+
+  assert.match(panel, /role="alertdialog"/);
+  assert.match(panel, /aria-describedby="dead-description dead-status"/);
+  assert.match(panel, /id="dead-description"/);
+  assert.match(panel, /disabled=\{presentation\.disabled\}/);
+  assert.match(panel, /aria-busy=\{presentation\.pending\}/);
+  assert.match(panel, /id="dead-status"/);
+  assert.match(panel, /role="status"/);
+  assert.match(panel, /aria-live="polite"/);
+  assert.match(panel, /aria-atomic="true"/);
+  assert.match(shell, /서버의 부활 확인을 기다리는 중입니다\./);
+  assert.match(shell, /서버에 다시 연결하는 중입니다\./);
+  assert.match(shell, /\{inventoryOpen && !dead && !gameError \? \(/);
+  assert.match(
+    shell,
+    /<DeadPanel[\s\S]{0,260}shared=\{sharedDeath\}[\s\S]{0,260}respawnPending=\{multiplayerSnapshot\.respawnPending\}[\s\S]{0,260}connection=\{multiplayerSnapshot\.status\.state\}/,
+  );
+});

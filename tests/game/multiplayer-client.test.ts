@@ -1668,7 +1668,9 @@ test("respawn can queue against the last canonical death while reconnecting", as
 
   const actionId = client.requestRespawn();
   assert.ok(actionId);
+  assert.equal(client.getSnapshot().respawnPending, true);
   await clock.runNext();
+  assert.equal(client.getSnapshot().respawnPending, true);
   assert.deepEqual(clock.delays(), [0]);
   await clock.runNext();
 
@@ -1821,6 +1823,7 @@ test("respawn is exclusive and keeps its exact action across fetch failure and s
   assert.equal(client.enqueueSelfDamage(1, "void"), null);
   respawnActionId = client.requestRespawn();
   assert.ok(respawnActionId);
+  assert.equal(client.getSnapshot().respawnPending, true);
 
   await clock.runNext();
   const firstBody = JSON.parse(String(requests[1]?.init?.body)) as Record<string, unknown>;
@@ -1844,7 +1847,213 @@ test("respawn is exclusive and keeps its exact action across fetch failure and s
   assert.deepEqual(retryBody.respawn, firstBody.respawn);
   assert.deepEqual(deliveredRespawns, [respawnActionId]);
   assert.equal(client.getSnapshot().players[0]?.lifeSeq, 6);
+  assert.equal(client.getSnapshot().respawnPending, false);
   assert.equal(client.requestRespawn(), null);
+});
+
+test("respawn pending survives adapter failure and clears only after canonical replay succeeds", async () => {
+  const clock = new FakeClock();
+  const deadSelf = selfPlayer({
+    lifeSeq: 5,
+    health: 0,
+    deathCause: "fall",
+    combatReady: false,
+  });
+  const respawnedSelf = {
+    ...deadSelf,
+    lifeSeq: 6,
+    health: MULTIPLAYER.maxHealth,
+    deathCause: null,
+    stateSeq: 6,
+  };
+  let joins = 0;
+  let respawnActionId: string | null = null;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return jsonResponse(joinResponse({ players: [joins === 1 ? deadSelf : respawnedSelf] }));
+      }
+      return jsonResponse(syncResponse({
+        players: [respawnedSelf],
+        respawnResult: respawnActionId
+          ? { actionId: respawnActionId, status: "accepted" }
+          : null,
+      }));
+    },
+  });
+  const throwingAdapter: MultiplayerAdapter = {
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.respawnResult) throw new Error("canonical presentation failed");
+      return applied();
+    },
+  };
+  await client.join();
+  client.start(throwingAdapter);
+  respawnActionId = client.requestRespawn();
+  assert.ok(respawnActionId);
+  assert.equal(client.getSnapshot().respawnPending, true);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.equal(client.getSnapshot().respawnPending, true);
+  assert.equal(client.requestRespawn(), null);
+
+  client.detach(throwingAdapter);
+  await clock.runNext();
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 6);
+  assert.equal(client.getSnapshot().respawnPending, true);
+
+  const replayed: string[] = [];
+  client.start({
+    getPose: throwingAdapter.getPose,
+    applySync: (response) => {
+      if (response.respawnResult) replayed.push(response.respawnResult.actionId);
+      return applied();
+    },
+  });
+  assert.deepEqual(replayed, [respawnActionId]);
+  assert.equal(client.getSnapshot().respawnPending, false);
+});
+
+test("accepted respawn stays pending until a later canonical alive snapshot is applied", async () => {
+  const clock = new FakeClock();
+  const deadSelf = selfPlayer({
+    lifeSeq: 11,
+    health: 0,
+    deathCause: "danger",
+    combatReady: false,
+  });
+  const respawnedSelf = {
+    ...deadSelf,
+    lifeSeq: 12,
+    health: MULTIPLAYER.maxHealth,
+    deathCause: null,
+    stateSeq: 12,
+  };
+  let syncs = 0;
+  let respawnActionId: string | null = null;
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const delivered: string[] = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") {
+        return jsonResponse(joinResponse({ players: [deadSelf] }));
+      }
+      syncs += 1;
+      return jsonResponse(syncResponse(syncs === 1
+        ? {
+            players: [deadSelf],
+            respawnResult: respawnActionId
+              ? { actionId: respawnActionId, status: "accepted" }
+              : null,
+          }
+        : { players: [respawnedSelf] }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.respawnResult) delivered.push(response.respawnResult.actionId);
+      return applied();
+    },
+  });
+  respawnActionId = client.requestRespawn();
+  assert.ok(respawnActionId);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().players[0]?.health, 0);
+  assert.equal(client.getSnapshot().respawnPending, true);
+  assert.equal(client.requestRespawn(), null);
+
+  await clock.runNext();
+  const followUpBody = JSON.parse(String(requests[2]?.init?.body)) as Record<string, unknown>;
+  assert.equal("respawn" in followUpBody, false);
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 12);
+  assert.equal(client.getSnapshot().respawnPending, false);
+  assert.deepEqual(delivered, [respawnActionId, respawnActionId]);
+});
+
+test("rejected respawn clears pending so the canonical-dead life can retry", async () => {
+  const clock = new FakeClock();
+  const deadSelf = selfPlayer({
+    lifeSeq: 8,
+    health: 0,
+    deathCause: "void",
+    combatReady: false,
+  });
+  let respawnActionId: string | null = null;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => input === "/api/multiplayer/join"
+      ? jsonResponse(joinResponse({ players: [deadSelf] }))
+      : jsonResponse(syncResponse({
+          players: [deadSelf],
+          respawnResult: respawnActionId
+            ? { actionId: respawnActionId, status: "rejected", reason: "STALE_LIFE" }
+            : null,
+        })),
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+  respawnActionId = client.requestRespawn();
+  assert.ok(respawnActionId);
+  assert.equal(client.getSnapshot().respawnPending, true);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().respawnPending, false);
+  assert.ok(client.requestRespawn());
+});
+
+test("replacement identity clears an old dead life respawn pending state", async () => {
+  const clock = new FakeClock();
+  const oldSelf = selfPlayer({
+    lifeSeq: 3,
+    health: 0,
+    deathCause: "danger",
+    combatReady: false,
+  });
+  const replacementToken = `${"B".repeat(42)}E`;
+  const replacement = selfPlayer({ id: REPLACEMENT_SELF_ID, lifeSeq: 0, stateSeq: 1 });
+  let joins = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return joins === 1
+          ? jsonResponse(joinResponse({ players: [oldSelf] }))
+          : jsonResponse(joinResponse({
+              self: { id: REPLACEMENT_SELF_ID, slot: 1, token: replacementToken },
+              players: [replacement],
+            }));
+      }
+      throw new Error("old dead identity disconnected");
+    },
+  });
+  await client.join();
+  assert.ok(client.requestRespawn());
+  assert.equal(client.getSnapshot().respawnPending, true);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.equal(client.getSnapshot().respawnPending, true);
+  await clock.runNext();
+
+  assert.equal(client.getSnapshot().self?.id, REPLACEMENT_SELF_ID);
+  assert.equal(client.getSnapshot().respawnPending, false);
 });
 
 test("a canonical life change drops every old-life queue instead of rebinding it", async () => {

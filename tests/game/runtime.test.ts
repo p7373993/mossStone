@@ -1579,6 +1579,8 @@ test("shared resume requests server respawn without locally reviving", () => {
     pitch: 0,
   }, { health: 0, lifeSeq: 1, deathCause: "void" }));
   let requests = 0;
+  let audioResumes = 0;
+  let pointerLocks = 0;
   const runtime = {
     disposed: false,
     started: true,
@@ -1591,6 +1593,15 @@ test("shared resume requests server respawn without locally reviving", () => {
         },
       },
     },
+    audio: {
+      resume: () => {
+        audioResumes += 1;
+        return Promise.resolve();
+      },
+    },
+    lockPointer: () => {
+      pointerLocks += 1;
+    },
   };
 
   GameRuntime.prototype.resume.call(runtime);
@@ -1598,6 +1609,8 @@ test("shared resume requests server respawn without locally reviving", () => {
   assert.equal(requests, 1);
   assert.equal(core.getSnapshot().phase, "dead");
   assert.equal(core.getSnapshot().health, 0);
+  assert.equal(audioResumes, 0);
+  assert.equal(pointerLocks, 0);
 });
 
 test("starting a canonical-dead runtime schedules rendering without restoring pointer control", () => {

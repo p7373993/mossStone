@@ -56,7 +56,10 @@ export type MultiplayerSnapshot = Readonly<{
   timeOfDay: number;
   pvpEnabled: boolean;
   combatReady: boolean;
+  respawnPending: boolean;
 }>;
+
+type MultiplayerSnapshotInput = Omit<MultiplayerSnapshot, "respawnPending">;
 
 export type MultiplayerClientDependencies = {
   fetch?: FetchLike;
@@ -112,6 +115,7 @@ const INITIAL_SNAPSHOT: MultiplayerSnapshot = {
   timeOfDay: 0.25,
   pvpEnabled: false,
   combatReady: false,
+  respawnPending: false,
 };
 
 function browserClock(): MultiplayerClock {
@@ -320,6 +324,9 @@ export class MultiplayerClient {
     this.cachedSelfDamageResolution = null;
     this.pendingRespawnAction = null;
     this.cachedRespawnResult = null;
+    if (this.snapshot.respawnPending) {
+      this.snapshot = { ...this.snapshot, respawnPending: false };
+    }
     this.immediateSyncRequested = false;
     this.requestFlight = null;
     this.clearTimer();
@@ -446,6 +453,7 @@ export class MultiplayerClient {
       lifeSeq: self.lifeSeq,
     });
     this.pendingRespawnAction = action;
+    this.publish({ ...this.snapshot });
     this.requestImmediateSync();
     return action.actionId;
   }
@@ -471,8 +479,11 @@ export class MultiplayerClient {
     return !this.stopped && generation === this.generation;
   }
 
-  private publish(next: MultiplayerSnapshot): void {
-    this.snapshot = next;
+  private publish(next: MultiplayerSnapshotInput): void {
+    this.snapshot = {
+      ...next,
+      respawnPending: this.pendingRespawnAction !== null || this.cachedRespawnResult !== null,
+    };
     for (const listener of this.listeners) {
       try {
         listener();
@@ -480,6 +491,12 @@ export class MultiplayerClient {
         // A broken subscriber cannot stop lease renewal for the other clients.
       }
     }
+  }
+
+  private publishRespawnPendingIfChanged(): void {
+    const pending = this.pendingRespawnAction !== null || this.cachedRespawnResult !== null;
+    if (this.snapshot.respawnPending === pending) return;
+    this.publish({ ...this.snapshot });
   }
 
   private publishReconnecting(): void {
@@ -880,6 +897,7 @@ export class MultiplayerClient {
       rejectedSelfDamageActions: [],
       respawnResult: null,
     });
+    this.publishRespawnPendingIfChanged();
   }
 
   private applySync(adapter: MultiplayerAdapter, response: SyncResponse): void {
@@ -946,10 +964,25 @@ export class MultiplayerClient {
       this.cachedSelfDamageResolution = null;
     }
     if (cachedRespawnResult && this.cachedRespawnResult === cachedRespawnResult) {
-      if (this.pendingRespawnAction?.actionId === cachedRespawnResult.actionId) {
+      const pendingRespawn = this.pendingRespawnAction?.actionId === cachedRespawnResult.actionId
+        ? this.pendingRespawnAction
+        : null;
+      const selfId = this.snapshot.self?.id;
+      const canonicalSelf = selfId
+        ? delivered.players.find((player) => player.id === selfId)
+        : undefined;
+      const canonicalRespawnApplied = cachedRespawnResult.status === "accepted" &&
+        pendingRespawn !== null &&
+        canonicalSelf !== undefined &&
+        canonicalSelf.health > 0 &&
+        canonicalSelf.lifeSeq > pendingRespawn.lifeSeq;
+      if (
+        cachedRespawnResult.status === "rejected" ||
+        canonicalRespawnApplied
+      ) {
         this.pendingRespawnAction = null;
+        this.cachedRespawnResult = null;
       }
-      this.cachedRespawnResult = null;
     }
   }
 
