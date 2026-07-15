@@ -66,6 +66,9 @@ const HUD_INTERVAL_SECONDS = 1 / 6;
 const HOTBAR_SIZE = 8;
 const DEFAULT_TIME_OF_DAY = 0.25;
 const ACCUMULATOR_EPSILON = 1e-10;
+// RuntimeCore permits one pending world action; retaining 64 completed IDs
+// covers consecutive adapter failures without allowing session-long growth.
+const MAX_HANDLED_WORLD_ACTION_IDS = 64;
 
 export function chunkOriginForPosition(
   position: Readonly<Pick<Vec3, "x" | "z">>,
@@ -471,6 +474,7 @@ export class RuntimeCore {
   private sharedRevision = 0;
   private lastCombatRevision = 0;
   private pendingWorldAction: PendingWorldAction | null = null;
+  private readonly handledWorldActionIds = new Set<string>();
   private readonly pendingSelfDamage: PendingSelfDamage[] = [];
   private readonly deferredDrops: ItemId[] = [];
   private readonly onWorldAction: ((action: WorldAction) => void) | null;
@@ -759,16 +763,23 @@ export class RuntimeCore {
   }
 
   resolveWorldAction(result: WorldActionResolution): boolean {
+    if (this.handledWorldActionIds.delete(result.actionId)) {
+      this.handledWorldActionIds.add(result.actionId);
+      return true;
+    }
     const pending = this.pendingWorldAction;
     if (!pending || pending.action.actionId !== result.actionId) return false;
     this.pendingWorldAction = null;
     if (result.accepted) {
-      if (this.flushDeferredDrops()) this.publish();
+      const published = this.flushDeferredDrops();
+      this.rememberHandledWorldAction(result.actionId);
+      if (published) this.publish();
       return true;
     }
 
     this.restorePendingWorldAction(pending, result.x, result.y, result.z, result.block);
     this.flushDeferredDrops();
+    this.rememberHandledWorldAction(result.actionId);
     this.publish();
     return true;
   }
@@ -1202,6 +1213,13 @@ export class RuntimeCore {
     );
     this.flushDeferredDrops();
     return action.actionId;
+  }
+
+  private rememberHandledWorldAction(actionId: string): void {
+    this.handledWorldActionIds.add(actionId);
+    if (this.handledWorldActionIds.size <= MAX_HANDLED_WORLD_ACTION_IDS) return;
+    const oldest = this.handledWorldActionIds.values().next().value;
+    if (oldest !== undefined) this.handledWorldActionIds.delete(oldest);
   }
 
   private flushDeferredDrops(): boolean {

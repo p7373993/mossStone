@@ -1326,6 +1326,129 @@ test("a cached rejected receipt resolves before new death and canonical edits", 
   assert.deepEqual(core.consumeEffects(), ["death"]);
 });
 
+test("an accepted receipt remains handled after a later adapter throw and exact redelivery", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "dirt", count: 5 };
+  const target = beginOptimisticBreak(core, actions);
+  core.consumeEffects();
+  const confirmedBeforeReceipt = core.createSave(1).player.inventory;
+  let throwAfterReceipt = true;
+  const runtime = {
+    disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: {
+      update: () => {
+        if (throwAfterReceipt) throw new Error("after accepted receipt");
+      },
+    },
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+  const response = syncResponse({ acceptedActionIds: [actions[0]!.actionId] });
+
+  assert.throws(
+    () => applyMultiplayerSync.call(runtime, response),
+    /after accepted receipt/,
+  );
+  const confirmedAfterFirstDelivery = core.createSave(2).player.inventory;
+  assert.deepEqual(confirmedBeforeReceipt[0], { item: "dirt", count: 5 });
+  assert.deepEqual(confirmedAfterFirstDelivery[0], { item: "dirt", count: 6 });
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+
+  throwAfterReceipt = false;
+  const redelivered = applyMultiplayerSync.call(runtime, response);
+
+  assert.deepEqual(redelivered, {
+    handledWorldActionIds: [actions[0]!.actionId],
+    combatRevision: 0,
+  });
+  assert.deepEqual(core.createSave(3).player.inventory, confirmedAfterFirstDelivery);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+  assert.equal(core.resolveWorldAction({ accepted: true, actionId: "unknown-action" }), false);
+});
+
+test("a rejected receipt remains handled after a later adapter throw and exact redelivery", () => {
+  const actions: WorldAction[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+  });
+  core.inventory.slots[0] = { item: "dirt", count: 5 };
+  const inventoryBeforeAction = core.inventory.snapshot();
+  const target = beginOptimisticBreak(core, actions);
+  core.consumeEffects();
+  let resolutionPublishes = 0;
+  core.subscribe(() => {
+    resolutionPublishes += 1;
+  });
+  let throwAfterReceipt = true;
+  const runtime = {
+    disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: {
+      update: () => {
+        if (throwAfterReceipt) throw new Error("after rejected receipt");
+      },
+    },
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+  const response = syncResponse({
+    rejectedActions: [{
+      actionId: actions[0]!.actionId,
+      ...target,
+      block: BLOCK.STONE,
+    }],
+  });
+
+  assert.throws(
+    () => applyMultiplayerSync.call(runtime, response),
+    /after rejected receipt/,
+  );
+  assert.equal(resolutionPublishes, 1);
+  assert.deepEqual(core.inventory.snapshot(), inventoryBeforeAction);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.STONE);
+
+  throwAfterReceipt = false;
+  const redelivered = applyMultiplayerSync.call(runtime, response);
+
+  assert.deepEqual(redelivered, {
+    handledWorldActionIds: [actions[0]!.actionId],
+    combatRevision: 0,
+  });
+  assert.equal(resolutionPublishes, 1);
+  assert.deepEqual(core.inventory.snapshot(), inventoryBeforeAction);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.STONE);
+});
+
 test("runtime adapter queues an immediate save once for a handled canonical death", () => {
   const core = createRuntimeCore({ seed: 9, onSelfDamage: () => null });
   let saves = 0;

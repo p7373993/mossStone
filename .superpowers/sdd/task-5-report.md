@@ -164,3 +164,21 @@ all multiplayer regressions: 138 tests, 138 pass, 0 fail, 71061.2452 ms
 ```
 
 The receipt regressions cover accepted and rejected cached adapter delivery in the same response as canonical edits and a new death/identity. They assert returned handled IDs, no erroneous abandonment, canonical edit precedence, exactly-once death presentation, and inventory penalties against accepted/rejected final inventory. The first-delivery regression also proves a later-enabled damage enqueue cannot receive the old identity's pending void hazard.
+
+## Post-resolution adapter failure fix (2026-07-15)
+
+One final Important review found an acknowledgement hole after successful world-action resolution: `RuntimeCore` cleared the pending action, then a later adapter operation could throw before `GameRuntime` returned `handledWorldActionIds`. `MultiplayerClient` correctly retained and redelivered its exact cached receipt, but the core no longer recognized the completed ID, so the client could never clear it.
+
+True RED evidence used real `RuntimeCore` state through the `GameRuntime.applyMultiplayerSync` adapter boundary. Accepted and rejected cases each resolved once, forced `remotePlayers.update` to throw, and then redelivered the identical response. The targeted run was `0/2`: both redeliveries expected the original handled ID and returned `handledWorldActionIds: []`.
+
+`RuntimeCore` now keeps a 64-entry LRU-style handled world-action ID journal. A successful accepted/rejected resolution records its ID immediately after the one-time state transition and before later adapter work. Exact redelivery refreshes and acknowledges the journal entry without replaying reward confirmation, rollback, inventory changes, block changes, effects, or publication. Evicting the least-recently observed completed ID bounds session memory explicitly; unknown and abandoned IDs still return `false`.
+
+Fresh GREEN evidence after the final fix:
+
+```text
+runtime + survival + save: 150 tests, 150 pass, 0 fail,  1741.3994 ms
+multiplayer client:          55 tests,  55 pass, 0 fail,   694.5630 ms
+all multiplayer regressions: 138 tests, 138 pass, 0 fail, 85291.5264 ms
+```
+
+The new adapter regressions assert handled-ID redelivery plus exactly-once accepted confirmation and rejected rollback. The existing real `MultiplayerClient` cache/replay suite remains green, including detached receipt replay until adapter acknowledgement and adapter-failure retry behavior.
