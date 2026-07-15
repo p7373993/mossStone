@@ -1785,7 +1785,6 @@ test("respawn is exclusive and keeps its exact action across fetch failure and s
   });
   const respawnedSelf = {
     ...deadSelf,
-    lifeSeq: 6,
     health: MULTIPLAYER.maxHealth,
     deathCause: null,
     stateSeq: 6,
@@ -1846,7 +1845,7 @@ test("respawn is exclusive and keeps its exact action across fetch failure and s
   const retryBody = JSON.parse(String(requests[3]?.init?.body)) as Record<string, unknown>;
   assert.deepEqual(retryBody.respawn, firstBody.respawn);
   assert.deepEqual(deliveredRespawns, [respawnActionId]);
-  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 6);
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 5);
   assert.equal(client.getSnapshot().respawnPending, false);
   assert.equal(client.requestRespawn(), null);
 });
@@ -1861,7 +1860,6 @@ test("respawn pending survives adapter failure and clears only after canonical r
   });
   const respawnedSelf = {
     ...deadSelf,
-    lifeSeq: 6,
     health: MULTIPLAYER.maxHealth,
     deathCause: null,
     stateSeq: 6,
@@ -1904,7 +1902,7 @@ test("respawn pending survives adapter failure and clears only after canonical r
 
   client.detach(throwingAdapter);
   await clock.runNext();
-  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 6);
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 5);
   assert.equal(client.getSnapshot().respawnPending, true);
 
   const replayed: string[] = [];
@@ -1929,7 +1927,6 @@ test("accepted respawn stays pending until a later canonical alive snapshot is a
   });
   const respawnedSelf = {
     ...deadSelf,
-    lifeSeq: 12,
     health: MULTIPLAYER.maxHealth,
     deathCause: null,
     stateSeq: 12,
@@ -1976,9 +1973,132 @@ test("accepted respawn stays pending until a later canonical alive snapshot is a
   await clock.runNext();
   const followUpBody = JSON.parse(String(requests[2]?.init?.body)) as Record<string, unknown>;
   assert.equal("respawn" in followUpBody, false);
-  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 12);
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 11);
   assert.equal(client.getSnapshot().respawnPending, false);
   assert.deepEqual(delivered, [respawnActionId, respawnActionId]);
+});
+
+test("lost respawn receipt stays pending through same-life alive join until adapter success", async () => {
+  const clock = new FakeClock();
+  const deadSelf = selfPlayer({
+    lifeSeq: 13,
+    health: 0,
+    deathCause: "void",
+    combatReady: false,
+  });
+  const respawnedSelf = {
+    ...deadSelf,
+    health: MULTIPLAYER.maxHealth,
+    deathCause: null,
+    stateSeq: 14,
+  };
+  let joins = 0;
+  let aliveApplications = 0;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input) => {
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return jsonResponse(joinResponse({ players: [joins === 1 ? deadSelf : respawnedSelf] }));
+      }
+      throw new Error("server committed respawn but response was lost");
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      const self = response.players.find(({ id }) => id === SELF_ID);
+      if (self && self.health > 0) {
+        aliveApplications += 1;
+        if (aliveApplications === 1) throw new Error("alive snapshot presentation failed");
+      }
+      return applied();
+    },
+  });
+  const actionId = client.requestRespawn();
+  assert.ok(actionId);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.equal(client.getSnapshot().respawnPending, true);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.equal(client.getSnapshot().players[0]?.health, MULTIPLAYER.maxHealth);
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 13);
+  assert.equal(client.getSnapshot().respawnPending, true);
+  assert.equal(client.requestRespawn(), null);
+
+  await clock.runNext();
+  assert.equal(aliveApplications, 2);
+  assert.equal(client.getSnapshot().status.state, "online");
+  assert.equal(client.getSnapshot().respawnPending, false);
+  assert.equal(client.requestRespawn(), null);
+});
+
+test("a newer dead life retains old respawn pending until adapter applies it, then allows retry", async () => {
+  const clock = new FakeClock();
+  const initialDeath = selfPlayer({
+    lifeSeq: 20,
+    health: 0,
+    deathCause: "fall",
+    combatReady: false,
+  });
+  const newerDeath = {
+    ...initialDeath,
+    lifeSeq: 21,
+    deathCause: "danger" as const,
+    stateSeq: 21,
+  };
+  let joins = 0;
+  let newerDeathApplications = 0;
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return jsonResponse(joinResponse({ players: [joins === 1 ? initialDeath : newerDeath] }));
+      }
+      if (joins === 1) throw new Error("old respawn response lost before a later death");
+      return jsonResponse(syncResponse({ players: [newerDeath] }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      const self = response.players.find(({ id }) => id === SELF_ID);
+      if (self?.lifeSeq === 21) {
+        newerDeathApplications += 1;
+        if (newerDeathApplications === 1) throw new Error("new death presentation failed");
+      }
+      return applied();
+    },
+  });
+  const oldActionId = client.requestRespawn();
+  assert.ok(oldActionId);
+
+  await clock.runNext();
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 21);
+  assert.equal(client.getSnapshot().respawnPending, true);
+  assert.equal(client.requestRespawn(), null);
+
+  await clock.runNext();
+  assert.equal(newerDeathApplications, 2);
+  assert.equal(client.getSnapshot().respawnPending, false);
+  const nextActionId = client.requestRespawn();
+  assert.ok(nextActionId);
+  assert.notEqual(nextActionId, oldActionId);
+  await clock.runNext();
+  const body = JSON.parse(String(requests.at(-1)?.init?.body)) as Record<string, unknown>;
+  assert.deepEqual(body.respawn, { actionId: nextActionId, lifeSeq: 21 });
 });
 
 test("rejected respawn clears pending so the canonical-dead life can retry", async () => {

@@ -573,13 +573,6 @@ export class MultiplayerClient {
     ) {
       this.pendingSelfDamageAction = null;
     }
-    if (
-      this.pendingRespawnAction !== null &&
-      this.pendingRespawnAction.lifeSeq !== lifeSeq &&
-      this.cachedRespawnResult === null
-    ) {
-      this.pendingRespawnAction = null;
-    }
     this.confirmedCombatReady = false;
     this.desiredPvpEnabled = false;
     this.immediateSyncRequested = false;
@@ -904,6 +897,7 @@ export class MultiplayerClient {
     const cachedCombatResolution = this.cachedCombatResolution;
     const cachedSelfDamageResolution = this.cachedSelfDamageResolution;
     const cachedRespawnResult = this.cachedRespawnResult;
+    const pendingRespawnAction = this.pendingRespawnAction;
     const delivered: SyncResponse = {
       ...response,
       acceptedActionIds: this.pendingAcceptedActionIds(),
@@ -963,24 +957,25 @@ export class MultiplayerClient {
       }
       this.cachedSelfDamageResolution = null;
     }
-    if (cachedRespawnResult && this.cachedRespawnResult === cachedRespawnResult) {
-      const pendingRespawn = this.pendingRespawnAction?.actionId === cachedRespawnResult.actionId
-        ? this.pendingRespawnAction
-        : null;
-      const selfId = this.snapshot.self?.id;
-      const canonicalSelf = selfId
-        ? delivered.players.find((player) => player.id === selfId)
-        : undefined;
-      const canonicalRespawnApplied = cachedRespawnResult.status === "accepted" &&
-        pendingRespawn !== null &&
-        canonicalSelf !== undefined &&
-        canonicalSelf.health > 0 &&
-        canonicalSelf.lifeSeq > pendingRespawn.lifeSeq;
-      if (
-        cachedRespawnResult.status === "rejected" ||
-        canonicalRespawnApplied
-      ) {
+    const selfId = this.snapshot.self?.id;
+    const canonicalSelf = selfId
+      ? delivered.players.find((player) => player.id === selfId)
+      : undefined;
+    const canonicalRespawnSettled = pendingRespawnAction !== null &&
+      canonicalSelf !== undefined &&
+      (canonicalSelf.health > 0 || canonicalSelf.lifeSeq !== pendingRespawnAction.lifeSeq);
+    const rejectedRespawnSettled = pendingRespawnAction !== null &&
+      cachedRespawnResult?.status === "rejected" &&
+      cachedRespawnResult.actionId === pendingRespawnAction.actionId;
+    if (canonicalRespawnSettled || rejectedRespawnSettled) {
+      if (this.pendingRespawnAction === pendingRespawnAction) {
         this.pendingRespawnAction = null;
+      }
+      if (
+        cachedRespawnResult !== null &&
+        this.cachedRespawnResult === cachedRespawnResult &&
+        cachedRespawnResult.actionId === pendingRespawnAction?.actionId
+      ) {
         this.cachedRespawnResult = null;
       }
     }
