@@ -76,7 +76,7 @@ function combatEvent(revision: number, overrides: Partial<CombatEvent> = {}): Co
 
 function syncResponse(overrides: Partial<SyncResponse> = {}): SyncResponse {
   return {
-    protocol: 2,
+    protocol: 3,
     serverTimeMs: 1,
     leaseUntilMs: 2,
     players: [],
@@ -87,6 +87,9 @@ function syncResponse(overrides: Partial<SyncResponse> = {}): SyncResponse {
     combatEvents: [],
     acceptedCombatActionIds: [],
     rejectedCombatActions: [],
+    acceptedSelfDamageActionIds: [],
+    rejectedSelfDamageActions: [],
+    respawnResult: null,
     ...overrides,
   };
 }
@@ -109,6 +112,10 @@ function remotePlayer(
     pvpEnabled: true,
     attackSeq: 0,
     hurtSeq: 0,
+    health: 10,
+    lifeSeq: 0,
+    deathCause: null,
+    selfDamageSeq: 0,
     updatedAtMs: 1,
     ...overrides,
   };
@@ -179,6 +186,198 @@ test("paused inventory state still accepts authoritative PvP damage", () => {
   assert.equal(core.getSnapshot().phase, "paused");
   assert.equal(core.getSnapshot().health, 8);
   assert.deepEqual(core.consumeEffects(), ["hurt"]);
+});
+
+test("shared combat events advance presentation and ACK without subtracting canonical health", () => {
+  const core = createRuntimeCore({ seed: 9, onSelfDamage: () => null });
+  core.reconcileMultiplayerSelf(remotePlayer(SELF_PLAYER_ID, {
+    x: 7.5,
+    y: 25,
+    z: 8.5,
+    yaw: 0,
+    pitch: 0,
+  }, { health: 7 }));
+
+  assert.equal(core.applyCombatEvents([combatEvent(2), combatEvent(1)]), 2);
+  assert.equal(core.getSnapshot().health, 7);
+  assert.deepEqual(core.consumeEffects(), ["hurt", "hurt"]);
+  assert.equal(core.applyCombatEvents([combatEvent(1), combatEvent(2)]), 2);
+  assert.equal(core.getSnapshot().health, 7);
+});
+
+test("shared canonical self overrides saved health and pose", () => {
+  const save = savedGame({
+    player: {
+      ...savedGame().player,
+      position: { x: 4.5, y: 30, z: 4.5 },
+      health: 2,
+      hunger: 6,
+    },
+  });
+  const core = createRuntimeCore({ seed: 9, save, onSelfDamage: () => null });
+  const self = remotePlayer(SELF_PLAYER_ID, {
+    x: 12.5,
+    y: 27,
+    z: 13.5,
+    yaw: Math.PI / 2,
+    pitch: 0.25,
+  }, { health: 8 });
+
+  const transition = core.reconcileMultiplayerSelf(self);
+
+  assert.equal(core.getSnapshot().health, 8);
+  assert.equal(core.getSnapshot().hunger, 6);
+  assert.deepEqual(core.player.position, { x: 12.5, y: 27, z: 13.5 });
+  assert.deepEqual(core.getPose(), self.pose);
+  assert.equal(transition.poseChanged, true);
+  assert.deepEqual(core.createSave(2).multiplayerLife, {
+    playerId: SELF_PLAYER_ID,
+    appliedLifeSeq: 0,
+  });
+});
+
+test("shared void damage survives a busy client queue without local death or health loss", () => {
+  const attempts: Array<{ damage: number; cause: string }> = [];
+  let accept = false;
+  const core = createRuntimeCore({
+    seed: 9,
+    onSelfDamage: (damage, cause) => {
+      attempts.push({ damage, cause });
+      return accept ? "queued-damage" : null;
+    },
+  });
+  const safe = { ...core.player.position };
+
+  core.player.position.y = PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon;
+  core.step(1 / 60);
+  core.player.position = safe;
+  assert.deepEqual(attempts, [{ damage: 10, cause: "void" }]);
+  assert.equal(core.getSnapshot().health, 10);
+  assert.equal(core.getSnapshot().phase, "playing");
+
+  accept = true;
+  core.step(1 / 60);
+  assert.deepEqual(attempts, [
+    { damage: 10, cause: "void" },
+    { damage: 10, cause: "void" },
+  ]);
+  assert.equal(core.getSnapshot().health, 10);
+});
+
+test("persistent shared void damage coalesces while the client queue stays unavailable", () => {
+  let attempts = 0;
+  let acceptOne = false;
+  let accepted = false;
+  const core = createRuntimeCore({
+    seed: 9,
+    onSelfDamage: () => {
+      attempts += 1;
+      if (!acceptOne || accepted) return null;
+      accepted = true;
+      return "coalesced-void";
+    },
+  });
+  const safe = { ...core.player.position };
+  core.player.position.y = PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon;
+
+  for (let frame = 0; frame < 300; frame += 1) core.step(1 / 60);
+  core.player.position = safe;
+  const attemptsBeforeAcceptance = attempts;
+  acceptOne = true;
+  core.step(1 / 60);
+
+  assert.equal(accepted, true);
+  assert.equal(attempts - attemptsBeforeAcceptance, 1);
+  assert.equal(core.getSnapshot().health, 10);
+  assert.equal(core.getSnapshot().phase, "playing");
+});
+
+test("a replacement multiplayer identity cannot inherit an unaccepted local hazard", () => {
+  const attempts: Array<{ damage: number; cause: string }> = [];
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  let accept = false;
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+    onWorldActionAbandoned: (actionId) => abandoned.push(actionId),
+    onSelfDamage: (damage, cause) => {
+      attempts.push({ damage, cause });
+      return accept ? "replacement-action" : null;
+    },
+  });
+  const pose = { ...core.getPose() };
+  core.reconcileMultiplayerSelf(remotePlayer(SELF_PLAYER_ID, pose));
+  const target = beginOptimisticBreak(core, actions);
+
+  core.player.position.y = PLAYER_SAFETY.voidY - PLAYER_SAFETY.boundaryEpsilon;
+  core.step(1 / 60);
+  assert.deepEqual(attempts, [{ damage: 10, cause: "void" }]);
+
+  core.reconcileMultiplayerSelf(remotePlayer(TARGET_PLAYER_ID, pose));
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  accept = true;
+  core.step(1 / 60);
+
+  assert.deepEqual(attempts, [{ damage: 10, cause: "void" }]);
+  assert.deepEqual(core.createSave(2).multiplayerLife, {
+    playerId: TARGET_PLAYER_ID,
+    appliedLifeSeq: 0,
+  });
+});
+
+test("shared fall, starvation, and Gloam hazards enqueue damage without finalizing health", () => {
+  const fallIntents: Array<{ damage: number; cause: string }> = [];
+  const fall = createRuntimeCore({
+    seed: 9,
+    onSelfDamage: (damage, cause) => {
+      fallIntents.push({ damage, cause });
+      return crypto.randomUUID();
+    },
+  });
+  const surface = fall.world.surfaceY(
+    Math.floor(fall.player.position.x),
+    Math.floor(fall.player.position.z),
+  ) + 1;
+  fall.player.position.y = surface + PLAYER_SAFETY.safeFallDistance + 3;
+  fall.player.velocity.y = 0;
+  runUntilSettled(fall);
+  assert.ok(fallIntents.some(({ cause, damage }) => cause === "fall" && damage === 3));
+  assert.equal(fall.getSnapshot().health, 10);
+
+  const starvationIntents: Array<{ damage: number; cause: string }> = [];
+  const starvation = createRuntimeCore({
+    seed: 9,
+    save: savedGame({ player: { ...savedGame().player, hunger: 0 } }),
+    onSelfDamage: (damage, cause) => {
+      starvationIntents.push({ damage, cause });
+      return crypto.randomUUID();
+    },
+  });
+  for (let step = 0; step < 25; step += 1) starvation.step(0.25);
+  assert.ok(starvationIntents.some(({ cause, damage }) => cause === "exhaustion" && damage === 1));
+  assert.equal(starvation.getSnapshot().health, 10);
+
+  const dangerIntents: Array<{ damage: number; cause: string }> = [];
+  const night = savedGame();
+  night.timeOfDay = 0.8;
+  const danger = createRuntimeCore({
+    seed: 9,
+    save: night,
+    onSelfDamage: (damage, cause) => {
+      dangerIntents.push({ damage, cause });
+      return crypto.randomUUID();
+    },
+  });
+  danger.step(1 / 60);
+  const gloam = danger.creatureSnapshot()[0];
+  assert.ok(gloam);
+  danger.player.position = { ...gloam.position };
+  danger.player.velocity = { x: 0, y: 0, z: 0 };
+  for (let frame = 0; frame < 32; frame += 1) danger.step(1 / 60);
+  assert.ok(dangerIntents.some(({ cause, damage }) => cause === "danger" && damage > 0));
+  assert.equal(danger.getSnapshot().health, 10);
 });
 
 test("runtime chunk origins follow both seeded spawn and saved resume positions", () => {
@@ -257,6 +456,152 @@ function beginOptimisticPlacement(
   assert.equal(actions.length, 1);
   return placement;
 }
+
+test("a new canonical dead life rolls back and applies the local inventory penalty exactly once", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "stone_pick", count: 1, durability: 80 };
+  inventory[1] = { item: "stone", count: 9 };
+  const actions: WorldAction[] = [];
+  const abandoned: string[] = [];
+  const core = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+    onWorldActionAbandoned: (actionId) => abandoned.push(actionId),
+    onSelfDamage: () => null,
+  });
+  for (let index = 0; index < inventory.length; index += 1) {
+    const slot = inventory[index];
+    core.inventory.slots[index] = slot ? { ...slot } : null;
+  }
+  const target = beginOptimisticBreak(core, actions);
+  assert.deepEqual(core.consumeEffects(), ["break"]);
+  const dead = remotePlayer(SELF_PLAYER_ID, {
+    x: 18.5,
+    y: 24,
+    z: 19.5,
+    yaw: 0.75,
+    pitch: -0.2,
+  }, {
+    health: 0,
+    lifeSeq: 1,
+    deathCause: "fall",
+  });
+
+  const first = core.reconcileMultiplayerSelf(dead);
+  const handledSave = core.createSave(10);
+
+  assert.equal(first.persistLife, true);
+  assert.equal(first.enteredDeath, true);
+  assert.deepEqual(abandoned, [actions[0]!.actionId]);
+  assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.DIRT);
+  assert.deepEqual(core.inventory.slots[0], { item: "stone_pick", count: 1, durability: 80 });
+  assert.deepEqual(core.inventory.slots[1], { item: "stone", count: 4 });
+  assert.equal(core.getSnapshot().health, 0);
+  assert.equal(core.getSnapshot().phase, "dead");
+  assert.deepEqual(core.player.position, { x: 18.5, y: 24, z: 19.5 });
+  assert.deepEqual(core.consumeEffects(), ["death"]);
+  assert.ok(core.getSnapshot().message);
+  assert.deepEqual(handledSave.multiplayerLife, {
+    playerId: SELF_PLAYER_ID,
+    appliedLifeSeq: 1,
+  });
+
+  const duplicate = core.reconcileMultiplayerSelf(dead);
+  assert.equal(duplicate.persistLife, false);
+  assert.equal(duplicate.enteredDeath, false);
+  assert.deepEqual(core.inventory.slots[1], { item: "stone", count: 4 });
+  assert.deepEqual(core.consumeEffects(), []);
+
+  const reloaded = createRuntimeCore({ seed: 9, save: handledSave, onSelfDamage: () => null });
+  reloaded.reconcileMultiplayerSelf(dead);
+  assert.deepEqual(reloaded.inventory.slots[1], { item: "stone", count: 4 });
+  assert.deepEqual(reloaded.consumeEffects(), []);
+  assert.equal(reloaded.getSnapshot().phase, "dead");
+  assert.equal(reloaded.getSnapshot().message, null);
+});
+
+test("an alive higher life applies a missed inventory penalty before one confirmed adoption", () => {
+  const inventory: InventorySlot[] = Array.from({ length: 24 }, () => null);
+  inventory[0] = { item: "stone", count: 9 };
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, health: 0, hunger: 2, inventory },
+      multiplayerLife: { playerId: SELF_PLAYER_ID, appliedLifeSeq: 1 },
+    }),
+    onSelfDamage: () => null,
+  });
+  const alive = remotePlayer(SELF_PLAYER_ID, {
+    x: 21.5,
+    y: 26,
+    z: 22.5,
+    yaw: -0.5,
+    pitch: 0.1,
+  }, { health: 10, lifeSeq: 2 });
+
+  const first = core.reconcileMultiplayerSelf(alive);
+  assert.equal(first.persistLife, true);
+  assert.equal(first.respawned, true);
+  assert.deepEqual(core.inventory.slots[0], { item: "stone", count: 4 });
+  assert.deepEqual({
+    phase: core.getSnapshot().phase,
+    health: core.getSnapshot().health,
+    hunger: core.getSnapshot().hunger,
+  }, { phase: "playing", health: 10, hunger: 10 });
+  assert.deepEqual(core.player.position, { x: 21.5, y: 26, z: 22.5 });
+  assert.deepEqual(core.consumeEffects(), []);
+
+  core.survival.hunger = 7;
+  const duplicate = core.reconcileMultiplayerSelf(alive);
+  assert.equal(duplicate.persistLife, false);
+  assert.equal(duplicate.respawned, false);
+  assert.deepEqual(core.inventory.slots[0], { item: "stone", count: 4 });
+  assert.equal(core.getSnapshot().hunger, 7);
+});
+
+test("a confirmed same-life respawn restores survival and canonical pose only once", () => {
+  const save = savedGame({
+    player: { ...savedGame().player, health: 0, hunger: 3 },
+    multiplayerLife: { playerId: SELF_PLAYER_ID, appliedLifeSeq: 4 },
+  });
+  const core = createRuntimeCore({ seed: 9, save, onSelfDamage: () => null });
+  const dead = remotePlayer(SELF_PLAYER_ID, {
+    x: 8.5,
+    y: 25,
+    z: 9.5,
+    yaw: 0,
+    pitch: 0,
+  }, { health: 0, lifeSeq: 4, deathCause: "pvp" });
+  core.reconcileMultiplayerSelf(dead);
+  assert.equal(core.getSnapshot().phase, "dead");
+
+  const alive = remotePlayer(SELF_PLAYER_ID, {
+    x: 48.5,
+    y: 24,
+    z: 48.5,
+    yaw: 0.4,
+    pitch: -0.1,
+  }, { health: 10, lifeSeq: 4 });
+  const confirmed = core.reconcileMultiplayerSelf(alive);
+  assert.equal(confirmed.respawned, true);
+  assert.deepEqual({
+    phase: core.getSnapshot().phase,
+    health: core.getSnapshot().health,
+    hunger: core.getSnapshot().hunger,
+  }, { phase: "playing", health: 10, hunger: 10 });
+  const confirmedPose = core.getPose();
+  assert.deepEqual(
+    { x: confirmedPose.x, y: confirmedPose.y, z: confirmedPose.z },
+    { x: alive.pose.x, y: alive.pose.y, z: alive.pose.z },
+  );
+  assert.ok(Math.abs(confirmedPose.yaw - alive.pose.yaw) < 1e-12);
+  assert.ok(Math.abs(confirmedPose.pitch - alive.pose.pitch) < 1e-12);
+
+  core.survival.hunger = 6;
+  const duplicate = core.reconcileMultiplayerSelf(alive);
+  assert.equal(duplicate.respawned, false);
+  assert.equal(core.getSnapshot().hunger, 6);
+});
 
 test("continuing in the shared room keeps personal state but replaces local world state", () => {
   const local = savedGame({
@@ -584,6 +929,227 @@ test("runtime adapter acknowledges only action results handled by its current co
   assert.deepEqual(result, { handledWorldActionIds: ["handled"], combatRevision: 0 });
 });
 
+test("runtime adapter queues an immediate save once for a handled canonical death", () => {
+  const core = createRuntimeCore({ seed: 9, onSelfDamage: () => null });
+  let saves = 0;
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    disposed: false,
+    combatRevision: 0,
+    combatFeedback: initialCombatFeedback(),
+    latestSnapshot: { ...core.getSnapshot(), combatFeedback: initialCombatFeedback() },
+    listeners: new Set<() => void>(),
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core,
+    queueSave: () => {
+      saves += 1;
+      return Promise.resolve();
+    },
+    syncCameraToCanonicalPose: () => undefined,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: { update: () => undefined },
+  });
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+  const dead = remotePlayer(SELF_PLAYER_ID, {
+    x: 10.5,
+    y: 24,
+    z: 11.5,
+    yaw: 0,
+    pitch: 0,
+  }, { health: 0, lifeSeq: 1, deathCause: "danger" });
+
+  applyMultiplayerSync.call(runtime, syncResponse({ players: [dead] }));
+  applyMultiplayerSync.call(runtime, syncResponse({ players: [dead] }));
+
+  assert.equal(saves, 1);
+  assert.deepEqual(core.createSave(3).multiplayerLife, {
+    playerId: SELF_PLAYER_ID,
+    appliedLifeSeq: 1,
+  });
+});
+
+test("confirmed respawn refreshes camera and runtime gates once even when pose is unchanged", () => {
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, health: 0 },
+      multiplayerLife: { playerId: SELF_PLAYER_ID, appliedLifeSeq: 1 },
+    }),
+    onSelfDamage: () => null,
+  });
+  const pose = { x: 8.5, y: 24, z: 9.5, yaw: 0, pitch: 0 };
+  core.reconcileMultiplayerSelf(remotePlayer(SELF_PLAYER_ID, pose, {
+    health: 0,
+    lifeSeq: 1,
+    deathCause: "void",
+  }));
+  let cameraSyncs = 0;
+  let audioResumes = 0;
+  let pointerLocks = 0;
+  const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+    disposed: false,
+    started: true,
+    lastFrameAt: 0,
+    combatRevision: 0,
+    combatFeedback: initialCombatFeedback(),
+    latestSnapshot: { ...core.getSnapshot(), combatFeedback: initialCombatFeedback() },
+    listeners: new Set<() => void>(),
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core,
+    queueSave: () => Promise.resolve(),
+    syncCameraToCanonicalPose: () => {
+      cameraSyncs += 1;
+    },
+    audio: {
+      resume: () => {
+        audioResumes += 1;
+        return Promise.resolve();
+      },
+    },
+    lockPointer: () => {
+      pointerLocks += 1;
+    },
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: { update: () => undefined },
+  });
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof runtime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+  const alive = remotePlayer(SELF_PLAYER_ID, pose, { health: 10, lifeSeq: 1 });
+
+  applyMultiplayerSync.call(runtime, syncResponse({ players: [alive] }));
+  applyMultiplayerSync.call(runtime, syncResponse({ players: [alive] }));
+
+  assert.equal(cameraSyncs, 1);
+  assert.equal(audioResumes, 1);
+  assert.equal(pointerLocks, 1);
+});
+
+test("shared resume requests server respawn without locally reviving", () => {
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, health: 0 },
+      multiplayerLife: { playerId: SELF_PLAYER_ID, appliedLifeSeq: 1 },
+    }),
+    onSelfDamage: () => null,
+  });
+  core.reconcileMultiplayerSelf(remotePlayer(SELF_PLAYER_ID, {
+    x: 8.5,
+    y: 24,
+    z: 9.5,
+    yaw: 0,
+    pitch: 0,
+  }, { health: 0, lifeSeq: 1, deathCause: "void" }));
+  let requests = 0;
+  const runtime = {
+    disposed: false,
+    started: true,
+    core,
+    options: {
+      multiplayerClient: {
+        requestRespawn: () => {
+          requests += 1;
+          return "respawn-action";
+        },
+      },
+    },
+  };
+
+  GameRuntime.prototype.resume.call(runtime);
+
+  assert.equal(requests, 1);
+  assert.equal(core.getSnapshot().phase, "dead");
+  assert.equal(core.getSnapshot().health, 0);
+});
+
+test("starting a canonical-dead runtime schedules rendering without restoring pointer control", () => {
+  const core = createRuntimeCore({
+    seed: 9,
+    save: savedGame({
+      player: { ...savedGame().player, health: 0 },
+      multiplayerLife: { playerId: SELF_PLAYER_ID, appliedLifeSeq: 1 },
+    }),
+    onSelfDamage: () => null,
+  });
+  core.reconcileMultiplayerSelf(remotePlayer(SELF_PLAYER_ID, {
+    x: 8.5,
+    y: 24,
+    z: 9.5,
+    yaw: 0,
+    pitch: 0,
+  }, { health: 0, lifeSeq: 1, deathCause: "void" }));
+  let frames = 0;
+  let intervals = 0;
+  let audioResumes = 0;
+  let pointerLocks = 0;
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      requestAnimationFrame: () => {
+        frames += 1;
+        return 1;
+      },
+      setInterval: () => {
+        intervals += 1;
+        return 2;
+      },
+    },
+  });
+  try {
+    const runtime = Object.assign(Object.create(GameRuntime.prototype), {
+      disposed: false,
+      started: false,
+      core,
+      attachListeners: () => undefined,
+      lastFrameAt: 0,
+      animationFrame: null,
+      autosaveTimer: null,
+      audio: {
+        resume: () => {
+          audioResumes += 1;
+          return Promise.resolve();
+        },
+      },
+      lockPointer: () => {
+        pointerLocks += 1;
+      },
+    });
+
+    GameRuntime.prototype.start.call(runtime);
+
+    assert.equal(runtime.started, true);
+    assert.equal(frames, 1);
+    assert.equal(intervals, 1);
+    assert.equal(audioResumes, 0);
+    assert.equal(pointerLocks, 0);
+  } finally {
+    if (previousWindow) {
+      Object.defineProperty(globalThis, "window", previousWindow);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+});
+
 test("runtime adapter queues one dirty batch after shared edits and action resolution", () => {
   const events: string[] = [];
   const dirtyBatches: Array<Array<{ x: number; z: number }>> = [];
@@ -641,7 +1207,7 @@ test("runtime adapter queues one dirty batch after shared edits and action resol
 });
 
 test("runtime adapter acknowledges combat and pulses accepted, rejected, and incoming hits once", () => {
-  const core = createRuntimeCore({ seed: 9 });
+  const core = createRuntimeCore({ seed: 9, onSelfDamage: () => null });
   const feedback = initialCombatFeedback();
   let notifications = 0;
   const runtime = Object.assign(Object.create(GameRuntime.prototype), {
@@ -678,7 +1244,7 @@ test("runtime adapter acknowledges combat and pulses accepted, rejected, and inc
   }));
 
   assert.deepEqual(accepted, { handledWorldActionIds: [], combatRevision: 3 });
-  assert.equal(core.getSnapshot().health, 8);
+  assert.equal(core.getSnapshot().health, 10);
   assert.deepEqual(runtime.combatFeedback, {
     target: "none",
     hitPulse: 1,
@@ -695,7 +1261,7 @@ test("runtime adapter acknowledges combat and pulses accepted, rejected, and inc
   }));
 
   assert.deepEqual(rejected, { handledWorldActionIds: [], combatRevision: 3 });
-  assert.equal(core.getSnapshot().health, 8);
+  assert.equal(core.getSnapshot().health, 10);
   assert.deepEqual(runtime.combatFeedback, {
     target: "none",
     hitPulse: 1,

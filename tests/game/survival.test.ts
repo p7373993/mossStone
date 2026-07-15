@@ -159,6 +159,16 @@ test("starvation damages and redberries restore hunger", () => {
   assert.equal(survival.hunger, 3);
 });
 
+test("shared starvation advances hunger clocks without finalizing canonical health", () => {
+  const survival = new SurvivalSystem({ health: 3, hunger: 1 });
+
+  assert.equal(survival.tickShared(50, { sprinting: false }), 0);
+  assert.equal(survival.hunger, 0);
+  assert.equal(survival.health, 3);
+  assert.equal(survival.tickShared(6, { sprinting: false }), 1);
+  assert.equal(survival.health, 3);
+});
+
 test("hunger depletion carries leftover time across the starvation boundary", () => {
   const survival = new SurvivalSystem({ health: 10, hunger: 1 });
   survival.tick(50, { sprinting: false });
@@ -198,6 +208,17 @@ test("damage observes hurt cooldown, emits death once, and reset clears state", 
   assert.equal(survival.tick(1, { sprinting: false }), null);
   assert.equal(survival.health, 10);
   assert.equal(survival.damage(1, 10.65), "hurt");
+});
+
+test("shared local damage preserves health while retaining the normal hurt gate", () => {
+  const survival = new SurvivalSystem({ health: 4, hunger: 10 });
+
+  assert.equal(survival.damageShared(2, 10), 2);
+  assert.equal(survival.health, 4);
+  assert.equal(survival.damageShared(2, 10.64), 0);
+  assert.equal(survival.health, 4);
+  assert.equal(survival.damageShared(20, 10.65), 4);
+  assert.equal(survival.health, 4);
 });
 
 test("authoritative damage applies every valid hit in one batch and clamps lethal damage", () => {

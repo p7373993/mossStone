@@ -55,6 +55,14 @@ export class SurvivalSystem {
     return this.health === 0 ? "died" : "starving";
   }
 
+  tickShared(dt: number, state: { sprinting: boolean }): number {
+    const canonicalHealth = this.health;
+    this.tick(dt, state);
+    const damage = canonicalHealth - this.health;
+    this.health = canonicalHealth;
+    return damage;
+  }
+
   damage(amount: number, nowSeconds = this.elapsed): SurvivalEvent {
     if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(nowSeconds) || this.health <= 0) return null;
     if (nowSeconds - this.lastHurtAt < SURVIVAL.hurtCooldown) return null;
@@ -62,6 +70,18 @@ export class SurvivalSystem {
     this.lastHurtAt = nowSeconds;
     this.health = Math.max(0, this.health - amount);
     return this.health === 0 ? "died" : "hurt";
+  }
+
+  damageShared(amount: number, nowSeconds = this.elapsed): number {
+    const canonicalHealth = this.health;
+    this.damage(amount, nowSeconds);
+    const damage = canonicalHealth - this.health;
+    this.health = canonicalHealth;
+    return damage;
+  }
+
+  setAuthoritativeHealth(health: number): void {
+    this.health = bounded(health, SURVIVAL.maxHealth);
   }
 
   applyAuthoritativeDamage(amount: number): SurvivalEvent {

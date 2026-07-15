@@ -9,7 +9,7 @@ import {
 } from "three";
 import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
 import { AudioSystem } from "./AudioSystem";
-import { PLAYER_SAFETY, WORLD } from "./config";
+import { PLAYER_SAFETY, SURVIVAL, WORLD } from "./config";
 import { isInteractiveKeyboardTarget } from "./input/keyboardTarget";
 import { itemLabel } from "./itemLabels";
 import { SaveStore, SaveStoreError } from "./persistence/SaveStore";
@@ -20,6 +20,8 @@ import {
   MULTIPLAYER,
   type CombatEvent,
   type PlayerPose,
+  type RemotePlayer,
+  type SelfDamageAction,
   type SyncResponse,
   type WorldAction,
   type WorldEdit as SharedWorldEdit,
@@ -54,6 +56,7 @@ import {
   type WorldActionResolution,
 } from "./types";
 import { World } from "./world/World";
+import { canonicalSpawn } from "./world/terrain";
 
 export { isInteractiveKeyboardTarget };
 
@@ -322,12 +325,28 @@ export type RuntimeCoreOptions = {
   save?: GameSaveV1 | null;
   onWorldAction?: (action: WorldAction) => void;
   onWorldActionAbandoned?: (actionId: string) => void;
+  onSelfDamage?: (
+    damage: number,
+    cause: SelfDamageAction["cause"],
+  ) => string | null;
 };
 
 type PendingWorldAction = {
   action: WorldAction;
   inventory: InventorySlot[];
 };
+
+type PendingSelfDamage = {
+  damage: number;
+  cause: SelfDamageAction["cause"];
+};
+
+export type MultiplayerSelfReconciliation = Readonly<{
+  persistLife: boolean;
+  enteredDeath: boolean;
+  respawned: boolean;
+  poseChanged: boolean;
+}>;
 
 const DEFAULT_INPUT: InputState = Object.freeze({
   forward: 0,
@@ -366,6 +385,27 @@ function normalizedSeed(seed: number): number {
   return Number.isSafeInteger(seed) ? seed : 0;
 }
 
+function lookDirectionForPose(pose: Pick<PlayerPose, "yaw" | "pitch">): Vec3 {
+  const horizontal = Math.cos(pose.pitch);
+  return {
+    x: -Math.sin(pose.yaw) * horizontal,
+    y: Math.sin(pose.pitch),
+    z: -Math.cos(pose.yaw) * horizontal,
+  };
+}
+
+function deathMessage(cause: RuntimeDeathCause): string {
+  return cause === "void"
+    ? "怨듯뿀 ?꾨옒濡??⑥뼱議뚯뒿?덈떎. 臾쇱옄???덈컲???껋뿀?듬땲??"
+    : cause === "fall"
+      ? "?덈Т ?믪? 怨녹뿉???⑥뼱議뚯뒿?덈떎. 臾쇱옄???덈컲???껋뿀?듬땲??"
+      : cause === "exhaustion"
+        ? "湲곕젰???ㅽ뻽?듬땲?? 臾쇱옄???덈컲???껋뿀?듬땲??"
+        : cause === "pvp"
+          ? "寃고닾?먯꽌 ?곕윭議뚯뒿?덈떎. 臾쇱옄???덈컲???껋뿀?듬땲??"
+          : "湲猷몄뿉寃??곕윭議뚯뒿?덈떎. 臾쇱옄???덈컲???껋뿀?듬땲??";
+}
+
 function validCombatEvent(event: CombatEvent): boolean {
   return (
     typeof event === "object" &&
@@ -395,12 +435,6 @@ export function fallDamageForDistance(distance: number): number {
   if (!Number.isFinite(distance)) return 0;
   return Math.floor(Math.max(0, distance - PLAYER_SAFETY.safeFallDistance))
     * PLAYER_SAFETY.fallDamagePerBlock;
-}
-
-function startPosition(world: World): Vec3 {
-  const x = Math.floor(world.width / 2);
-  const z = Math.floor(world.depth / 2);
-  return { x: x + 0.5, y: Math.max(1, world.surfaceY(x, z) + 1), z: z + 0.5 };
 }
 
 function cloneSnapshot(snapshot: RuntimeSnapshot): RuntimeSnapshot {
@@ -437,17 +471,25 @@ export class RuntimeCore {
   private sharedRevision = 0;
   private lastCombatRevision = 0;
   private pendingWorldAction: PendingWorldAction | null = null;
+  private readonly pendingSelfDamage: PendingSelfDamage[] = [];
   private readonly deferredDrops: ItemId[] = [];
   private readonly onWorldAction: ((action: WorldAction) => void) | null;
   private readonly onWorldActionAbandoned: ((actionId: string) => void) | null;
+  private readonly onSelfDamage: RuntimeCoreOptions["onSelfDamage"];
+  private multiplayerLife: GameSaveV1["multiplayerLife"];
+  private canonicalPlayerId: string | null = null;
 
   constructor(options: RuntimeCoreOptions) {
     const saved = validatedSave(options.save);
     this.onWorldAction = options.onWorldAction ?? null;
     this.onWorldActionAbandoned = options.onWorldActionAbandoned ?? null;
+    this.onSelfDamage = options.onSelfDamage;
     this.seed = normalizedSeed(saved?.seed ?? options.seed);
     this.world = new World(this.seed, saved?.edits ?? []);
-    this.respawnPosition = startPosition(this.world);
+    this.respawnPosition = canonicalSpawn(this.world, this.world.width, this.world.depth);
+    this.multiplayerLife = saved?.multiplayerLife
+      ? { ...saved.multiplayerLife }
+      : undefined;
 
     const initialPosition = saved?.player.position ?? this.respawnPosition;
     this.player = new PlayerController(initialPosition);
@@ -552,6 +594,13 @@ export class RuntimeCore {
     for (const event of ordered) {
       if (event.revision <= this.lastCombatRevision) continue;
       this.lastCombatRevision = event.revision;
+      if (this.onSelfDamage) {
+        if (!lethal && this.survival.health > 0) {
+          this.effects.push("hurt");
+          hurt = true;
+        }
+        continue;
+      }
       if (lethal) continue;
 
       const survivalEvent = this.survival.applyAuthoritativeDamage(event.damage);
@@ -567,6 +616,113 @@ export class RuntimeCore {
     if (hurt && !lethal) this.publish();
 
     return this.lastCombatRevision;
+  }
+
+  reconcileMultiplayerSelf(self: RemotePlayer): MultiplayerSelfReconciliation {
+    if (!this.onSelfDamage) {
+      return {
+        persistLife: false,
+        enteredDeath: false,
+        respawned: false,
+        poseChanged: false,
+      };
+    }
+
+    const firstCanonicalSnapshot = this.canonicalPlayerId !== self.id;
+    const replacingCanonicalIdentity =
+      this.canonicalPlayerId !== null && firstCanonicalSnapshot;
+    const sameSavedIdentity = this.multiplayerLife?.playerId === self.id;
+    const appliedLifeSeq = sameSavedIdentity
+      ? this.multiplayerLife.appliedLifeSeq
+      : null;
+    const newerLife = appliedLifeSeq !== null && self.lifeSeq > appliedLifeSeq;
+    const enteredDeath = self.health === 0 && (appliedLifeSeq === null || newerLife);
+    const missedDeath = self.health > 0 && newerLife;
+    const applyInventoryPenalty = enteredDeath || missedDeath;
+    const wasDead = this.phase === "dead";
+    const hadDeadHealth = this.survival.health <= 0;
+    let changed = false;
+    let persistLife = false;
+
+    if (replacingCanonicalIdentity) this.pendingSelfDamage.length = 0;
+    if (
+      replacingCanonicalIdentity ||
+      applyInventoryPenalty ||
+      (self.health === 0 && !wasDead)
+    ) {
+      this.deferredDrops.length = 0;
+      const abandonedActionId = this.rollbackPendingWorldAction();
+      if (abandonedActionId) {
+        try {
+          this.onWorldActionAbandoned?.(abandonedActionId);
+        } catch {
+          // Canonical life reconciliation must remain idempotent even if an
+          // optional integration callback is broken.
+        }
+        changed = true;
+      }
+    }
+
+    if (applyInventoryPenalty) {
+      // Inventory is intentionally local-trust state in shared rooms. The
+      // persisted life high-water makes its death penalty exactly-once for
+      // this local player identity, but cannot make inventory authoritative.
+      this.inventory.dropOnDeath();
+      this.multiplayerLife = {
+        playerId: self.id,
+        appliedLifeSeq: self.lifeSeq,
+      };
+      persistLife = true;
+      changed = true;
+    } else if (appliedLifeSeq === null) {
+      this.multiplayerLife = {
+        playerId: self.id,
+        appliedLifeSeq: self.lifeSeq,
+      };
+      persistLife = true;
+    }
+    this.canonicalPlayerId = self.id;
+
+    let poseChanged = false;
+    let respawned = false;
+    const healthChanged = this.survival.health !== self.health;
+    if (self.health === 0) {
+      this.pendingSelfDamage.length = 0;
+      this.survival.setAuthoritativeHealth(0);
+      poseChanged = this.applyCanonicalPose(self.pose);
+      if (this.phase !== "dead") {
+        this.phase = "dead";
+        this.accumulator = 0;
+        changed = true;
+      }
+      if (enteredDeath) {
+        this.effects.push("death");
+        this.setMessage(deathMessage(self.deathCause ?? "danger"), Number.POSITIVE_INFINITY);
+        changed = true;
+      }
+    } else {
+      respawned = wasDead || hadDeadHealth || missedDeath;
+      if (respawned) {
+        this.pendingSelfDamage.length = 0;
+        this.survival.reset();
+        this.survival.setAuthoritativeHealth(self.health);
+        poseChanged = this.applyCanonicalPose(self.pose);
+        this.phase = "playing";
+        this.accumulator = 0;
+        this.message = null;
+        this.messageSeconds = 0;
+        changed = true;
+      } else {
+        this.survival.setAuthoritativeHealth(self.health);
+        if (firstCanonicalSnapshot) {
+          poseChanged = this.applyCanonicalPose(self.pose);
+        }
+      }
+    }
+
+    if (healthChanged || poseChanged) changed = true;
+    if (changed) this.publish();
+    return { persistLife, enteredDeath, respawned, poseChanged };
   }
 
   setSharedTime(timeOfDay: number): void {
@@ -686,6 +842,9 @@ export class RuntimeCore {
       timeOfDay: this.timeOfDay,
       savedAt,
       harvestedDecorations: [...this.interaction.harvestedDecorations].toSorted(),
+      ...(this.multiplayerLife
+        ? { multiplayerLife: { ...this.multiplayerLife } }
+        : {}),
     };
   }
 
@@ -709,9 +868,14 @@ export class RuntimeCore {
 
   private tick(dt: number): void {
     this.timeOfDay = (this.timeOfDay + dt / WORLD.daySeconds) % 1;
+    this.flushPendingSelfDamage();
 
     if (this.player.position.y < PLAYER_SAFETY.voidY) {
-      this.handleDeath("void");
+      if (this.onSelfDamage) {
+        this.queueSharedSelfDamage(SURVIVAL.maxHealth, "void");
+      } else {
+        this.handleDeath("void");
+      }
       return;
     }
 
@@ -724,17 +888,34 @@ export class RuntimeCore {
     });
 
     if (this.player.position.y < PLAYER_SAFETY.voidY) {
-      this.handleDeath("void");
+      if (this.onSelfDamage) {
+        this.queueSharedSelfDamage(SURVIVAL.maxHealth, "void");
+      } else {
+        this.handleDeath("void");
+      }
       return;
     }
 
-    let survivalEvent = this.survival.tick(dt, { sprinting: this.input.sprint });
+    let survivalEvent: ReturnType<SurvivalSystem["tick"]> = null;
+    if (this.onSelfDamage) {
+      const starvationDamage = this.survival.tickShared(dt, { sprinting: this.input.sprint });
+      if (starvationDamage > 0) {
+        this.queueSharedSelfDamage(starvationDamage, "exhaustion");
+      }
+    } else {
+      survivalEvent = this.survival.tick(dt, { sprinting: this.input.sprint });
+    }
     let deathCause: RuntimeDeathCause | null = survivalEvent === "died" ? "exhaustion" : null;
     const fallDamage = fallDamageForDistance(playerStep.landedDistance);
     if (fallDamage > 0) {
-      const fallEvent = this.survival.damage(fallDamage);
-      if (fallEvent === "died") deathCause = "fall";
-      survivalEvent = fallEvent ?? survivalEvent;
+      if (this.onSelfDamage) {
+        const damage = this.survival.damageShared(fallDamage);
+        if (damage > 0) this.queueSharedSelfDamage(damage, "fall");
+      } else {
+        const fallEvent = this.survival.damage(fallDamage);
+        if (fallEvent === "died") deathCause = "fall";
+        survivalEvent = fallEvent ?? survivalEvent;
+      }
     }
     const creatureResult = this.creatures.tick(dt, {
       timeOfDay: this.timeOfDay,
@@ -742,9 +923,14 @@ export class RuntimeCore {
       world: this.world,
     });
     if (creatureResult.playerDamage > 0) {
-      const creatureEvent = this.survival.damage(creatureResult.playerDamage);
-      if (creatureEvent === "died") deathCause = "danger";
-      survivalEvent = creatureEvent ?? survivalEvent;
+      if (this.onSelfDamage) {
+        const damage = this.survival.damageShared(creatureResult.playerDamage);
+        if (damage > 0) this.queueSharedSelfDamage(damage, "danger");
+      } else {
+        const creatureEvent = this.survival.damage(creatureResult.playerDamage);
+        if (creatureEvent === "died") deathCause = "danger";
+        survivalEvent = creatureEvent ?? survivalEvent;
+      }
     }
     for (const drop of creatureResult.drops) {
       if (this.pendingWorldAction) {
@@ -755,12 +941,14 @@ export class RuntimeCore {
     }
 
     this.handleInteraction(dt);
-    if (survivalEvent === "died" || this.survival.health <= 0) {
+    if (!this.onSelfDamage && (survivalEvent === "died" || this.survival.health <= 0)) {
       this.handleDeath(deathCause ?? "danger");
       return;
     }
     if (!this.pendingWorldAction && this.flushDeferredDrops()) this.publish();
-    if (survivalEvent === "hurt" || survivalEvent === "starving") this.effects.push("hurt");
+    if (!this.onSelfDamage && (survivalEvent === "hurt" || survivalEvent === "starving")) {
+      this.effects.push("hurt");
+    }
 
     if (this.messageSeconds > 0) {
       this.messageSeconds = Math.max(0, this.messageSeconds - dt);
@@ -884,6 +1072,63 @@ export class RuntimeCore {
       inventory: inventory.map((slot) => (slot ? { ...slot } : null)),
     };
     this.onWorldAction(action);
+  }
+
+  private queueSharedSelfDamage(
+    damage: number,
+    cause: SelfDamageAction["cause"],
+  ): void {
+    if (!this.onSelfDamage || !Number.isFinite(damage) || damage <= 0) return;
+    const boundedDamage = Math.min(
+      SURVIVAL.maxHealth,
+      Math.max(1, Math.trunc(damage)),
+    );
+    const matching = this.pendingSelfDamage.find((pending) => pending.cause === cause);
+    if (matching) {
+      matching.damage = Math.min(SURVIVAL.maxHealth, matching.damage + boundedDamage);
+    } else {
+      this.pendingSelfDamage.push({ damage: boundedDamage, cause });
+    }
+    this.flushPendingSelfDamage();
+  }
+
+  private flushPendingSelfDamage(): void {
+    const enqueue = this.onSelfDamage;
+    if (!enqueue) return;
+    while (this.pendingSelfDamage.length > 0) {
+      const pending = this.pendingSelfDamage[0]!;
+      let actionId: string | null;
+      try {
+        actionId = enqueue(pending.damage, pending.cause);
+      } catch {
+        return;
+      }
+      if (!actionId) return;
+      this.pendingSelfDamage.shift();
+    }
+  }
+
+  private applyCanonicalPose(pose: PlayerPose): boolean {
+    const currentPitch = Math.asin(Math.max(-1, Math.min(1, this.input.lookDirection.y)));
+    const changed =
+      this.player.position.x !== pose.x ||
+      this.player.position.y !== pose.y ||
+      this.player.position.z !== pose.z ||
+      normalizedYaw(this.input.yaw) !== normalizedYaw(pose.yaw) ||
+      currentPitch !== pose.pitch;
+    this.player.position = { x: pose.x, y: pose.y, z: pose.z };
+    this.player.velocity = { x: 0, y: 0, z: 0 };
+    this.player.grounded = false;
+    this.player.fallDistance = 0;
+    this.input = {
+      ...DEFAULT_INPUT,
+      yaw: pose.yaw,
+      lookDirection: lookDirectionForPose(pose),
+    };
+    this.primaryWasDown = false;
+    this.secondaryWasDown = false;
+    this.interaction.cancelBreak();
+    return changed;
   }
 
   private handleDeath(cause: RuntimeDeathCause = "danger"): void {
@@ -1068,6 +1313,9 @@ export class GameRuntime {
         onWorldActionAbandoned: options.multiplayerClient
           ? (actionId) => options.multiplayerClient?.abandonAction(actionId)
           : undefined,
+        onSelfDamage: options.multiplayerClient
+          ? (damage, cause) => options.multiplayerClient?.enqueueSelfDamage(damage, cause) ?? null
+          : undefined,
       });
       this.latestSnapshot = {
         ...this.core.getSnapshot(),
@@ -1150,8 +1398,10 @@ export class GameRuntime {
     this.lastFrameAt = performance.now();
     this.animationFrame = window.requestAnimationFrame(this.onAnimationFrame);
     this.autosaveTimer = window.setInterval(() => void this.queueSave(), 15_000);
-    void this.audio.resume();
-    this.lockPointer();
+    if (this.core.getSnapshot().phase !== "dead") {
+      void this.audio.resume();
+      this.lockPointer();
+    }
   }
 
   pause(): boolean {
@@ -1161,6 +1411,13 @@ export class GameRuntime {
 
   resume(): void {
     if (this.disposed) return;
+    if (
+      this.options.multiplayerClient &&
+      this.core.getSnapshot().phase === "dead"
+    ) {
+      this.options.multiplayerClient.requestRespawn();
+      return;
+    }
     if (!this.started) {
       this.start();
       return;
@@ -1381,9 +1638,25 @@ export class GameRuntime {
       this.core.setSharedTime(((elapsedDays % 1) + 1) % 1);
     }
     this.core.applySharedEdits(response.edits);
+    const selfId = multiplayer?.self?.id;
+    const canonicalSelf = selfId
+      ? response.players.find((player) => player.id === selfId)
+      : undefined;
+    if (canonicalSelf) {
+      const reconciliation = this.core.reconcileMultiplayerSelf(canonicalSelf);
+      if (reconciliation.persistLife) void this.queueSave();
+      if (reconciliation.poseChanged || reconciliation.respawned) {
+        this.syncCameraToCanonicalPose(canonicalSelf.pose);
+      }
+      if (reconciliation.respawned && this.started) {
+        this.lastFrameAt = performance.now();
+        void this.audio.resume();
+        this.lockPointer();
+      }
+    }
     this.remotePlayers.update(
       response.players,
-      multiplayer?.self?.id ?? null,
+      selfId ?? null,
       performance.now(),
     );
     const previousCombatRevision = this.combatRevision;
@@ -1600,6 +1873,15 @@ export class GameRuntime {
   private positionCamera(): void {
     const eye = this.core.player.eyePosition;
     this.camera.position.set(eye.x, eye.y, eye.z);
+  }
+
+  private syncCameraToCanonicalPose(pose: PlayerPose): void {
+    const lookDirection = lookDirectionForPose(pose);
+    this.touchLook.yaw = pose.yaw;
+    this.touchLook.lookDirection = cloneVector(lookDirection);
+    this.activeLookDirection = cloneVector(lookDirection);
+    this.camera.rotation.set(pose.pitch, pose.yaw, 0, "YXZ");
+    this.positionCamera();
   }
 
   private mountFirstPersonRig(): void {

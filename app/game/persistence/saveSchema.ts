@@ -9,6 +9,7 @@ const MAX_STACK_SIZE = 64;
 const MAX_TOOL_DURABILITY = 100;
 const MAX_HARVESTED_DECORATIONS = 4_096;
 const MAX_DECORATION_KEY_LENGTH = 128;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const BLOCK_IDS: ReadonlySet<number> = new Set(Object.values(BLOCK));
 const ITEM_IDS: ReadonlySet<ItemId> = new Set([
@@ -32,6 +33,11 @@ const TOOL_IDS: ReadonlySet<ItemId> = new Set(["wood_pick", "stone_pick", "stone
 
 type UnknownRecord = Record<string, unknown>;
 
+export type MultiplayerLifeSave = {
+  playerId: string;
+  appliedLifeSeq: number;
+};
+
 export type GameSaveV1 = {
   schemaVersion: 1;
   seed: number;
@@ -40,6 +46,7 @@ export type GameSaveV1 = {
   timeOfDay: number;
   savedAt: number;
   harvestedDecorations?: string[];
+  multiplayerLife?: MultiplayerLifeSave;
 };
 
 function invalid(path: string, expectation: string): never {
@@ -188,6 +195,18 @@ function parseHarvestedDecorations(value: unknown): string[] {
   return keys;
 }
 
+function parseMultiplayerLife(value: unknown): MultiplayerLifeSave {
+  const path = "save.multiplayerLife";
+  const candidate = record(value, path, ["playerId", "appliedLifeSeq"]);
+  if (typeof candidate.playerId !== "string" || !UUID_PATTERN.test(candidate.playerId)) {
+    invalid(`${path}.playerId`, "a UUID player ID");
+  }
+  return {
+    playerId: candidate.playerId,
+    appliedLifeSeq: safeInteger(candidate.appliedLifeSeq, `${path}.appliedLifeSeq`, 0),
+  };
+}
+
 export function parseGameSave(input: unknown): GameSaveV1 {
   const candidate = record(input, "save", [
     "schemaVersion",
@@ -196,7 +215,7 @@ export function parseGameSave(input: unknown): GameSaveV1 {
     "player",
     "timeOfDay",
     "savedAt",
-  ], ["harvestedDecorations"]);
+  ], ["harvestedDecorations", "multiplayerLife"]);
   if (candidate.schemaVersion !== 1) invalid("save.schemaVersion", "1");
   if (!Array.isArray(candidate.edits)) invalid("save.edits", "an array");
   const edits: WorldEdit[] = [];
@@ -208,6 +227,9 @@ export function parseGameSave(input: unknown): GameSaveV1 {
   const harvestedDecorations = Object.hasOwn(candidate, "harvestedDecorations")
     ? parseHarvestedDecorations(candidate.harvestedDecorations)
     : undefined;
+  const multiplayerLife = Object.hasOwn(candidate, "multiplayerLife")
+    ? parseMultiplayerLife(candidate.multiplayerLife)
+    : undefined;
 
   return {
     schemaVersion: 1,
@@ -217,5 +239,6 @@ export function parseGameSave(input: unknown): GameSaveV1 {
     timeOfDay: finiteNumber(candidate.timeOfDay, "save.timeOfDay", 0, 1),
     savedAt: safeInteger(candidate.savedAt, "save.savedAt", 0),
     ...(harvestedDecorations === undefined ? {} : { harvestedDecorations }),
+    ...(multiplayerLife === undefined ? {} : { multiplayerLife }),
   };
 }

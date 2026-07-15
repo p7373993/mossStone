@@ -57,6 +57,35 @@ test("keeps older schema v1 saves shape-compatible when harvested keys are absen
   const parsed = parseGameSave(validSave());
 
   assert.equal(Object.hasOwn(parsed, "harvestedDecorations"), false);
+  assert.equal(Object.hasOwn(parsed, "multiplayerLife"), false);
+});
+
+test("strictly parses and clones the optional multiplayer life marker", () => {
+  const multiplayerLife = {
+    playerId: "30000000-0000-4000-8000-000000000001",
+    appliedLifeSeq: 7,
+  };
+  const parsed = parseGameSave({ ...validSave(), multiplayerLife });
+
+  assert.deepEqual(parsed.multiplayerLife, multiplayerLife);
+  assert.notEqual(parsed.multiplayerLife, multiplayerLife);
+});
+
+test("rejects malformed multiplayer life markers", () => {
+  const base = validSave();
+  const playerId = "30000000-0000-4000-8000-000000000001";
+  const invalid = [
+    null,
+    { playerId, appliedLifeSeq: -1 },
+    { playerId, appliedLifeSeq: 0.5 },
+    { playerId: "not-a-player-id", appliedLifeSeq: 0 },
+    { playerId, appliedLifeSeq: 0, unexpected: true },
+    { appliedLifeSeq: 0 },
+  ];
+
+  for (const multiplayerLife of invalid) {
+    assert.throws(() => parseGameSave({ ...base, multiplayerLife }));
+  }
 });
 
 test("validates bounded dense harvested decoration string arrays", () => {
