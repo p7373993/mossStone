@@ -1449,6 +1449,187 @@ test("a rejected receipt remains handled after a later adapter throw and exact r
   assert.equal(core.world.getBlock(target.x, target.y, target.z), BLOCK.STONE);
 });
 
+test("an accepted receipt remains acknowledged after the runtime core is replaced", () => {
+  const actions: WorldAction[] = [];
+  const firstCore = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+  });
+  firstCore.inventory.slots[0] = { item: "dirt", count: 5 };
+  const target = beginOptimisticBreak(firstCore, actions);
+  const response = syncResponse({ acceptedActionIds: [actions[0]!.actionId] });
+  const firstRuntime = {
+    disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core: firstCore,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: {
+      update: () => {
+        throw new Error("replace after accepted receipt");
+      },
+    },
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof firstRuntime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+
+  assert.throws(
+    () => applyMultiplayerSync.call(firstRuntime, response),
+    /replace after accepted receipt/,
+  );
+  firstRuntime.disposed = true;
+  const replacementCore = createRuntimeCore({
+    seed: 9,
+    save: firstCore.createSave(2),
+  });
+  const replacementRuntime = {
+    ...firstRuntime,
+    disposed: false,
+    core: replacementCore,
+    remotePlayers: { update: () => undefined },
+  };
+  const inventoryAfterReplacement = replacementCore.inventory.snapshot();
+
+  const redelivered = applyMultiplayerSync.call(replacementRuntime, response);
+
+  assert.deepEqual(redelivered, {
+    handledWorldActionIds: [actions[0]!.actionId],
+    combatRevision: 0,
+  });
+  assert.deepEqual(replacementCore.inventory.snapshot(), inventoryAfterReplacement);
+  assert.equal(replacementCore.world.getBlock(target.x, target.y, target.z), BLOCK.AIR);
+  assert.equal(replacementCore.resolveWorldAction({
+    accepted: true,
+    actionId: globalThis.crypto.randomUUID(),
+  }), false);
+});
+
+test("a rejected receipt remains acknowledged after replacement while abandoned ids stay unknown", () => {
+  const actions: WorldAction[] = [];
+  const firstCore = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => actions.push(action),
+  });
+  firstCore.inventory.slots[0] = { item: "dirt", count: 5 };
+  const inventoryBeforeAction = firstCore.inventory.snapshot();
+  const target = beginOptimisticBreak(firstCore, actions);
+  const response = syncResponse({
+    rejectedActions: [{
+      actionId: actions[0]!.actionId,
+      ...target,
+      block: BLOCK.STONE,
+    }],
+  });
+  const firstRuntime = {
+    disposed: false,
+    combatRevision: 0,
+    pendingCombatActionIds: new Set<string>(),
+    options: {
+      multiplayerClient: {
+        getSnapshot: () => ({ room: null, self: { id: SELF_PLAYER_ID } }),
+      },
+    },
+    core: firstCore,
+    chunks: { queueDirty: () => undefined },
+    remotePlayers: {
+      update: () => {
+        throw new Error("replace after rejected receipt");
+      },
+    },
+  };
+  const applyMultiplayerSync = (GameRuntime.prototype as unknown as {
+    applyMultiplayerSync(
+      this: typeof firstRuntime,
+      response: SyncResponse,
+    ): { handledWorldActionIds: readonly string[]; combatRevision: number };
+  }).applyMultiplayerSync;
+
+  assert.throws(
+    () => applyMultiplayerSync.call(firstRuntime, response),
+    /replace after rejected receipt/,
+  );
+  firstRuntime.disposed = true;
+  const replacementActions: WorldAction[] = [];
+  const replacementCore = createRuntimeCore({
+    seed: 9,
+    save: firstCore.createSave(2),
+    onWorldAction: (action) => replacementActions.push(action),
+  });
+  const replacementRuntime = {
+    ...firstRuntime,
+    disposed: false,
+    core: replacementCore,
+    remotePlayers: { update: () => undefined },
+  };
+  const inventoryAfterReplacement = replacementCore.inventory.snapshot();
+
+  const redelivered = applyMultiplayerSync.call(replacementRuntime, response);
+
+  assert.deepEqual(redelivered, {
+    handledWorldActionIds: [actions[0]!.actionId],
+    combatRevision: 0,
+  });
+  assert.deepEqual(replacementCore.inventory.snapshot(), inventoryAfterReplacement);
+  assert.deepEqual(inventoryAfterReplacement, inventoryBeforeAction);
+  assert.equal(replacementCore.world.getBlock(target.x, target.y, target.z), BLOCK.STONE);
+
+  replacementCore.inventory.slots[0] = { item: "dirt", count: 1 };
+  beginOptimisticBreak(replacementCore, replacementActions);
+  const abandonedActionId = replacementCore.cancelPendingWorldAction();
+  assert.equal(abandonedActionId, replacementActions[0]!.actionId);
+  assert.equal(replacementCore.resolveWorldAction({
+    accepted: true,
+    actionId: abandonedActionId,
+  }), false);
+});
+
+test("the page receipt journal is bounded and refreshes recently redelivered ids", () => {
+  const handledIds: string[] = [];
+  for (let index = 0; index < 64; index += 1) {
+    const actions: WorldAction[] = [];
+    const core = createRuntimeCore({
+      seed: 9,
+      onWorldAction: (action) => actions.push(action),
+    });
+    beginOptimisticBreak(core, actions);
+    assert.equal(core.resolveWorldAction({
+      accepted: true,
+      actionId: actions[0]!.actionId,
+    }), true);
+    handledIds.push(actions[0]!.actionId);
+  }
+  const observer = createRuntimeCore({ seed: 9 });
+  assert.equal(observer.resolveWorldAction({ accepted: true, actionId: handledIds[0]! }), true);
+
+  const extraActions: WorldAction[] = [];
+  const extraCore = createRuntimeCore({
+    seed: 9,
+    onWorldAction: (action) => extraActions.push(action),
+  });
+  beginOptimisticBreak(extraCore, extraActions);
+  assert.equal(extraCore.resolveWorldAction({
+    accepted: true,
+    actionId: extraActions[0]!.actionId,
+  }), true);
+
+  const replacement = createRuntimeCore({ seed: 9 });
+  assert.equal(replacement.resolveWorldAction({ accepted: true, actionId: handledIds[1]! }), false);
+  assert.equal(replacement.resolveWorldAction({ accepted: true, actionId: handledIds[0]! }), true);
+  assert.equal(replacement.resolveWorldAction({
+    accepted: true,
+    actionId: extraActions[0]!.actionId,
+  }), true);
+});
+
 test("runtime adapter queues an immediate save once for a handled canonical death", () => {
   const core = createRuntimeCore({ seed: 9, onSelfDamage: () => null });
   let saves = 0;

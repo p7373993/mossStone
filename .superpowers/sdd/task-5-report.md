@@ -182,3 +182,27 @@ all multiplayer regressions: 138 tests, 138 pass, 0 fail, 85291.5264 ms
 ```
 
 The new adapter regressions assert handled-ID redelivery plus exactly-once accepted confirmation and rejected rollback. The existing real `MultiplayerClient` cache/replay suite remains green, including detached receipt replay until adapter acknowledgement and adapter-failure retry behavior.
+
+## Runtime-replacement receipt retention fix (2026-07-15)
+
+A final targeted audit extended the failure window beyond one `RuntimeCore`: React/runtime replacement can dispose core A after it mutates an accepted or rejected receipt but before the adapter returns acknowledgement, while the page-owned `MultiplayerClient` retains that exact cached receipt for core B. The original 64-entry journal belonged to core A, so core B returned no handled ID forever.
+
+Three true RED regressions were run before production changes. Accepted and rejected receipts were resolved through runtime A, a later remote-renderer update threw, runtime A was marked disposed, and the same response was delivered to a save-restored runtime/core B. A bounded-journal regression filled 64 completed IDs, refreshed the oldest, added one more, and checked exact least-recently-used eviction. The targeted result was:
+
+```text
+tests 3
+pass 0
+fail 3
+```
+
+The completed-ID journal is now module/page-scoped instead of core-scoped. It remains capped at 64 IDs, refreshes an ID on exact redelivery, and evicts the least-recently observed completed ID. UUID action IDs provide page-wide identity; unknown IDs and actions explicitly abandoned before a server receipt are never inserted and continue to return `false`. Accepted rewards and rejected rollback are still applied only by the original pending core transition, while replacement delivery performs acknowledgement only.
+
+Fresh GREEN evidence on the final code:
+
+```text
+runtime + survival + save: 153 tests, 153 pass, 0 fail,  1750.9452 ms
+multiplayer client:          59 tests,  59 pass, 0 fail,   673.9711 ms
+all multiplayer regressions: 142 tests, 142 pass, 0 fail, 98829.7099 ms
+```
+
+The replacement regressions verify both receipt outcomes, adapter failure after mutation, disposal/reconstruction from the resulting save, successful exact redelivery acknowledgement, unchanged replacement inventory/world state, and false results for unknown/abandoned IDs. The LRU regression proves the page journal stays at its explicit bound and that a recently redelivered ID survives the next eviction. Scoped ESLint and `git diff --check` both exited 0 with no warnings or errors; no dependency or lockfile changed.
