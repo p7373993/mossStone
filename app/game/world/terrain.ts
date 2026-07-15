@@ -13,6 +13,20 @@ export type Terrain = {
   decorations(): TerrainDecoration[];
 };
 
+export function canonicalSpawn(
+  terrain: Pick<Terrain, "surfaceY">,
+  width: number,
+  depth: number,
+): Vec3 {
+  const blockX = Math.floor(width / 2);
+  const blockZ = Math.floor(depth / 2);
+  return {
+    x: blockX + 0.5,
+    y: terrain.surfaceY(blockX, blockZ) + 1,
+    z: blockZ + 0.5,
+  };
+}
+
 export function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {

@@ -1,162 +1,23 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
-import { MULTIPLAYER, type JoinResponse, type SyncResponse, type WorldAction } from "../../app/game/multiplayer/contracts";
+import { MULTIPLAYER, type WorldAction } from "../../app/game/multiplayer/contracts";
 import { PHYSICS, WORLD } from "../../app/game/config";
 import { BLOCK } from "../../app/game/types";
-import { createTerrain } from "../../app/game/world/terrain";
 import { handleMultiplayerRequest, traceCombatOcclusionCells } from "../../worker/multiplayer";
-
-const CANONICAL_SEED = 1836020595;
-const canonicalTerrain = createTerrain(CANONICAL_SEED, WORLD.size, WORLD.height, WORLD.size);
-
-function canonicalSpawnPose(): { x: number; y: number; z: number; yaw: number; pitch: number } {
-  const x = WORLD.size / 2;
-  const z = WORLD.size / 2;
-  return {
-    x: x + 0.5,
-    y: canonicalTerrain.surfaceY(x, z) + 1,
-    z: z + 0.5,
-    yaw: 0,
-    pitch: 0,
-  };
-}
-
-async function createD1(t: test.TestContext): Promise<D1Database> {
-  const miniflare = new Miniflare({
-    compatibilityDate: "2026-05-22",
-    modules: true,
-    script: "export default { fetch() { return new Response('ok'); } }",
-    d1Databases: { DB: crypto.randomUUID() },
-  });
-  t.after(() => miniflare.dispose());
-  const db = await miniflare.getD1Database("DB");
-  const drizzleDirectory = fileURLToPath(new URL("../../drizzle/", import.meta.url));
-  const migrationFiles = readdirSync(drizzleDirectory).filter((file) => file.endsWith(".sql")).sort();
-  assert.ok(migrationFiles.length > 0);
-  for (const migrationFile of migrationFiles) {
-    const migration = readFileSync(`${drizzleDirectory}/${migrationFile}`, "utf8");
-    for (const statement of migration.split("--> statement-breakpoint")) {
-      if (statement.trim()) await db.prepare(statement).run();
-    }
-  }
-  return db as unknown as D1Database;
-}
-
-function jsonRequest(path: string, body: unknown, token?: string): Request {
-  const headers = new Headers({ "content-type": "application/json" });
-  if (token) headers.set("authorization", `Bearer ${token}`);
-  return new Request(`https://game.example${path}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
-}
-
-async function join(db: D1Database, sessionToken?: string): Promise<{ response: Response; body: JoinResponse }> {
-  const response = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/join", {
-    protocol: MULTIPLAYER.protocol,
-    ...(sessionToken === undefined ? {} : { sessionToken }),
-  }), db);
-  return { response, body: await response.json() as JoinResponse };
-}
-
-async function sync(db: D1Database, token: string, body: Record<string, unknown>): Promise<{ response: Response; body: SyncResponse }> {
-  const response = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
-    ...body,
-    protocol: MULTIPLAYER.protocol,
-    combatAckRevision: body.combatAckRevision ?? 0,
-    pvpEnabled: body.pvpEnabled ?? false,
-  }, token), db);
-  return { response, body: await response.json() as SyncResponse };
-}
-
-function assertJsonHeaders(response: Response): void {
-  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
-  assert.equal(response.headers.get("cache-control"), "no-store");
-}
-
-async function atTime<T>(now: number, operation: () => Promise<T>): Promise<T> {
-  const originalNow = Date.now;
-  Date.now = () => now;
-  try {
-    return await operation();
-  } finally {
-    Date.now = originalNow;
-  }
-}
-
-async function trustCombatPose(db: D1Database, ...playerIds: string[]): Promise<void> {
-  assert.ok(playerIds.length > 0);
-  const placeholders = playerIds.map(() => "?").join(", ");
-  await db.prepare(`
-    UPDATE room_slots
-    SET combat_pose_trusted = 1, pvp_enabled = 1
-    WHERE player_id IN (${placeholders})
-  `).bind(...playerIds).run();
-}
-
-function makeAsyncBarrier(participants: number): () => Promise<void> {
-  let arrivals = 0;
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return async () => {
-    arrivals += 1;
-    if (arrivals === participants) release();
-    await released;
-  };
-}
-
-function interleavedSyncDatabase(
-  db: D1Database,
-  waitForPreRead: () => Promise<void>,
-  batchDelayMs: number,
-): D1Database {
-  const wrapStatement = (
-    statement: D1PreparedStatement,
-    interceptPreRead: boolean,
-  ): D1PreparedStatement => new Proxy(statement, {
-    get(target, property) {
-      if (property === "bind") {
-        return (...values: unknown[]) => wrapStatement(target.bind(...values), interceptPreRead);
-      }
-      if (property === "first" && interceptPreRead) {
-        return async () => {
-          const row = await target.first();
-          await waitForPreRead();
-          return row;
-        };
-      }
-      const value = Reflect.get(target, property, target) as unknown;
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-
-  return new Proxy(db, {
-    get(target, property) {
-      if (property === "prepare") {
-        return (query: string) => wrapStatement(
-          target.prepare(query),
-          query.includes("WHERE room_id = ? AND token_hash = ? AND lease_until_ms > ?"),
-        );
-      }
-      if (property === "batch") {
-        return async (statements: D1PreparedStatement[]) => {
-          if (batchDelayMs > 0) {
-            await new Promise<void>((resolve) => setTimeout(resolve, batchDelayMs));
-          }
-          return target.batch(statements);
-        };
-      }
-      const value = Reflect.get(target, property, target) as unknown;
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-}
+import {
+  assertJsonHeaders,
+  atTime,
+  canonicalSpawnPose,
+  canonicalTerrain,
+  createD1,
+  interleavedSyncDatabase,
+  join,
+  jsonRequest,
+  makeAsyncBarrier,
+  sync,
+  trustCombatPose,
+} from "./multiplayer-worker-harness";
 
 test("join initializes the canonical room, resumes a token and caps active slots", { concurrency: false }, async (t) => {
   const db = await createD1(t);
@@ -1364,8 +1225,11 @@ test("combat event trigger increments active target hurt exactly once per fresh 
   const target = (await join(db)).body;
   const actionId = "77777770-7777-4777-8777-777777777770";
   const statement = db.prepare(`
-    INSERT INTO combat_events (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
-    VALUES (?, 'main', ?, ?, 2, ?)
+    INSERT INTO combat_events (
+      action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms,
+      attack_seq, attacker_life_seq, target_life_seq, health_before, health_after
+    )
+    VALUES (?, 'main', ?, ?, 2, ?, 1, 0, 0, 10, 8)
     ON CONFLICT(action_id) DO NOTHING
   `);
   await statement.bind(actionId, attacker.self.id, target.self.id, Date.now()).run();
@@ -1677,6 +1541,7 @@ test("sync authenticates leases, orders poses and applies idempotent expected-bl
   const expired = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
     protocol: MULTIPLAYER.protocol,
     seq: 5,
+    lifeSeq: 0,
     ackRevision: 1,
     combatAckRevision: 0,
     pvpEnabled: false,
@@ -1698,6 +1563,7 @@ test("an action retry stays idempotent when the same token resumes in a new slot
   const accepted = await sync(db, original.self.token, {
     protocol: MULTIPLAYER.protocol,
     seq: 1,
+    lifeSeq: 0,
     ackRevision: 0,
     actions: [action],
   });
@@ -1736,11 +1602,13 @@ test("sync validates action shape and the canonical procedural baseline", { conc
   const forged = await handleMultiplayerRequest(jsonRequest("/api/multiplayer/sync", {
     protocol: MULTIPLAYER.protocol,
     seq: 1,
+    lifeSeq: 0,
     ackRevision: 0,
     combatAckRevision: 0,
     pvpEnabled: false,
     actions: [{
       actionId: "33333333-3333-4333-8333-333333333333",
+      lifeSeq: 0,
       kind: "place",
       ...solid,
       expectedBlock: BLOCK.AMBER_ORE,

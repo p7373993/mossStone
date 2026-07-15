@@ -13,7 +13,7 @@ import {
 } from "../../app/game/rendering/textureAtlas";
 import { BLOCK } from "../../app/game/types";
 import { BLOCKS } from "../../app/game/world/blocks";
-import type { Terrain } from "../../app/game/world/terrain";
+import { canonicalSpawn, type Terrain } from "../../app/game/world/terrain";
 import { World } from "../../app/game/world/World";
 import { meshChunk } from "../../app/game/world/meshChunk";
 
@@ -77,6 +77,21 @@ test("the canonical spawn column stays clear of procedural trunks and leaves", (
     assert.equal(world.getBlock(x, feetY, z), BLOCK.AIR, `blocked feet for seed ${seed}`);
     assert.equal(world.getBlock(x, feetY + 1, z), BLOCK.AIR, `blocked head for seed ${seed}`);
   }
+});
+
+test("canonicalSpawn centers X/Z and derives feet Y from the shared terrain surface", () => {
+  const sampled: Array<[number, number]> = [];
+  const terrain: Terrain = {
+    blockAt: () => BLOCK.AIR,
+    surfaceY: (x, z) => {
+      sampled.push([x, z]);
+      return 17;
+    },
+    decorations: () => [],
+  };
+
+  assert.deepEqual(canonicalSpawn(terrain, 95, 93), { x: 47.5, y: 18, z: 46.5 });
+  assert.deepEqual(sampled, [[47, 46]]);
 });
 
 test("world reads and writes stay inside the 96 by 96 by 48 bounds", () => {
