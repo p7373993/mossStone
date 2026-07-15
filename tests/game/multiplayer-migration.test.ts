@@ -69,6 +69,13 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
       WHERE room_id = 'main' AND slot = 3
     `),
     db.prepare(`
+      UPDATE room_slots
+      SET player_id = 'negative-seq-player', token_hash = 'negative-seq-token',
+        last_attack_at_ms = 123, last_attack_action_id = 'negative-seq-receipt',
+        attack_seq = -1, lease_until_ms = 5000
+      WHERE room_id = 'main' AND slot = 4
+    `),
+    db.prepare(`
       INSERT INTO world_events
         (action_id, room_id, player_id, token_hash, x, y, z, previous_block, block, created_at_ms)
       VALUES ('legacy-world-action', 'main', 'active-player', 'active-token', 4, 5, 6, 1, 2, 333)
@@ -105,12 +112,23 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
   await db.prepare(`
     INSERT INTO combat_events
       (action_id, room_id, attacker_player_id, target_player_id, damage, created_at_ms)
-    VALUES ('post-migration-legacy-shape', 'main', 'expired-player', 'active-player', 2, 779)
+    VALUES ('post-migration-legacy-shape', 'main', 'negative-seq-player', 'active-player', 2, 779)
   `).run();
   assert.deepEqual(await db.prepare(`
     SELECT revision, attack_seq, health_before, health_after
     FROM combat_events WHERE action_id = 'post-migration-legacy-shape'
   `).first(), { revision: 3, attack_seq: 0, health_before: 0, health_after: 0 });
+  assert.deepEqual(await db.prepare(`
+    SELECT attack_seq, last_attack_at_ms, last_attack_action_id,
+      last_attack_target_player_id, last_attack_target_life_seq
+    FROM room_slots WHERE player_id = 'negative-seq-player'
+  `).first(), {
+    attack_seq: -1,
+    last_attack_at_ms: 123,
+    last_attack_action_id: "negative-seq-receipt",
+    last_attack_target_player_id: null,
+    last_attack_target_life_seq: null,
+  });
 
   const active = await db.prepare(`
     SELECT player_id, token_hash, color, x, y, z, yaw, pitch,

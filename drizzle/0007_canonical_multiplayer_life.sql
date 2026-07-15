@@ -109,6 +109,7 @@ BEGIN
 		`last_attack_target_life_seq` = NEW.`target_life_seq`
 	WHERE `room_id` = NEW.`room_id`
 		AND `player_id` = NEW.`attacker_player_id`
+		AND NEW.`attack_seq` > 0
 		AND `life_seq` = NEW.`attacker_life_seq`
 		AND `attack_seq` = NEW.`attack_seq` - 1;
 END;

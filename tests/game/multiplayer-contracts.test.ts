@@ -771,6 +771,10 @@ test("binds D1 hosting and seeds the canonical room migration", () => {
   assert.match(lifeMigrationSql, /CREATE TRIGGER `combat_events_apply_authoritative_life`/);
   assert.match(lifeMigrationSql, /`health` = NEW\.`health_after`/);
   assert.match(lifeMigrationSql, /`attack_seq` = NEW\.`attack_seq`/);
+  assert.match(
+    lifeMigrationSql,
+    /SET `attack_seq` = NEW\.`attack_seq`[\s\S]+AND NEW\.`attack_seq` > 0[\s\S]+AND `attack_seq` = NEW\.`attack_seq` - 1/,
+  );
   for (let slot = 1; slot <= 10; slot += 1) {
     assert.match(migrationSql, new RegExp(`\\('main', ${slot}\\)`));
   }
