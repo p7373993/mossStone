@@ -120,12 +120,13 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
   `).first(), { revision: 3, attack_seq: 0, health_before: 0, health_after: 0 });
   assert.deepEqual(await db.prepare(`
     SELECT attack_seq, last_attack_at_ms, last_attack_action_id,
-      last_attack_target_player_id, last_attack_target_life_seq
+      last_attack_attacker_life_seq, last_attack_target_player_id, last_attack_target_life_seq
     FROM room_slots WHERE player_id = 'negative-seq-player'
   `).first(), {
     attack_seq: -1,
     last_attack_at_ms: 123,
     last_attack_action_id: "negative-seq-receipt",
+    last_attack_attacker_life_seq: null,
     last_attack_target_player_id: null,
     last_attack_target_life_seq: null,
   });
@@ -138,7 +139,7 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
       health, life_seq, death_cause, self_damage_seq,
       last_self_damage_action_id, last_self_damage_life_seq,
       last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
-      last_attack_target_player_id, last_attack_target_life_seq
+      last_attack_attacker_life_seq, last_attack_target_player_id, last_attack_target_life_seq
     FROM room_slots WHERE room_id = 'main' AND slot = 1
   `).first<Record<string, unknown>>();
   assert.deepEqual(active, {
@@ -171,6 +172,7 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
     last_self_damage_amount: null,
     last_self_damage_cause: null,
     last_respawn_action_id: null,
+    last_attack_attacker_life_seq: null,
     last_attack_target_player_id: null,
     last_attack_target_life_seq: null,
   });
@@ -254,6 +256,13 @@ test("0007 upgrades legacy slots and events without losing ownership or high-wat
     db.prepare("UPDATE room_slots SET life_seq = -1 WHERE room_id = 'main' AND slot = 1").run(),
     /CHECK constraint failed/,
   );
+  await assert.rejects(
+    db.prepare(`
+      UPDATE room_slots SET last_attack_attacker_life_seq = -1
+      WHERE room_id = 'main' AND slot = 1
+    `).run(),
+    /CHECK constraint failed/,
+  );
 
   const triggers = await db.prepare(`
     SELECT name, sql FROM sqlite_master
@@ -273,7 +282,7 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
     SELECT health, life_seq, death_cause, self_damage_seq,
       last_self_damage_action_id, last_self_damage_life_seq,
       last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
-      last_attack_target_player_id, last_attack_target_life_seq,
+      last_attack_attacker_life_seq, last_attack_target_player_id, last_attack_target_life_seq,
       pvp_enabled, combat_pose_trusted
     FROM room_slots WHERE room_id = 'main' AND slot = 10
   `).first(), {
@@ -286,6 +295,7 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
     last_self_damage_amount: null,
     last_self_damage_cause: null,
     last_respawn_action_id: null,
+    last_attack_attacker_life_seq: null,
     last_attack_target_player_id: null,
     last_attack_target_life_seq: null,
     pvp_enabled: 0,
@@ -333,12 +343,13 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
   });
   assert.deepEqual(await db.prepare(`
     SELECT attack_seq, last_attack_at_ms, last_attack_action_id,
-      last_attack_target_player_id, last_attack_target_life_seq
+      last_attack_attacker_life_seq, last_attack_target_player_id, last_attack_target_life_seq
     FROM room_slots WHERE player_id = 'attacker'
   `).first(), {
     attack_seq: 6,
     last_attack_at_ms: 1000,
     last_attack_action_id: "nonlethal",
+    last_attack_attacker_life_seq: 2,
     last_attack_target_player_id: "target",
     last_attack_target_life_seq: 4,
   });
@@ -371,12 +382,13 @@ test("0007 fresh schema applies nonlethal and lethal combat state exactly once",
   });
   assert.deepEqual(await db.prepare(`
     SELECT attack_seq, last_attack_at_ms, last_attack_action_id,
-      last_attack_target_player_id, last_attack_target_life_seq
+      last_attack_attacker_life_seq, last_attack_target_player_id, last_attack_target_life_seq
     FROM room_slots WHERE player_id = 'attacker'
   `).first(), {
     attack_seq: 7,
     last_attack_at_ms: 2000,
     last_attack_action_id: "lethal",
+    last_attack_attacker_life_seq: 2,
     last_attack_target_player_id: "target",
     last_attack_target_life_seq: 4,
   });

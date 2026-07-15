@@ -46,6 +46,7 @@ type CanonicalSlot = {
   combat_delivered_revision: number;
   combat_pose_trusted: number;
   last_attack_action_id: string | null;
+  last_attack_attacker_life_seq: number | null;
   last_attack_target_player_id: string | null;
   last_attack_target_life_seq: number | null;
   attack_seq: number;
@@ -84,7 +85,8 @@ async function canonicalSlot(db: D1Database, playerId: string): Promise<Canonica
       last_self_damage_action_id, last_self_damage_life_seq,
       last_self_damage_amount, last_self_damage_cause, last_respawn_action_id,
       ack_revision, pvp_enabled, combat_ack_revision, combat_delivered_revision,
-      combat_pose_trusted, last_attack_action_id, last_attack_target_player_id,
+      combat_pose_trusted, last_attack_action_id, last_attack_attacker_life_seq,
+      last_attack_target_player_id,
       last_attack_target_life_seq, attack_seq, hurt_seq, lease_until_ms
     FROM room_slots
     WHERE room_id = ? AND player_id = ?
@@ -240,6 +242,56 @@ test("review regression: combat receipt resolves before reconnect stance after e
   const retried = await attack(db, resumedAttacker.self.token, action, afterTtl + 1, 999);
   assert.deepEqual(retried.body.acceptedCombatActionIds, [action.actionId]);
   assert.equal((await canonicalSlot(db, target.self.id)).health, 8);
+});
+
+test("review regression: combat receipt binds original attacker life after respawn and TTL", { concurrency: false }, async (t) => {
+  const db = await createD1(t);
+  const now = 2_000_125_000_000;
+  const attacker = (await atTime(now, () => join(db))).body;
+  const target = (await atTime(now, () => join(db))).body;
+  const cleaner = (await atTime(now, () => join(db))).body;
+  await armPair(db, attacker.self.id, target.self.id);
+  const action = combatAction(ACTION_IDS[1], target.self.id, 1, 0, 0);
+  assert.deepEqual((await attack(db, attacker.self.token, action, now + 1_000))
+    .body.acceptedCombatActionIds, [action.actionId]);
+  await selfDamage(db, attacker.self.token, {
+    actionId: ACTION_IDS[2], lifeSeq: 0, damageSeq: 1, damage: 10, cause: "danger",
+  }, now + 1_001, 3);
+  await atTime(now + 1_002, () => sync(db, attacker.self.token, {
+    seq: 4,
+    lifeSeq: 1,
+    ackRevision: 0,
+    pvpEnabled: false,
+    respawn: { actionId: ACTION_IDS[3], lifeSeq: 1 },
+  }));
+
+  const afterTtl = now + MULTIPLAYER.combatEventTtlMs + MULTIPLAYER.leaseMs + 2_000;
+  const resumedCleaner = (await atTime(afterTtl, () => join(db, cleaner.self.token))).body;
+  await atTime(afterTtl, () => sync(db, resumedCleaner.self.token, {
+    seq: 1, lifeSeq: 0, ackRevision: 0, pvpEnabled: false,
+  }));
+  assert.equal(await db.prepare("SELECT COUNT(*) AS count FROM combat_events WHERE action_id = ?")
+    .bind(action.actionId).first<{ count: number }>().then((row) => row?.count), 0);
+
+  const resumedAttacker = (await atTime(afterTtl, () => join(db, attacker.self.token))).body;
+  const forged = { ...action, lifeSeq: 1 };
+  const forgedResult = await attack(db, resumedAttacker.self.token, forged, afterTtl + 1, 999);
+  assert.deepEqual(forgedResult.body.acceptedCombatActionIds, []);
+  assert.deepEqual(forgedResult.body.rejectedCombatActions, [{
+    actionId: action.actionId,
+    reason: "NOT_READY",
+  }]);
+
+  const exact = await attack(db, resumedAttacker.self.token, action, afterTtl + 2, 1_000);
+  assert.deepEqual(exact.body.acceptedCombatActionIds, [action.actionId]);
+  assert.deepEqual(await canonicalSlot(db, target.self.id).then(({ health, hurt_seq }) => ({ health, hurtSeq: hurt_seq })), {
+    health: 8,
+    hurtSeq: 1,
+  });
+  assert.equal(await db.prepare(`
+    SELECT last_attack_attacker_life_seq FROM room_slots WHERE player_id = ?
+  `).bind(attacker.self.id).first<{ last_attack_attacker_life_seq: number }>()
+    .then((row) => row?.last_attack_attacker_life_seq), 0);
 });
 
 test("review regression: combat rejects when world revision changes after LOS read", { concurrency: false }, async (t) => {
@@ -832,6 +884,7 @@ test("same-token reconnect preserves death and receipts while expired slot reuse
     respawnAction: fresh.last_respawn_action_id,
     attackSeq: fresh.attack_seq,
     attackAction: fresh.last_attack_action_id,
+    attackLife: fresh.last_attack_attacker_life_seq,
     target: fresh.last_attack_target_player_id,
     targetLife: fresh.last_attack_target_life_seq,
   }, {
@@ -846,6 +899,7 @@ test("same-token reconnect preserves death and receipts while expired slot reuse
     respawnAction: null,
     attackSeq: 0,
     attackAction: null,
+    attackLife: null,
     target: null,
     targetLife: null,
   });

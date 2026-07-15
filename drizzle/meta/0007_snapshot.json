@@ -393,6 +393,13 @@
           "notNull": false,
           "autoincrement": false
         },
+        "last_attack_attacker_life_seq": {
+          "name": "last_attack_attacker_life_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "last_attack_target_player_id": {
           "name": "last_attack_target_player_id",
           "type": "text",
@@ -494,6 +501,10 @@
         "room_slots_self_damage_seq_check": {
           "name": "room_slots_self_damage_seq_check",
           "value": "\"room_slots\".\"self_damage_seq\" >= 0"
+        },
+        "room_slots_last_attack_attacker_life_seq_check": {
+          "name": "room_slots_last_attack_attacker_life_seq_check",
+          "value": "\n    \"room_slots\".\"last_attack_attacker_life_seq\" IS NULL OR \"room_slots\".\"last_attack_attacker_life_seq\" >= 0\n  "
         },
         "room_slots_last_attack_target_life_seq_check": {
           "name": "room_slots_last_attack_target_life_seq_check",

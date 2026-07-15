@@ -186,3 +186,45 @@ git diff --check
 Independent re-review verdict: no findings in the six requested areas; Task quality `Approved`.
 
 Fix-wave commit: `fix: close multiplayer authority races` (this report is included in that commit).
+
+## Final review fix: bind durable combat receipts to the original attacker life
+
+The final concurrency audit found that the post-TTL slot receipt compared an action against the attacker's current life instead of the life that originally produced the receipt. The focused Miniflare/D1 regression covers an attack in life 0, attacker death and respawn to life 1, combat-event TTL cleanup, same-token reconnect, a forged life-1 replay, and the exact raw life-0 retry.
+
+### Focused RED and GREEN
+
+```powershell
+$env:PATH='C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin;' + $env:PATH
+.\node_modules\.bin\tsx.cmd --test --test-name-pattern "original attacker life" tests/game/multiplayer-authority-worker.test.ts
+```
+
+- RED: `0 pass / 1 fail`; the forged action and top-level life 1 replay was accepted after TTL cleanup and reconnect.
+- GREEN: `1 pass / 0 fail`; the forged life-1 replay is rejected without damage, while the exact original life-0 receipt is acknowledged idempotently without applying damage again.
+
+### Minimal fix
+
+- `room_slots.last_attack_attacker_life_seq` is a nullable, nonnegative durable receipt field in the Drizzle schema, amended `0007` migration, and `0007_snapshot.json`.
+- The authoritative combat trigger captures `NEW.attacker_life_seq` when it records the attack receipt.
+- Same-token reconnect preserves the field; actual slot reuse clears it; every Worker slot projection includes it.
+- Receipt matching compares the action life against the stored original attacker life instead of the slot's current life.
+- Migration tests cover legacy/fresh NULL values, the nonnegative constraint, and nonlethal/lethal trigger values.
+
+### Final verification
+
+```powershell
+.\node_modules\.bin\tsx.cmd --test tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts
+.\node_modules\.bin\tsx.cmd --test tests/game/multiplayer-worker.test.ts tests/game/multiplayer-authority-worker.test.ts tests/game/multiplayer-compatibility.test.ts tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts tests/game/world.test.ts
+.\node_modules\.bin\drizzle-kit.cmd check
+.\node_modules\.bin\eslint.cmd worker/multiplayer.ts db/schema.ts tests/game/multiplayer-worker-harness.ts tests/game/multiplayer-worker.test.ts tests/game/multiplayer-authority-worker.test.ts tests/game/multiplayer-contracts.test.ts tests/game/multiplayer-migration.test.ts
+git diff --check
+```
+
+- Migration/contracts: `21 pass / 0 fail`.
+- Full Task 3 regression: `102 pass / 0 fail`.
+- Drizzle check: exit `0`, `Everything's fine`.
+- Scoped ESLint: exit `0`, no errors or warnings.
+- Diff check: exit `0` (line-ending notices only).
+
+Controller package re-review: delegated after this commit.
+
+Planned commit: `fix: bind combat receipts to attacker life`.

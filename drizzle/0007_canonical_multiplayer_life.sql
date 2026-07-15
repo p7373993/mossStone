@@ -29,6 +29,7 @@ CREATE TABLE `__new_room_slots` (
 	`combat_pose_updated_at_ms` integer DEFAULT 0 NOT NULL,
 	`last_attack_at_ms` integer DEFAULT 0 NOT NULL,
 	`last_attack_action_id` text,
+	`last_attack_attacker_life_seq` integer,
 	`last_attack_target_player_id` text,
 	`last_attack_target_life_seq` integer,
 	`attack_seq` integer DEFAULT 0 NOT NULL,
@@ -48,6 +49,10 @@ CREATE TABLE `__new_room_slots` (
 			"__new_room_slots"."health" > 0 AND "__new_room_slots"."death_cause" IS NULL
 		)),
 	CONSTRAINT "room_slots_self_damage_seq_check" CHECK("__new_room_slots"."self_damage_seq" >= 0),
+	CONSTRAINT "room_slots_last_attack_attacker_life_seq_check" CHECK(
+		"__new_room_slots"."last_attack_attacker_life_seq" IS NULL
+			OR "__new_room_slots"."last_attack_attacker_life_seq" >= 0
+	),
 	CONSTRAINT "room_slots_last_attack_target_life_seq_check" CHECK(
 		"__new_room_slots"."last_attack_target_life_seq" IS NULL
 			OR "__new_room_slots"."last_attack_target_life_seq" >= 0
@@ -60,7 +65,8 @@ INSERT INTO `__new_room_slots` (
 	`last_self_damage_cause`, `last_respawn_action_id`, `ack_revision`, `pvp_enabled`,
 	`combat_ack_revision`, `combat_delivered_revision`, `combat_pose_trusted`,
 	`combat_vertical_velocity`, `combat_pose_updated_at_ms`, `last_attack_at_ms`,
-	`last_attack_action_id`, `last_attack_target_player_id`, `last_attack_target_life_seq`,
+	`last_attack_action_id`, `last_attack_attacker_life_seq`,
+	`last_attack_target_player_id`, `last_attack_target_life_seq`,
 	`attack_seq`, `hurt_seq`, `lease_until_ms`, `updated_at_ms`
 )
 SELECT
@@ -68,7 +74,7 @@ SELECT
 	`state_seq`, 10, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, `ack_revision`, false,
 	`combat_ack_revision`, `combat_delivered_revision`, false,
 	`combat_vertical_velocity`, `combat_pose_updated_at_ms`, `last_attack_at_ms`,
-	`last_attack_action_id`, NULL, NULL, `attack_seq`, `hurt_seq`, `lease_until_ms`, `updated_at_ms`
+	`last_attack_action_id`, NULL, NULL, NULL, `attack_seq`, `hurt_seq`, `lease_until_ms`, `updated_at_ms`
 FROM `room_slots`;--> statement-breakpoint
 DROP TABLE `room_slots`;--> statement-breakpoint
 ALTER TABLE `__new_room_slots` RENAME TO `room_slots`;--> statement-breakpoint
@@ -110,6 +116,7 @@ BEGIN
 	SET `attack_seq` = NEW.`attack_seq`,
 		`last_attack_at_ms` = NEW.`created_at_ms`,
 		`last_attack_action_id` = NEW.`action_id`,
+		`last_attack_attacker_life_seq` = NEW.`attacker_life_seq`,
 		`last_attack_target_player_id` = NEW.`target_player_id`,
 		`last_attack_target_life_seq` = NEW.`target_life_seq`
 	WHERE `room_id` = NEW.`room_id`

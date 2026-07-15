@@ -73,6 +73,7 @@ type SlotRow = {
   combat_pose_updated_at_ms: number;
   last_attack_at_ms: number;
   last_attack_action_id: string | null;
+  last_attack_attacker_life_seq: number | null;
   last_attack_target_player_id: string | null;
   last_attack_target_life_seq: number | null;
   attack_seq: number;
@@ -156,6 +157,8 @@ SET
   combat_pose_updated_at_ms = CASE WHEN token_hash = ?1 THEN combat_pose_updated_at_ms ELSE 0 END,
   last_attack_at_ms = CASE WHEN token_hash = ?1 THEN last_attack_at_ms ELSE 0 END,
   last_attack_action_id = CASE WHEN token_hash = ?1 THEN last_attack_action_id ELSE NULL END,
+  last_attack_attacker_life_seq = CASE
+    WHEN token_hash = ?1 THEN last_attack_attacker_life_seq ELSE NULL END,
   last_attack_target_player_id = CASE
     WHEN token_hash = ?1 THEN last_attack_target_player_id ELSE NULL END,
   last_attack_target_life_seq = CASE
@@ -179,7 +182,8 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
-  last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+  last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+  last_attack_target_player_id,
   last_attack_target_life_seq, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -244,7 +248,8 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
-  last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+  last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+  last_attack_target_player_id,
   last_attack_target_life_seq, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -380,7 +385,8 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
-  last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+  last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+  last_attack_target_player_id,
   last_attack_target_life_seq, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -421,7 +427,8 @@ RETURNING player_id, slot, color, x, y, z, yaw, pitch, state_seq,
   last_self_damage_cause, last_respawn_action_id, ack_revision,
   pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
   combat_vertical_velocity, combat_pose_updated_at_ms,
-  last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+  last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+  last_attack_target_player_id,
   last_attack_target_life_seq, attack_seq, hurt_seq,
   lease_until_ms, updated_at_ms
 `;
@@ -551,7 +558,8 @@ function activePlayersStatement(db: D1Database, now: number): D1PreparedStatemen
       last_self_damage_cause, last_respawn_action_id,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
       combat_vertical_velocity, combat_pose_updated_at_ms,
-      last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+      last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+      last_attack_target_player_id,
       last_attack_target_life_seq, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms
     FROM room_slots
@@ -889,7 +897,7 @@ function combatEventMatchesAction(
 
 function combatReceiptMatchesAction(attacker: SlotRow | undefined, action: CombatAction): boolean {
   return attacker !== undefined &&
-    attacker.life_seq === action.lifeSeq &&
+    attacker.last_attack_attacker_life_seq === action.lifeSeq &&
     attacker.attack_seq === action.attackSeq &&
     attacker.last_attack_action_id === action.actionId &&
     attacker.last_attack_target_player_id === action.targetPlayerId &&
@@ -979,7 +987,8 @@ async function processCombatAction(
         last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
-        last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+        last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+        last_attack_target_player_id,
         last_attack_target_life_seq, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
       FROM room_slots
@@ -1060,7 +1069,8 @@ async function processCombatAction(
         last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
-        last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+        last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+        last_attack_target_player_id,
         last_attack_target_life_seq, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
       FROM room_slots
@@ -1073,7 +1083,8 @@ async function processCombatAction(
         last_self_damage_cause, last_respawn_action_id,
         pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
         combat_vertical_velocity, combat_pose_updated_at_ms,
-        last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+        last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+        last_attack_target_player_id,
         last_attack_target_life_seq, attack_seq, hurt_seq,
         lease_until_ms, updated_at_ms
       FROM room_slots
@@ -1243,7 +1254,8 @@ async function handleSync(request: Request, db: D1Database): Promise<Response> {
       last_self_damage_cause, last_respawn_action_id,
       pvp_enabled, combat_ack_revision, combat_delivered_revision, combat_pose_trusted,
       combat_vertical_velocity, combat_pose_updated_at_ms,
-      last_attack_at_ms, last_attack_action_id, last_attack_target_player_id,
+      last_attack_at_ms, last_attack_action_id, last_attack_attacker_life_seq,
+      last_attack_target_player_id,
       last_attack_target_life_seq, attack_seq, hurt_seq,
       lease_until_ms, updated_at_ms
     FROM room_slots

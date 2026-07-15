@@ -49,6 +49,7 @@ export const roomSlots = sqliteTable("room_slots", {
   combatPoseUpdatedAtMs: integer("combat_pose_updated_at_ms").notNull().default(0),
   lastAttackAtMs: integer("last_attack_at_ms").notNull().default(0),
   lastAttackActionId: text("last_attack_action_id"),
+  lastAttackAttackerLifeSeq: integer("last_attack_attacker_life_seq"),
   lastAttackTargetPlayerId: text("last_attack_target_player_id"),
   lastAttackTargetLifeSeq: integer("last_attack_target_life_seq"),
   attackSeq: integer("attack_seq").notNull().default(0),
@@ -69,6 +70,9 @@ export const roomSlots = sqliteTable("room_slots", {
       ${table.health} > 0 AND ${table.deathCause} IS NULL
     )`),
   check("room_slots_self_damage_seq_check", sql`${table.selfDamageSeq} >= 0`),
+  check("room_slots_last_attack_attacker_life_seq_check", sql`
+    ${table.lastAttackAttackerLifeSeq} IS NULL OR ${table.lastAttackAttackerLifeSeq} >= 0
+  `),
   check("room_slots_last_attack_target_life_seq_check", sql`
     ${table.lastAttackTargetLifeSeq} IS NULL OR ${table.lastAttackTargetLifeSeq} >= 0
   `),
