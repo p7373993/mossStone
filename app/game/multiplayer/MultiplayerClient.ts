@@ -2,21 +2,23 @@ import { WORLD } from "../config";
 import {
   isSessionToken,
   MULTIPLAYER,
-  parsePose,
+  parseJoinResponse as parseJoinResponseContract,
+  parseSyncResponse as parseSyncResponseContract,
   type CombatAction,
-  type CombatEvent,
   type JoinResponse,
   type MultiplayerStatus,
   type PlayerPose,
   type RejectedAction,
-  type RejectedCombatAction,
   type RemotePlayer,
+  type RespawnAction,
+  type RespawnResult,
+  type SelfDamageAction,
   type SharedRoom,
   type SyncResponse,
   type WorldAction,
+  type WorldActionBase,
   type WorldEdit,
 } from "./contracts";
-import { BLOCK, type BlockId } from "../types";
 
 export const MULTIPLAYER_TOKEN_KEY = "moss-and-stone.multiplayer-token.v1";
 
@@ -67,12 +69,26 @@ type RequestFlight = {
   submittedActionIds: string[];
   submittedActions: WorldAction[];
   submittedCombatActionId: string | null;
+  submittedSelfDamageActionId: string | null;
+  submittedRespawnActionId: string | null;
   promise: Promise<void>;
 };
 
 type CachedCombatResolution =
   | { actionId: string; accepted: true }
-  | { actionId: string; accepted: false; rejected: RejectedCombatAction };
+  | {
+      actionId: string;
+      accepted: false;
+      rejected: SyncResponse["rejectedCombatActions"][number];
+    };
+
+type CachedSelfDamageResolution =
+  | { actionId: string; accepted: true }
+  | {
+      actionId: string;
+      accepted: false;
+      rejected: SyncResponse["rejectedSelfDamageActions"][number];
+    };
 
 type TimerReservation = {
   handle: unknown;
@@ -123,371 +139,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
-  return Object.keys(value).every((key) => allowed.has(key));
-}
-
-function finiteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
 function nonNegativeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
-const BLOCK_IDS = new Set<number>(Object.values(BLOCK));
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const JOIN_RESPONSE_KEYS = new Set([
-  "protocol",
-  "room",
-  "self",
-  "players",
-  "edits",
-  "revision",
-  "serverTimeMs",
-  "leaseUntilMs",
-  "leaseMs",
-  "syncMs",
-]);
-const ROOM_KEYS = new Set(["id", "seed", "epochMs", "maxPlayers"]);
-const SELF_KEYS = new Set(["id", "slot", "token"]);
-const REMOTE_PLAYER_KEYS = new Set([
-  "id",
-  "slot",
-  "name",
-  "color",
-  "pose",
-  "stateSeq",
-  "pvpEnabled",
-  "combatReady",
-  "attackSeq",
-  "hurtSeq",
-  "updatedAtMs",
-]);
-const WORLD_EDIT_KEYS = new Set(["x", "y", "z", "block", "revision", "updatedBy", "updatedAtMs"]);
-const REJECTED_ACTION_KEYS = new Set(["actionId", "x", "y", "z", "block", "reason"]);
-const SYNC_RESPONSE_KEYS = new Set([
-  "protocol",
-  "serverTimeMs",
-  "leaseUntilMs",
-  "players",
-  "edits",
-  "revision",
-  "acceptedActionIds",
-  "rejectedActions",
-  "combatEvents",
-  "acceptedCombatActionIds",
-  "rejectedCombatActions",
-]);
-const COMBAT_EVENT_KEYS = new Set(["revision", "actionId", "attackerPlayerId", "damage", "createdAtMs"]);
-const REJECTED_COMBAT_ACTION_KEYS = new Set(["actionId", "reason"]);
-const WORLD_REJECTION_REASONS = new Set(["BLOCK_MISMATCH", "WORLD_EDIT_LIMIT"]);
-const COMBAT_REJECTION_REASONS = new Set([
-  "NOT_READY",
-  "OUT_OF_RANGE",
-  "NOT_AIMED",
-  "COOLDOWN",
-  "TARGET_GONE",
-]);
 
 function uuid(value: unknown): value is string {
   return typeof value === "string" && UUID_PATTERN.test(value);
 }
 
-function blockId(value: unknown): value is BlockId {
-  return typeof value === "number" && Number.isInteger(value) && BLOCK_IDS.has(value);
-}
-
-function worldCoordinate(value: unknown, maximumExclusive: number): value is number {
-  return Number.isInteger(value) && (value as number) >= 0 && (value as number) < maximumExclusive;
-}
-
-function parseRemotePlayer(value: unknown): RemotePlayer {
-  if (
-    !isRecord(value) ||
-    !hasOnlyKeys(value, REMOTE_PLAYER_KEYS) ||
-    !uuid(value.id)
-  ) {
-    throw new TypeError("Invalid remote player");
-  }
-  if (
-    !Number.isInteger(value.slot) ||
-    (value.slot as number) < 1 ||
-    (value.slot as number) > MULTIPLAYER.maxPlayers ||
-    typeof value.name !== "string" ||
-    typeof value.color !== "string" ||
-    !nonNegativeInteger(value.stateSeq) ||
-    typeof value.pvpEnabled !== "boolean" ||
-    typeof value.combatReady !== "boolean" ||
-    !nonNegativeInteger(value.attackSeq) ||
-    !nonNegativeInteger(value.hurtSeq) ||
-    !finiteNumber(value.updatedAtMs)
-  ) {
-    throw new TypeError("Invalid remote player");
-  }
-  const pose = parsePose(value.pose);
-  if (!pose.ok) throw new TypeError("Invalid remote player pose");
-  return {
-    id: value.id,
-    slot: value.slot as number,
-    name: value.name,
-    color: value.color,
-    pose: pose.value,
-    stateSeq: value.stateSeq,
-    pvpEnabled: value.pvpEnabled,
-    combatReady: value.combatReady,
-    attackSeq: value.attackSeq,
-    hurtSeq: value.hurtSeq,
-    updatedAtMs: value.updatedAtMs,
-  };
-}
-
-function parsePlayers(value: unknown): RemotePlayer[] {
-  if (!Array.isArray(value) || value.length > MULTIPLAYER.maxPlayers) {
-    throw new TypeError("Invalid remote players");
-  }
-  const players = value.map(parseRemotePlayer);
-  const ids = new Set<string>();
-  const slots = new Set<number>();
-  for (const player of players) {
-    if (ids.has(player.id) || slots.has(player.slot)) throw new TypeError("Duplicate remote player");
-    ids.add(player.id);
-    slots.add(player.slot);
-  }
-  return players;
-}
-
-function parseWorldEdit(value: unknown): WorldEdit {
-  if (!isRecord(value) || !hasOnlyKeys(value, WORLD_EDIT_KEYS)) throw new TypeError("Invalid world edit");
-  if (
-    !worldCoordinate(value.x, WORLD.size) ||
-    !worldCoordinate(value.y, WORLD.height) ||
-    !worldCoordinate(value.z, WORLD.size) ||
-    !blockId(value.block) ||
-    !nonNegativeInteger(value.revision) ||
-    typeof value.updatedBy !== "string" ||
-    !finiteNumber(value.updatedAtMs)
-  ) {
-    throw new TypeError("Invalid world edit");
-  }
-  return {
-    x: value.x,
-    y: value.y,
-    z: value.z,
-    block: value.block,
-    revision: value.revision,
-    updatedBy: value.updatedBy,
-    updatedAtMs: value.updatedAtMs,
-  };
-}
-
-function parseRejectedAction(value: unknown): RejectedAction {
-  if (!isRecord(value) || !hasOnlyKeys(value, REJECTED_ACTION_KEYS) || !uuid(value.actionId)) {
-    throw new TypeError("Invalid rejected action");
-  }
-  if (
-    !worldCoordinate(value.x, WORLD.size) ||
-    !worldCoordinate(value.y, WORLD.height) ||
-    !worldCoordinate(value.z, WORLD.size) ||
-    !blockId(value.block) ||
-    (value.reason !== undefined && !WORLD_REJECTION_REASONS.has(value.reason as string))
-  ) {
-    throw new TypeError("Invalid rejected action");
-  }
-  return {
-    actionId: value.actionId,
-    x: value.x,
-    y: value.y,
-    z: value.z,
-    block: value.block,
-    ...(value.reason === undefined ? {} : { reason: value.reason as RejectedAction["reason"] }),
-  };
-}
-
-function parseCombatEvent(value: unknown): CombatEvent {
-  if (!isRecord(value) || !hasOnlyKeys(value, COMBAT_EVENT_KEYS)) {
-    throw new TypeError("Invalid combat event");
-  }
-  if (
-    !Number.isSafeInteger(value.revision) ||
-    (value.revision as number) <= 0 ||
-    !uuid(value.actionId) ||
-    !uuid(value.attackerPlayerId) ||
-    value.damage !== MULTIPLAYER.combatDamage ||
-    !finiteNumber(value.createdAtMs)
-  ) {
-    throw new TypeError("Invalid combat event");
-  }
-  return {
-    revision: value.revision as number,
-    actionId: value.actionId,
-    attackerPlayerId: value.attackerPlayerId,
-    damage: MULTIPLAYER.combatDamage,
-    createdAtMs: value.createdAtMs,
-  };
-}
-
-function parseCombatEvents(value: unknown): CombatEvent[] {
-  if (!Array.isArray(value)) throw new TypeError("Invalid combat events");
-  const events = value.map(parseCombatEvent);
-  const actionIds = new Set<string>();
-  let previousRevision = 0;
-  for (const event of events) {
-    if (event.revision <= previousRevision || actionIds.has(event.actionId)) {
-      throw new TypeError("Invalid combat event order");
-    }
-    previousRevision = event.revision;
-    actionIds.add(event.actionId);
-  }
-  return events;
-}
-
-function parseRejectedCombatAction(value: unknown): RejectedCombatAction {
-  if (
-    !isRecord(value) ||
-    !hasOnlyKeys(value, REJECTED_COMBAT_ACTION_KEYS) ||
-    !uuid(value.actionId) ||
-    !COMBAT_REJECTION_REASONS.has(value.reason as string)
-  ) {
-    throw new TypeError("Invalid rejected combat action");
-  }
-  return {
-    actionId: value.actionId,
-    reason: value.reason as RejectedCombatAction["reason"],
-  };
-}
-
-function parseUniqueActionIds(value: unknown, label: string): string[] {
-  if (!Array.isArray(value) || !value.every(uuid)) throw new TypeError(`Invalid ${label}`);
-  const actionIds = value as string[];
-  if (new Set(actionIds).size !== actionIds.length) throw new TypeError(`Duplicate ${label}`);
-  return [...actionIds];
-}
-
-function parseJoinResponse(value: unknown): JoinResponse {
-  if (
-    !isRecord(value) ||
-    !hasOnlyKeys(value, JOIN_RESPONSE_KEYS) ||
-    value.protocol !== MULTIPLAYER.protocol
-  ) {
+function parseCanonicalJoinResponse(value: unknown): JoinResponse {
+  const parsed = parseJoinResponseContract(value);
+  if (!parsed.ok || parsed.value.protocol !== MULTIPLAYER.protocol) {
     throw new TypeError("Invalid join response");
   }
-  if (
-    !isRecord(value.room) ||
-    !hasOnlyKeys(value.room, ROOM_KEYS) ||
-    value.room.id !== MULTIPLAYER.roomId
-  ) {
-    throw new TypeError("Invalid shared room");
-  }
-  if (
-    !Number.isSafeInteger(value.room.seed) ||
-    !nonNegativeInteger(value.room.epochMs) ||
-    value.room.maxPlayers !== MULTIPLAYER.maxPlayers
-  ) {
-    throw new TypeError("Invalid shared room");
-  }
-  if (
-    !isRecord(value.self) ||
-    !hasOnlyKeys(value.self, SELF_KEYS) ||
-    !uuid(value.self.id) ||
-    !Number.isInteger(value.self.slot) ||
-    (value.self.slot as number) < 1 ||
-    (value.self.slot as number) > MULTIPLAYER.maxPlayers ||
-    typeof value.self.token !== "string" ||
-    !isSessionToken(value.self.token)
-  ) {
-    throw new TypeError("Invalid multiplayer identity");
-  }
-  if (!Array.isArray(value.players) || !Array.isArray(value.edits)) throw new TypeError("Invalid join snapshot");
-  if (
-    !nonNegativeInteger(value.revision) ||
-    !finiteNumber(value.serverTimeMs) ||
-    !finiteNumber(value.leaseUntilMs) ||
-    value.leaseMs !== MULTIPLAYER.leaseMs ||
-    value.syncMs !== MULTIPLAYER.syncMs
-  ) {
-    throw new TypeError("Invalid join timing");
-  }
-  return {
-    protocol: MULTIPLAYER.protocol,
-    room: {
-      id: MULTIPLAYER.roomId,
-      seed: value.room.seed as number,
-      epochMs: value.room.epochMs as number,
-      maxPlayers: MULTIPLAYER.maxPlayers,
-    },
-    self: { id: value.self.id, slot: value.self.slot as number, token: value.self.token },
-    players: parsePlayers(value.players),
-    edits: value.edits.map(parseWorldEdit),
-    revision: value.revision,
-    serverTimeMs: value.serverTimeMs,
-    leaseUntilMs: value.leaseUntilMs,
-    leaseMs: MULTIPLAYER.leaseMs,
-    syncMs: MULTIPLAYER.syncMs,
-  };
+  return parsed.value;
 }
 
-function parseSyncResponse(value: unknown): SyncResponse {
-  if (
-    !isRecord(value) ||
-    !hasOnlyKeys(value, SYNC_RESPONSE_KEYS) ||
-    value.protocol !== MULTIPLAYER.protocol
-  ) {
+function parseCanonicalSyncResponse(value: unknown): SyncResponse {
+  const parsed = parseSyncResponseContract(value);
+  if (!parsed.ok || parsed.value.protocol !== MULTIPLAYER.protocol) {
     throw new TypeError("Invalid sync response");
   }
-  if (
-    !finiteNumber(value.serverTimeMs) ||
-    !finiteNumber(value.leaseUntilMs) ||
-    !Array.isArray(value.players) ||
-    !Array.isArray(value.edits) ||
-    !nonNegativeInteger(value.revision) ||
-    !Array.isArray(value.acceptedActionIds) ||
-    !Array.isArray(value.rejectedActions) ||
-    !Array.isArray(value.combatEvents) ||
-    !Array.isArray(value.acceptedCombatActionIds) ||
-    !Array.isArray(value.rejectedCombatActions)
-  ) {
-    throw new TypeError("Invalid sync snapshot");
-  }
-  const acceptedActionIds = parseUniqueActionIds(value.acceptedActionIds, "accepted action IDs");
-  const rejectedActions = value.rejectedActions.map(parseRejectedAction);
-  const rejectedWorldIds = new Set<string>();
-  for (const rejected of rejectedActions) {
-    if (rejectedWorldIds.has(rejected.actionId)) throw new TypeError("Duplicate rejected action ID");
-    rejectedWorldIds.add(rejected.actionId);
-  }
-  if (acceptedActionIds.some((actionId) => rejectedWorldIds.has(actionId))) {
-    throw new TypeError("Conflicting world action resolution");
-  }
-  const combatEvents = parseCombatEvents(value.combatEvents);
-  const acceptedCombatActionIds = parseUniqueActionIds(
-    value.acceptedCombatActionIds,
-    "accepted combat action IDs",
-  );
-  const rejectedCombatActions = value.rejectedCombatActions.map(parseRejectedCombatAction);
-  const rejectedCombatIds = new Set<string>();
-  for (const rejected of rejectedCombatActions) {
-    if (rejectedCombatIds.has(rejected.actionId)) throw new TypeError("Duplicate rejected combat action ID");
-    rejectedCombatIds.add(rejected.actionId);
-  }
-  if (acceptedCombatActionIds.some((actionId) => rejectedCombatIds.has(actionId))) {
-    throw new TypeError("Conflicting combat action resolution");
-  }
-  return {
-    protocol: MULTIPLAYER.protocol,
-    serverTimeMs: value.serverTimeMs,
-    leaseUntilMs: value.leaseUntilMs,
-    players: parsePlayers(value.players),
-    edits: value.edits.map(parseWorldEdit),
-    revision: value.revision,
-    acceptedActionIds,
-    rejectedActions,
-    combatEvents,
-    acceptedCombatActionIds,
-    rejectedCombatActions,
-  };
+  return parsed.value;
 }
-
 function activePlayerCount(players: JoinResponse["players"]): number {
   return Math.min(Math.max(players.length, 0), MULTIPLAYER.maxPlayers);
 }
@@ -510,15 +186,32 @@ function sanitizeAction(action: WorldAction): WorldAction {
     z: action.z,
     expectedBlock: action.expectedBlock,
     block: action.block,
+    lifeSeq: action.lifeSeq,
   };
 }
 
 function sanitizeCombatAction(action: CombatAction): CombatAction {
   return {
     actionId: action.actionId,
+    lifeSeq: action.lifeSeq,
     targetPlayerId: action.targetPlayerId,
+    targetLifeSeq: action.targetLifeSeq,
     attackSeq: action.attackSeq,
   };
+}
+
+function sanitizeSelfDamageAction(action: SelfDamageAction): SelfDamageAction {
+  return {
+    actionId: action.actionId,
+    lifeSeq: action.lifeSeq,
+    damageSeq: action.damageSeq,
+    damage: action.damage,
+    cause: action.cause,
+  };
+}
+
+function sanitizeRespawnAction(action: RespawnAction): RespawnAction {
+  return { actionId: action.actionId, lifeSeq: action.lifeSeq };
 }
 
 export function multiplayerStatusLabel(status: MultiplayerStatus): string {
@@ -548,8 +241,13 @@ export class MultiplayerClient {
   private desiredPvpEnabled = false;
   private pendingCombatAction: CombatAction | null = null;
   private cachedCombatResolution: CachedCombatResolution | null = null;
+  private pendingSelfDamageAction: SelfDamageAction | null = null;
+  private cachedSelfDamageResolution: CachedSelfDamageResolution | null = null;
+  private pendingRespawnAction: RespawnAction | null = null;
+  private cachedRespawnResult: RespawnResult | null = null;
   private combatAckRevision = 0;
   private combatIdentityKey: string | null = null;
+  private canonicalLifeSeq: number | null = null;
   private confirmedCombatReady = false;
   private immediateSyncRequested = false;
   private sequence = 0;
@@ -618,14 +316,20 @@ export class MultiplayerClient {
     this.abandonedActions.clear();
     this.pendingCombatAction = null;
     this.cachedCombatResolution = null;
+    this.pendingSelfDamageAction = null;
+    this.cachedSelfDamageResolution = null;
+    this.pendingRespawnAction = null;
+    this.cachedRespawnResult = null;
     this.immediateSyncRequested = false;
     this.requestFlight = null;
     this.clearTimer();
   }
 
-  enqueueAction(action: WorldAction): void {
+  enqueueAction(action: WorldActionBase): void {
+    const self = this.currentSelfPlayer();
+    if (this.stopped || !self || self.health <= 0) return;
     if (this.actions.some((candidate) => candidate.actionId === action.actionId)) return;
-    this.actions.push(sanitizeAction(action));
+    this.actions.push(sanitizeAction({ ...action, lifeSeq: self.lifeSeq }));
   }
 
   isPvpEnabled(): boolean {
@@ -650,7 +354,8 @@ export class MultiplayerClient {
       this.snapshot.status.state !== "online" ||
       !this.token ||
       !this.snapshot.room ||
-      !this.adapter
+      !this.adapter ||
+      (this.currentSelfPlayer()?.health ?? 0) <= 0
     ) {
       return false;
     }
@@ -673,16 +378,73 @@ export class MultiplayerClient {
     if (!selfId || targetPlayerId === selfId) return null;
     const self = this.snapshot.players.find((player) => player.id === selfId);
     const target = this.snapshot.players.find((player) => player.id === targetPlayerId);
-    if (!self?.combatReady || !target?.combatReady || !target.pvpEnabled) return null;
+    if (
+      !self?.combatReady ||
+      self.health <= 0 ||
+      !target?.combatReady ||
+      target.health <= 0 ||
+      !target.pvpEnabled
+    ) return null;
     const attackSeq = self.attackSeq + 1;
     if (!Number.isSafeInteger(attackSeq) || attackSeq <= 0) return null;
 
     const action: CombatAction = {
       actionId: globalThis.crypto.randomUUID(),
+      lifeSeq: self.lifeSeq,
       targetPlayerId,
+      targetLifeSeq: target.lifeSeq,
       attackSeq,
     };
     this.pendingCombatAction = action;
+    this.requestImmediateSync();
+    return action.actionId;
+  }
+
+  enqueueSelfDamage(damage: number, cause: SelfDamageAction["cause"]): string | null {
+    const self = this.currentSelfPlayer();
+    if (
+      this.stopped ||
+      this.pendingSelfDamageAction !== null ||
+      this.pendingRespawnAction !== null ||
+      !self ||
+      self.health <= 0 ||
+      !Number.isSafeInteger(damage) ||
+      damage < 1 ||
+      damage > MULTIPLAYER.maxHealth ||
+      (cause !== "fall" && cause !== "void" && cause !== "exhaustion" && cause !== "danger")
+    ) {
+      return null;
+    }
+    const damageSeq = self.selfDamageSeq + 1;
+    if (!Number.isSafeInteger(damageSeq)) return null;
+    const action = sanitizeSelfDamageAction({
+      actionId: globalThis.crypto.randomUUID(),
+      lifeSeq: self.lifeSeq,
+      damageSeq,
+      damage,
+      cause,
+    });
+    this.pendingSelfDamageAction = action;
+    this.requestImmediateSync();
+    return action.actionId;
+  }
+
+  requestRespawn(): string | null {
+    const self = this.currentSelfPlayer();
+    if (
+      this.stopped ||
+      this.pendingRespawnAction !== null ||
+      this.pendingSelfDamageAction !== null ||
+      !self ||
+      self.health !== 0
+    ) {
+      return null;
+    }
+    const action = sanitizeRespawnAction({
+      actionId: globalThis.crypto.randomUUID(),
+      lifeSeq: self.lifeSeq,
+    });
+    this.pendingRespawnAction = action;
     this.requestImmediateSync();
     return action.actionId;
   }
@@ -731,21 +493,85 @@ export class MultiplayerClient {
     });
   }
 
+  private currentSelfPlayer(): RemotePlayer | null {
+    const selfId = this.snapshot.self?.id;
+    if (!selfId) return null;
+    return this.snapshot.players.find((player) => player.id === selfId) ?? null;
+  }
+
+  private resetPrivateStateForIdentity(identityKey: string): void {
+    this.combatIdentityKey = identityKey;
+    this.actions.length = 0;
+    this.acceptedActionIds.clear();
+    this.rejectedActions.clear();
+    this.inFlightActions.clear();
+    this.abandonedActions.clear();
+    this.pendingCombatAction = null;
+    this.cachedCombatResolution = null;
+    this.pendingSelfDamageAction = null;
+    this.cachedSelfDamageResolution = null;
+    this.pendingRespawnAction = null;
+    this.cachedRespawnResult = null;
+    this.combatAckRevision = 0;
+    this.canonicalLifeSeq = null;
+    this.confirmedCombatReady = false;
+    this.desiredPvpEnabled = false;
+    this.immediateSyncRequested = false;
+    this.sequence = 0;
+  }
+
+  private dropActionsOutsideLife(lifeSeq: number): void {
+    const oldWorldActionIds = new Set(
+      this.actions.filter((action) => action.lifeSeq !== lifeSeq).map((action) => action.actionId),
+    );
+    const current = this.actions.filter((action) => action.lifeSeq === lifeSeq);
+    this.actions.length = 0;
+    this.actions.push(...current);
+    for (const actionId of oldWorldActionIds) {
+      this.acceptedActionIds.delete(actionId);
+      this.rejectedActions.delete(actionId);
+      this.inFlightActions.delete(actionId);
+      this.abandonedActions.delete(actionId);
+    }
+    if (this.pendingCombatAction?.lifeSeq !== lifeSeq) {
+      this.pendingCombatAction = null;
+      this.cachedCombatResolution = null;
+    }
+    if (this.pendingSelfDamageAction?.lifeSeq !== lifeSeq) {
+      this.pendingSelfDamageAction = null;
+      this.cachedSelfDamageResolution = null;
+    }
+    if (this.pendingRespawnAction?.lifeSeq !== lifeSeq) {
+      this.pendingRespawnAction = null;
+      this.cachedRespawnResult = null;
+    }
+    this.confirmedCombatReady = false;
+    this.desiredPvpEnabled = false;
+    this.immediateSyncRequested = false;
+  }
+
   private combatReadinessFor(
     self: JoinResponse["self"],
     players: readonly RemotePlayer[],
   ): boolean {
     const identityKey = `${self.id}:${self.token}`;
     const identityChanged = this.combatIdentityKey !== identityKey;
-    if (identityChanged) {
-      this.combatIdentityKey = identityKey;
-      this.confirmedCombatReady = false;
-      this.pendingCombatAction = null;
-      this.cachedCombatResolution = null;
-      this.combatAckRevision = 0;
-    }
+    if (identityChanged) this.resetPrivateStateForIdentity(identityKey);
     const selfPlayer = players.find((player) => player.id === self.id);
     if (!selfPlayer) {
+      this.desiredPvpEnabled = false;
+      this.pendingCombatAction = null;
+      return false;
+    }
+    if (this.canonicalLifeSeq !== null && this.canonicalLifeSeq !== selfPlayer.lifeSeq) {
+      this.dropActionsOutsideLife(selfPlayer.lifeSeq);
+    }
+    this.canonicalLifeSeq = selfPlayer.lifeSeq;
+    this.sequence = identityChanged
+      ? selfPlayer.stateSeq
+      : Math.max(this.sequence, selfPlayer.stateSeq);
+    if (selfPlayer.health <= 0) {
+      this.confirmedCombatReady = false;
       this.desiredPvpEnabled = false;
       this.pendingCombatAction = null;
       return false;
@@ -783,6 +609,8 @@ export class MultiplayerClient {
       submittedActionIds: [],
       submittedActions: [],
       submittedCombatActionId: null,
+      submittedSelfDamageActionId: null,
+      submittedRespawnActionId: null,
       promise: Promise.resolve(),
     };
     this.requestFlight = flight;
@@ -814,15 +642,11 @@ export class MultiplayerClient {
         return;
       }
       if (!response.ok) throw new Error(`Join failed with ${response.status}`);
-      const joined = parseJoinResponse(await response.json());
+      const joined = parseCanonicalJoinResponse(await response.json());
       if (!this.isCurrent(generation)) return;
 
       this.token = joined.self.token;
       this.persistToken(joined.self.token);
-      this.sequence = Math.max(
-        this.sequence,
-        joined.players.find((player) => player.id === joined.self.id)?.stateSeq ?? 0,
-      );
       const combatReady = this.combatReadinessFor(joined.self, joined.players);
       this.replaceEdits(joined.edits);
       const timeOfDay = this.captureSharedTime(joined.room, joined.serverTimeMs);
@@ -874,6 +698,8 @@ export class MultiplayerClient {
       submittedActionIds: [],
       submittedActions: [],
       submittedCombatActionId: null,
+      submittedSelfDamageActionId: null,
+      submittedRespawnActionId: null,
       promise: Promise.resolve(),
     };
     this.requestFlight = flight;
@@ -888,17 +714,47 @@ export class MultiplayerClient {
     const consumedImmediateRequest = this.immediateSyncRequested;
     this.immediateSyncRequested = false;
     try {
-      const queuedActions = this.actions.slice(0, MULTIPLAYER.maxActions).map(sanitizeAction);
+      const lifeSeq = this.canonicalLifeSeq;
+      if (lifeSeq === null) throw new TypeError("Missing canonical multiplayer life");
+      const self = this.currentSelfPlayer();
+      const alive = self?.lifeSeq === lifeSeq && self.health > 0;
+      const respawnAction = this.pendingRespawnAction !== null &&
+        this.cachedRespawnResult === null &&
+        this.pendingRespawnAction.lifeSeq === lifeSeq
+        ? sanitizeRespawnAction(this.pendingRespawnAction)
+        : null;
+      const selfDamageAction = respawnAction === null &&
+        this.pendingSelfDamageAction !== null &&
+        this.cachedSelfDamageResolution === null &&
+        this.pendingSelfDamageAction.lifeSeq === lifeSeq
+        ? sanitizeSelfDamageAction(this.pendingSelfDamageAction)
+        : null;
+      const exclusive = respawnAction !== null || selfDamageAction !== null;
+      const queuedActions = !exclusive && alive
+        ? this.actions
+            .filter((action) =>
+              action.lifeSeq === lifeSeq &&
+              !this.acceptedActionIds.has(action.actionId) &&
+              !this.rejectedActions.has(action.actionId)
+            )
+            .slice(0, MULTIPLAYER.maxActions)
+            .map(sanitizeAction)
+        : [];
       for (const action of queuedActions) {
         flight.submittedActionIds.push(action.actionId);
         flight.submittedActions.push(action);
         this.inFlightActions.set(action.actionId, flight);
       }
-      const combatAction = this.pendingCombatAction === null || this.cachedCombatResolution !== null
+      const combatAction = exclusive || !alive || this.pendingCombatAction === null ||
+        this.cachedCombatResolution !== null || this.pendingCombatAction.lifeSeq !== lifeSeq
         ? null
         : sanitizeCombatAction(this.pendingCombatAction);
       flight.submittedCombatActionId = combatAction?.actionId ?? null;
-      const pose = this.adapter ? sanitizePose(this.adapter.getPose()) : undefined;
+      flight.submittedSelfDamageActionId = selfDamageAction?.actionId ?? null;
+      flight.submittedRespawnActionId = respawnAction?.actionId ?? null;
+      const pose = !exclusive && alive && this.adapter
+        ? sanitizePose(this.adapter.getPose())
+        : undefined;
       const response = await this.fetchImpl("/api/multiplayer/sync", {
         method: "POST",
         headers: {
@@ -908,32 +764,37 @@ export class MultiplayerClient {
         body: JSON.stringify({
           protocol: MULTIPLAYER.protocol,
           seq: ++this.sequence,
+          lifeSeq,
           ackRevision: this.snapshot.revision,
           combatAckRevision: this.combatAckRevision,
-          pvpEnabled: this.desiredPvpEnabled,
+          pvpEnabled: !exclusive && alive ? this.desiredPvpEnabled : false,
           ...(pose === undefined ? {} : { pose }),
           ...(queuedActions.length === 0 ? {} : { actions: queuedActions }),
           ...(combatAction === null ? {} : { combatActions: [combatAction] }),
+          ...(selfDamageAction === null ? {} : { selfDamageActions: [selfDamageAction] }),
+          ...(respawnAction === null ? {} : { respawn: respawnAction }),
         }),
       });
       if (!this.isCurrent(generation)) return;
       if (!response.ok) throw new Error(`Sync failed with ${response.status}`);
-      const synced = parseSyncResponse(await response.json());
+      const synced = parseCanonicalSyncResponse(await response.json());
       if (!this.isCurrent(generation)) return;
       this.validateWorldActionResolution(synced, flight);
       this.validateCombatActionResolution(synced, flight);
-
-      const combatReady = this.snapshot.self === null
-        ? false
-        : this.combatReadinessFor(this.snapshot.self, synced.players);
+      this.validateSelfDamageActionResolution(synced, flight);
+      this.validateRespawnResolution(synced, flight);
 
       this.recordCombatActionResolution(synced, flight);
+      this.recordSelfDamageActionResolution(synced, flight);
+      this.recordRespawnResolution(synced, flight);
       this.recordActionResolutions(synced, flight);
-      this.removeCompletedActions(synced);
       if (this.adapter) {
         this.applySync(this.adapter, synced);
       }
       if (!this.isCurrent(generation)) return;
+      const combatReady = this.snapshot.self === null
+        ? false
+        : this.combatReadinessFor(this.snapshot.self, synced.players);
       this.mergeEdits(synced.edits);
       const timeOfDay = this.captureSharedTime(room, synced.serverTimeMs);
       this.publish({
@@ -955,7 +816,13 @@ export class MultiplayerClient {
       nextPoll = "sync";
     } catch {
       if (!this.isCurrent(generation)) return;
-      if (consumedImmediateRequest || this.pendingCombatAction !== null || this.desiredPvpEnabled) {
+      if (
+        consumedImmediateRequest ||
+        this.pendingCombatAction !== null ||
+        this.pendingSelfDamageAction !== null ||
+        this.pendingRespawnAction !== null ||
+        this.desiredPvpEnabled
+      ) {
         this.immediateSyncRequested = true;
       }
       this.publishReconnecting();
@@ -991,11 +858,16 @@ export class MultiplayerClient {
       combatEvents: [],
       acceptedCombatActionIds: [],
       rejectedCombatActions: [],
+      acceptedSelfDamageActionIds: [],
+      rejectedSelfDamageActions: [],
+      respawnResult: null,
     });
   }
 
   private applySync(adapter: MultiplayerAdapter, response: SyncResponse): void {
     const cachedCombatResolution = this.cachedCombatResolution;
+    const cachedSelfDamageResolution = this.cachedSelfDamageResolution;
+    const cachedRespawnResult = this.cachedRespawnResult;
     const delivered: SyncResponse = {
       ...response,
       acceptedActionIds: this.pendingAcceptedActionIds(),
@@ -1007,6 +879,13 @@ export class MultiplayerClient {
       rejectedCombatActions: cachedCombatResolution && !cachedCombatResolution.accepted
         ? [cachedCombatResolution.rejected]
         : [],
+      acceptedSelfDamageActionIds: cachedSelfDamageResolution?.accepted
+        ? [cachedSelfDamageResolution.actionId]
+        : [],
+      rejectedSelfDamageActions: cachedSelfDamageResolution && !cachedSelfDamageResolution.accepted
+        ? [cachedSelfDamageResolution.rejected]
+        : [],
+      respawnResult: cachedRespawnResult,
     };
     const result = adapter.applySync(delivered);
     if (!isRecord(result) || !Array.isArray(result.handledWorldActionIds)) {
@@ -1019,10 +898,18 @@ export class MultiplayerClient {
     ) {
       throw new TypeError("Invalid multiplayer combat revision");
     }
+    const deliveredWorldActionIds = new Set([
+      ...delivered.acceptedActionIds,
+      ...delivered.rejectedActions.map(({ actionId }) => actionId),
+    ]);
     for (const actionId of result.handledWorldActionIds) {
       if (typeof actionId !== "string") continue;
+      if (!deliveredWorldActionIds.has(actionId)) continue;
       this.acceptedActionIds.delete(actionId);
       this.rejectedActions.delete(actionId);
+      const pending = this.actions.filter((action) => action.actionId !== actionId);
+      this.actions.length = 0;
+      this.actions.push(...pending);
     }
     this.combatAckRevision = Math.max(this.combatAckRevision, result.combatRevision);
     if (cachedCombatResolution && this.cachedCombatResolution === cachedCombatResolution) {
@@ -1030,6 +917,21 @@ export class MultiplayerClient {
         this.pendingCombatAction = null;
       }
       this.cachedCombatResolution = null;
+    }
+    if (
+      cachedSelfDamageResolution &&
+      this.cachedSelfDamageResolution === cachedSelfDamageResolution
+    ) {
+      if (this.pendingSelfDamageAction?.actionId === cachedSelfDamageResolution.actionId) {
+        this.pendingSelfDamageAction = null;
+      }
+      this.cachedSelfDamageResolution = null;
+    }
+    if (cachedRespawnResult && this.cachedRespawnResult === cachedRespawnResult) {
+      if (this.pendingRespawnAction?.actionId === cachedRespawnResult.actionId) {
+        this.pendingRespawnAction = null;
+      }
+      this.cachedRespawnResult = null;
     }
   }
 
@@ -1052,17 +954,6 @@ export class MultiplayerClient {
     }
   }
 
-  private removeCompletedActions(response: SyncResponse): void {
-    const completed = new Set([
-      ...response.acceptedActionIds,
-      ...response.rejectedActions.map((action) => action.actionId),
-    ]);
-    if (completed.size === 0) return;
-    const pending = this.actions.filter((action) => !completed.has(action.actionId));
-    this.actions.length = 0;
-    this.actions.push(...pending);
-  }
-
   private recordCombatActionResolution(response: SyncResponse, flight: RequestFlight): void {
     const submittedActionId = flight.submittedCombatActionId;
     if (
@@ -1080,6 +971,40 @@ export class MultiplayerClient {
     if (rejected) {
       this.cachedCombatResolution = { actionId: submittedActionId, accepted: false, rejected };
     }
+  }
+
+  private recordSelfDamageActionResolution(response: SyncResponse, flight: RequestFlight): void {
+    const submittedActionId = flight.submittedSelfDamageActionId;
+    if (
+      !submittedActionId ||
+      this.pendingSelfDamageAction?.actionId !== submittedActionId ||
+      this.cachedSelfDamageResolution !== null
+    ) {
+      return;
+    }
+    if (response.acceptedSelfDamageActionIds.includes(submittedActionId)) {
+      this.cachedSelfDamageResolution = { actionId: submittedActionId, accepted: true };
+      return;
+    }
+    const rejected = response.rejectedSelfDamageActions.find(
+      ({ actionId }) => actionId === submittedActionId,
+    );
+    if (rejected) {
+      this.cachedSelfDamageResolution = { actionId: submittedActionId, accepted: false, rejected };
+    }
+  }
+
+  private recordRespawnResolution(response: SyncResponse, flight: RequestFlight): void {
+    const submittedActionId = flight.submittedRespawnActionId;
+    if (
+      !submittedActionId ||
+      response.respawnResult?.actionId !== submittedActionId ||
+      this.pendingRespawnAction?.actionId !== submittedActionId ||
+      this.cachedRespawnResult !== null
+    ) {
+      return;
+    }
+    this.cachedRespawnResult = response.respawnResult;
   }
 
   private validateWorldActionResolution(response: SyncResponse, flight: RequestFlight): void {
@@ -1110,6 +1035,28 @@ export class MultiplayerClient {
       (resolvedActionIds.length === 1 && resolvedActionIds[0] !== flight.submittedCombatActionId)
     ) {
       throw new TypeError("Invalid combat action resolution");
+    }
+  }
+
+  private validateSelfDamageActionResolution(response: SyncResponse, flight: RequestFlight): void {
+    const resolvedActionIds = [
+      ...response.acceptedSelfDamageActionIds,
+      ...response.rejectedSelfDamageActions.map(({ actionId }) => actionId),
+    ];
+    if (
+      resolvedActionIds.length > 1 ||
+      (resolvedActionIds.length === 1 && resolvedActionIds[0] !== flight.submittedSelfDamageActionId)
+    ) {
+      throw new TypeError("Invalid self damage action resolution");
+    }
+  }
+
+  private validateRespawnResolution(response: SyncResponse, flight: RequestFlight): void {
+    if (
+      response.respawnResult !== null &&
+      response.respawnResult.actionId !== flight.submittedRespawnActionId
+    ) {
+      throw new TypeError("Invalid respawn resolution");
     }
   }
 
