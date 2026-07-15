@@ -11,6 +11,7 @@ import {
   parseSyncRequest,
   parseSyncResponse,
   type WorldAction,
+  type WorldActionV2,
 } from "../../app/game/multiplayer/contracts";
 import * as databaseSchema from "../../db/schema";
 
@@ -22,7 +23,7 @@ const THIRD_UUID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const FOURTH_UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const VALID_TOKEN = "A".repeat(43);
 
-const action: WorldAction = {
+const action: WorldActionV2 = {
   actionId: VALID_UUID,
   kind: "break",
   x: 1,
@@ -187,6 +188,21 @@ test("accepts the versioned join and sync request contracts", () => {
     ok: true,
     value: syncRequestV3({ seq: 5 }),
   });
+});
+
+test("makes the unversioned world action alias canonical to protocol 3", () => {
+  const canonicalAction: WorldAction = { ...action, lifeSeq: 3 };
+  assert.equal(parseSyncRequest(syncRequestV3({ lifeSeq: 3, actions: [canonicalAction] })).ok, true);
+
+  const contractsSource = readFileSync(
+    new URL("../../app/game/multiplayer/contracts.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(contractsSource, /export type WorldActionBase = \{/);
+  assert.match(contractsSource, /export type WorldActionV2 = WorldActionBase;/);
+  assert.match(contractsSource, /export type WorldActionV3 = WorldActionBase & \{/);
+  assert.match(contractsSource, /export type WorldAction = WorldActionV3;/);
+  assert.match(contractsSource, /actions\?: WorldActionV2\[\];/);
 });
 
 test("binds every protocol 3 mutation to its immutable creation life", () => {

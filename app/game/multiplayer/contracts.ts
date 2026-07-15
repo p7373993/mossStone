@@ -29,7 +29,7 @@ export type PlayerPose = {
   pitch: number;
 };
 
-export type WorldAction = {
+export type WorldActionBase = {
   actionId: string;
   kind: "break" | "place";
   x: number;
@@ -39,11 +39,13 @@ export type WorldAction = {
   block: BlockId;
 };
 
-export type WorldActionV2 = WorldAction;
+export type WorldActionV2 = WorldActionBase;
 
-export type WorldActionV3 = WorldAction & {
+export type WorldActionV3 = WorldActionBase & {
   lifeSeq: number;
 };
+
+export type WorldAction = WorldActionV3;
 
 export type CombatActionV2 = {
   actionId: string;
@@ -170,7 +172,7 @@ export type SyncRequestV2 = {
   combatAckRevision: number;
   pvpEnabled: boolean;
   pose?: PlayerPose;
-  actions?: WorldAction[];
+  actions?: WorldActionV2[];
   combatActions?: CombatActionV2[];
 };
 
@@ -476,7 +478,7 @@ function isHealth(value: unknown): value is number {
 function parseWorldActionFields(
   value: unknown,
   keys: ReadonlySet<string>,
-): ValidationResult<WorldAction> {
+): ValidationResult<WorldActionBase> {
   if (!isRecord(value) || !hasOnlyKeys(value, keys)) return invalid("INVALID_ACTION");
   if (!isUuid(value.actionId)) return invalid("INVALID_ACTION_ID");
   if (value.kind !== "break" && value.kind !== "place") return invalid("INVALID_ACTION_KIND");
