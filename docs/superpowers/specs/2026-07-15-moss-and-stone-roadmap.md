@@ -8,7 +8,7 @@ The order below prioritizes integrity before content: shared rules must be relia
 
 ## Stage 1 — Canonical survival life state
 
-Move multiplayer health, PvP death, life epochs, and respawn authority into D1. Environmental damage is submitted as a self-only intent and finalized by the server; its cause remains client-attested until the corresponding hazard is simulated by the server. Bind pose, world edits, PvP actions, and respawn to the current life epoch. Preserve protocol-2 world play while disabling protocol-2 PvP.
+Move multiplayer health, PvP death, life epochs, and respawn authority into D1. Environmental damage is submitted as a self-only intent and finalized by the server; its cause remains client-attested until the corresponding hazard is simulated by the server. Bind pose, world edits, PvP actions, and respawn to the life epoch captured when each action is created. Preserve protocol-2 lease/ACK/read-only world observation while disabling all protocol-2 mutations.
 
 Done when concurrent lethal attacks, retry after lost responses, event cleanup, reconnect, stale pre-death requests, and duplicate respawn cannot corrupt health or create a second death.
 

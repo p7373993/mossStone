@@ -68,7 +68,7 @@ The event insertion itself requires both leases active, both players alive, both
 
 ## Protocol 3
 
-Protocol 3 is the canonical client protocol. Protocol 2 is parsed separately for an old loaded tab: its response key sets remain unchanged, world synchronization continues, and PvP is forced off. Protocol 2 can neither submit nor receive authoritative combat.
+Protocol 3 is the canonical client protocol. Protocol 2 is parsed separately for an old loaded tab: its response key sets remain unchanged and lease renewal, bounded ACK advancement, players, and world observation continue. A protocol-2 request cannot mutate pose, PvP stance, world blocks, combat, health, or respawn; supplied mutation fields are rejected. This read-only rule is necessary because v2 cannot bind a mutation to a life epoch.
 
 ```ts
 type DeathCause = "fall" | "void" | "exhaustion" | "danger" | "pvp";
@@ -80,8 +80,13 @@ type RemotePlayerV3 = RemotePlayerV2 & {
   selfDamageSeq: number;
 };
 
+type WorldActionV3 = WorldAction & {
+  lifeSeq: number; // immutable epoch captured when queued
+};
+
 type CombatActionV3 = {
   actionId: string;
+  lifeSeq: number; // attacker's immutable creation epoch
   targetPlayerId: string;
   targetLifeSeq: number;
   attackSeq: number;
@@ -89,6 +94,7 @@ type CombatActionV3 = {
 
 type SelfDamageAction = {
   actionId: string;
+  lifeSeq: number; // immutable creation epoch
   damageSeq: number;
   damage: number; // safe integer 1..10
   cause: Exclude<DeathCause, "pvp">;
@@ -107,21 +113,62 @@ type SyncRequestV3 = {
   combatAckRevision: number;
   pvpEnabled: boolean;
   pose?: PlayerPose;
-  actions?: WorldAction[];
+  actions?: WorldActionV3[];
   combatActions?: CombatActionV3[];
   selfDamageActions?: SelfDamageAction[];
   respawn?: RespawnAction;
 };
 ```
 
-The response adds accepted/rejected self-damage results and an accepted/rejected respawn result. Combat events expose `targetLifeSeq` and `healthAfter`; they exist for ACK and presentation, never for client-side health subtraction.
+The complete v3 response additions are:
+
+```ts
+type RejectedSelfDamageAction = {
+  actionId: string;
+  reason: "DEAD" | "STALE_LIFE" | "SEQUENCE";
+};
+
+type RespawnResult =
+  | { actionId: string; status: "accepted" }
+  | { actionId: string; status: "rejected"; reason: "ALIVE" | "STALE_LIFE" };
+
+type JoinResponseV3 = Omit<JoinResponseV2, "protocol" | "players"> & {
+  protocol: 3;
+  players: RemotePlayerV3[];
+};
+
+type SyncResponseV3 = Omit<SyncResponseV2,
+  | "protocol"
+  | "players"
+  | "combatEvents"
+  | "acceptedCombatActionIds"
+  | "rejectedCombatActions"
+> & {
+  protocol: 3;
+  players: RemotePlayerV3[];
+  combatEvents: Array<CombatEventV2 & {
+    targetLifeSeq: number;
+    healthAfter: number;
+  }>;
+  acceptedCombatActionIds: string[];
+  rejectedCombatActions: Array<Omit<RejectedCombatAction, "reason"> & {
+    reason: RejectedCombatAction["reason"] | "STALE_LIFE" | "TARGET_DEAD";
+  }>;
+  acceptedSelfDamageActionIds: string[];
+  rejectedSelfDamageActions: RejectedSelfDamageAction[];
+  respawnResult: RespawnResult | null;
+};
+```
+
+An exact accepted self-damage or respawn retry returns the same accepted ID/status. Combat events exist for ACK and presentation, never for client-side health subtraction.
 
 Strict parsing rules:
 
 - `lifeSeq` and every action sequence are non-negative safe integers.
-- One self-damage action and one combat action are allowed per request.
+- One self-damage action and one combat action are allowed per request, but self damage is exclusive from pose, PvP opt-in, world, combat, and respawn mutations. This gives lethal self damage a single unambiguous transaction boundary.
 - A respawn request is exclusive: it cannot bundle a pose, PvP opt-in, world edit, combat action, or self-damage action, and must send `pvpEnabled: false`.
 - Clients cannot submit `health`, `deathCause`, `healthAfter`, or any target damage amount.
+- Every queued world, combat, and self-damage action carries its immutable creation `lifeSeq`; it must match both the enclosing request and canonical row. Pending old-life actions are rejected/rolled back when the client adopts a changed canonical life and are never rebound to the new epoch.
 - All non-respawn mutations require top-level `lifeSeq` to equal the canonical row and `health > 0`. Lease renewal and bounded ACK advancement remain available while dead.
 
 ## Self damage and respawn
@@ -130,11 +177,13 @@ Self damage uses one conditional `UPDATE ... RETURNING` statement. It requires t
 
 Respawn uses an action ID and expected dead `lifeSeq`. It is accepted only when health is zero. The transaction restores health ten, clears death cause, moves to the canonical generated spawn, zeros motion, clears PvP and combat pose trust, and raises `state_seq` to at least the request sequence. It does not reset attack, damage, combat-delivery, or world ACK high-water marks. An exact retry matching `last_respawn_action_id` is accepted without another transition.
 
+Create one exported `canonicalSpawn(terrain, width, depth)` helper in `app/game/world/terrain.ts`. It returns centered X/Z coordinates and `surfaceY + 1`. New slot allocation, explicit server respawn, combat recovery validation, and `RuntimeCore` initial/offline spawn all use this helper. Remove the Worker's fixed `(48, 24, 48)` allocation constants so join and respawn cannot diverge.
+
 Because every ordinary request carries a life epoch, a delayed pre-death request cannot overwrite the respawn pose or act in the new life even if it carries a large state sequence.
 
 ## Client and runtime
 
-`MultiplayerClient` owns the canonical self life snapshot plus one retry-stable self-damage action and one retry-stable respawn action. It adds the current self life to ordinary requests and the selected target life to combat actions. A fetch failure, adapter failure, or rejoin keeps the exact action ID and sequence. It clears an action only after a strictly parsed response is successfully delivered to the runtime.
+`MultiplayerClient` owns the canonical self life snapshot plus one retry-stable self-damage action and one retry-stable respawn action. It captures the current self life inside every queued world/combat/self-damage action and captures the selected target life inside combat actions. A fetch failure, adapter failure, or same-life rejoin keeps the exact action ID and sequence. When a newer canonical life is adopted, it rejects/rolls back old-life world actions and clears old-life combat/self-damage intents rather than rebinding them. It clears a same-life action only after a strictly parsed response is successfully delivered to the runtime.
 
 `RuntimeCore` has two modes:
 
@@ -162,7 +211,7 @@ The dead overlay's continue action queues respawn instead of calling local `resu
 - A malformed protocol-3 response is rejected before any snapshot mutation or ACK advance.
 - Same-token reconnect preserves health, death, life, and action high-water marks. A different token reusing an expired slot starts alive at full health with all private action receipts reset.
 - Migration initializes legacy slots to full health, clears PvP/trust, preserves tokens, IDs, poses, world state, and replay high-water marks, and does not apply historical combat events.
-- Protocol-2 tabs receive the exact v2 shape and cannot opt into PvP. The next normal reload upgrades them to v3.
+- Protocol-2 tabs receive the exact v2 shape and may renew/read/ACK, but pose, world, PvP, and combat mutations fail closed. The next normal reload upgrades them to v3.
 
 ## Verification
 
