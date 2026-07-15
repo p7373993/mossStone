@@ -1968,6 +1968,59 @@ test("self damage queued during a flight reserves one exclusive follow-up withou
   }]);
 });
 
+test("world action queued during a flight reserves one immediate follow-up without a concurrent fetch", async (context) => {
+  const clock = new FakeClock();
+  const self = selfPlayer({ lifeSeq: 2 });
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let resolveFirstSync!: (response: Response) => void;
+  const firstSyncResponse = new Promise<Response>((resolve) => {
+    resolveFirstSync = resolve;
+  });
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (requests.length === 1) return jsonResponse(joinResponse({ players: [self] }));
+      if (requests.length === 2) return firstSyncResponse;
+      return jsonResponse(syncResponse({ players: [self] }));
+    },
+  });
+  await client.join();
+  client.start({
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: () => applied(),
+  });
+
+  const firstFlight = clock.runNext();
+  context.after(async () => {
+    resolveFirstSync(jsonResponse(syncResponse({ players: [self] })));
+    await firstFlight;
+  });
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+  const action: WorldActionBase = {
+    actionId: "00000000-0000-4000-8000-000000000304",
+    kind: "break",
+    x: 3,
+    y: 4,
+    z: 5,
+    expectedBlock: 1,
+    block: 0,
+  };
+  client.enqueueAction(action);
+  assert.equal(requests.length, 2);
+  assert.equal(clock.timers.size, 0);
+
+  resolveFirstSync(jsonResponse(syncResponse({ players: [self] })));
+  await firstFlight;
+  assert.deepEqual(clock.delays(), [0]);
+  await clock.runNext();
+  const followUpBody = JSON.parse(String(requests[2]?.init?.body)) as Record<string, unknown>;
+  assert.equal("pose" in followUpBody, true);
+  assert.deepEqual(followUpBody.actions, [withLife(action, 2)]);
+});
+
 test("adapter failure retains an exact self-damage resolution until successful delivery", async () => {
   const clock = new FakeClock();
   const initialSelf = selfPlayer({ lifeSeq: 2, health: 10, selfDamageSeq: 4 });
@@ -2027,6 +2080,77 @@ test("adapter failure retains an exact self-damage resolution until successful d
   };
   assert.equal(nextBody.selfDamageActions?.[0]?.actionId, nextDamageActionId);
   assert.equal(nextBody.selfDamageActions?.[0]?.damageSeq, 6);
+});
+
+test("a lethal self-damage receipt survives rejoin life advancement until one successful adapter delivery", async () => {
+  const clock = new FakeClock();
+  const initialSelf = selfPlayer({ lifeSeq: 2, health: 2, selfDamageSeq: 4 });
+  const deadSelf = {
+    ...initialSelf,
+    lifeSeq: 3,
+    health: 0,
+    selfDamageSeq: 5,
+    stateSeq: 5,
+    deathCause: "danger" as const,
+    combatReady: false,
+    pvpEnabled: false,
+  };
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  let joins = 0;
+  let syncs = 0;
+  let damageActionId: string | null = null;
+  const client = new MultiplayerClient({
+    clock,
+    tokenStore: new FakeTokenStore(),
+    fetch: async (input, init) => {
+      requests.push({ input, init });
+      if (input === "/api/multiplayer/join") {
+        joins += 1;
+        return jsonResponse(joinResponse({ players: [joins === 1 ? initialSelf : deadSelf] }));
+      }
+      syncs += 1;
+      return jsonResponse(syncResponse({
+        players: [deadSelf],
+        acceptedSelfDamageActionIds: syncs === 1 && damageActionId ? [damageActionId] : [],
+      }));
+    },
+  });
+  const throwingAdapter: MultiplayerAdapter = {
+    getPose: () => ({ x: 48.5, y: 24, z: 48.5, yaw: 0, pitch: 0 }),
+    applySync: (response) => {
+      if (response.acceptedSelfDamageActionIds.length > 0) throw new Error("survival feedback failed");
+      return applied();
+    },
+  };
+  await client.join();
+  client.start(throwingAdapter);
+  damageActionId = client.enqueueSelfDamage(2, "danger");
+  assert.ok(damageActionId);
+
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "reconnecting");
+  client.detach(throwingAdapter);
+  await clock.runNext();
+  assert.equal(client.getSnapshot().status.state, "online");
+  assert.equal(client.getSnapshot().players[0]?.lifeSeq, 3);
+  assert.equal(requests.length, 3);
+  assert.equal(syncs, 1);
+
+  const delivered: string[][] = [];
+  client.start({
+    getPose: throwingAdapter.getPose,
+    applySync: (response) => {
+      delivered.push([...response.acceptedSelfDamageActionIds]);
+      return applied();
+    },
+  });
+  assert.deepEqual(delivered, [[damageActionId]]);
+
+  await clock.runNext();
+  const nextBody = JSON.parse(String(requests[3]?.init?.body)) as Record<string, unknown>;
+  assert.equal("selfDamageActions" in nextBody, false);
+  assert.deepEqual(delivered, [[damageActionId], []]);
+  assert.equal(delivered.flat().filter((actionId) => actionId === damageActionId).length, 1);
 });
 
 test("an unsubmitted survival resolution is atomic and advances no acknowledgement", async () => {

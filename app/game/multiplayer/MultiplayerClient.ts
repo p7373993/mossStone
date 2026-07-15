@@ -330,6 +330,7 @@ export class MultiplayerClient {
     if (this.stopped || !self || self.health <= 0) return;
     if (this.actions.some((candidate) => candidate.actionId === action.actionId)) return;
     this.actions.push(sanitizeAction({ ...action, lifeSeq: self.lifeSeq }));
+    this.requestImmediateSync();
   }
 
   isPvpEnabled(): boolean {
@@ -521,29 +522,46 @@ export class MultiplayerClient {
   }
 
   private dropActionsOutsideLife(lifeSeq: number): void {
-    const oldWorldActionIds = new Set(
-      this.actions.filter((action) => action.lifeSeq !== lifeSeq).map((action) => action.actionId),
+    const unresolvedOldWorldActionIds = new Set(
+      this.actions
+        .filter((action) =>
+          action.lifeSeq !== lifeSeq &&
+          !this.acceptedActionIds.has(action.actionId) &&
+          !this.rejectedActions.has(action.actionId)
+        )
+        .map((action) => action.actionId),
     );
-    const current = this.actions.filter((action) => action.lifeSeq === lifeSeq);
+    const currentOrResolved = this.actions.filter(
+      (action) => !unresolvedOldWorldActionIds.has(action.actionId),
+    );
     this.actions.length = 0;
-    this.actions.push(...current);
-    for (const actionId of oldWorldActionIds) {
+    this.actions.push(...currentOrResolved);
+    for (const actionId of unresolvedOldWorldActionIds) {
       this.acceptedActionIds.delete(actionId);
       this.rejectedActions.delete(actionId);
       this.inFlightActions.delete(actionId);
       this.abandonedActions.delete(actionId);
     }
-    if (this.pendingCombatAction?.lifeSeq !== lifeSeq) {
+    if (
+      this.pendingCombatAction !== null &&
+      this.pendingCombatAction.lifeSeq !== lifeSeq &&
+      this.cachedCombatResolution === null
+    ) {
       this.pendingCombatAction = null;
-      this.cachedCombatResolution = null;
     }
-    if (this.pendingSelfDamageAction?.lifeSeq !== lifeSeq) {
+    if (
+      this.pendingSelfDamageAction !== null &&
+      this.pendingSelfDamageAction.lifeSeq !== lifeSeq &&
+      this.cachedSelfDamageResolution === null
+    ) {
       this.pendingSelfDamageAction = null;
-      this.cachedSelfDamageResolution = null;
     }
-    if (this.pendingRespawnAction?.lifeSeq !== lifeSeq) {
+    if (
+      this.pendingRespawnAction !== null &&
+      this.pendingRespawnAction.lifeSeq !== lifeSeq &&
+      this.cachedRespawnResult === null
+    ) {
       this.pendingRespawnAction = null;
-      this.cachedRespawnResult = null;
     }
     this.confirmedCombatReady = false;
     this.desiredPvpEnabled = false;
@@ -560,7 +578,7 @@ export class MultiplayerClient {
     const selfPlayer = players.find((player) => player.id === self.id);
     if (!selfPlayer) {
       this.desiredPvpEnabled = false;
-      this.pendingCombatAction = null;
+      if (this.cachedCombatResolution === null) this.pendingCombatAction = null;
       return false;
     }
     if (this.canonicalLifeSeq !== null && this.canonicalLifeSeq !== selfPlayer.lifeSeq) {
@@ -573,13 +591,13 @@ export class MultiplayerClient {
     if (selfPlayer.health <= 0) {
       this.confirmedCombatReady = false;
       this.desiredPvpEnabled = false;
-      this.pendingCombatAction = null;
+      if (this.cachedCombatResolution === null) this.pendingCombatAction = null;
       return false;
     }
     this.confirmedCombatReady ||= selfPlayer.combatReady;
     if (!this.confirmedCombatReady) {
       this.desiredPvpEnabled = false;
-      this.pendingCombatAction = null;
+      if (this.cachedCombatResolution === null) this.pendingCombatAction = null;
     }
     return this.confirmedCombatReady;
   }
